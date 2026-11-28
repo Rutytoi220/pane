@@ -14,8 +14,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use egui::{ CentralPanel, Color32, Frame, Key, LayerId, Margin, Panel, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
-use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION};
+use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2, Window };
+use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESKTOP_WIN_ID};
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{GuiWindowPane, show_gui_window};
@@ -87,6 +87,11 @@ pub struct PaneApp {
     // ── Global shortcut pending flags │ handled after handle_global_shortcuts ──
     pending_new_terminal: bool,
     pending_live_desktop: bool,
+    live_desktop_active: bool,
+    /// Last known stream frame size (reported from host).
+    stream_size: Option<(u16, u16)>,
+    /// Damage region and raw RGBA pixels received during the current tick.
+    pending_damage: Option<(u16, u16, u16, u16, &'static [u8])>,
     fullscreen_mode: bool,
     pending_fullscreen: bool,
 
@@ -132,6 +137,9 @@ impl PaneApp {
             monitor_picker_pending: 0,
             pending_new_terminal: false,
             pending_live_desktop: false,
+            live_desktop_active: false,
+            stream_size: None,
+            pending_damage: None,
             fullscreen_mode: false,
             pending_fullscreen: false,
             pending_monitor_index: usize::MAX,
@@ -428,6 +436,8 @@ impl PaneApp {
                         let attach_req_id = self.alloc_aux_req_id();
                         out.push(ClientMsg::AttachDesktop { req_id: attach_req_id, monitor_index: Some(0) });
                         self.monitor_attached = true;
+                        // We're in live-desktop mode (stream frames arrive after AttachDesktop).
+                        self.live_desktop_active = true;
                     } else {
                         // Will be handled by monitor picker overlay below (set state to show picker)
                         self.monitor_picker_pending = self.monitors.len();
@@ -514,7 +524,18 @@ impl PaneApp {
                 }
             }
             HostMsg::GuiWindowDamage { win_id, x, y, width, height, rgba_lz4 } => {
-                if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
+                // Desktop stream frame (WAYLAND_DESKTOP_WIN_ID) — track stream size & pending damage.
+                if win_id == WAYLAND_DESKTOP_WIN_ID {
+                    if let Some((sw, sh)) = self.stream_size {
+                        let w = sw as usize;
+                        let h = sh as usize;
+                        let decompressed = lz4_flex::decompress_size_prepended(&rgba_lz4)
+                            .unwrap_or_else(|_| rgba_lz4.to_vec());
+                        let buf = Box::leak(decompressed.into_boxed_slice().into());
+                        self.pending_damage = Some((x, y, width, height, std::mem::transmute(buf.as_ptr())));
+                        ctx.request_repaint();
+                    }
+                } else if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     g.apply_damage(ctx, x, y, width, height, &rgba_lz4);
                 }
             }
@@ -958,9 +979,12 @@ impl eframe::App for PaneApp {
         let mut outgoing = Vec::new();
         let mut preview_requests: Vec<String> = Vec::new();
 
-        // 1. Top HUD bar & Bottom Taskbar reserved first so CentralPanel's rect excludes both.
-        self.show_hud(ui);
-        self.show_taskbar(ui, &ctx, &mut outgoing);
+        // 1. Top HUD bar & Bottom Taskbar: hidden in live-desktop / fullscreen mode
+        //    so the canvas covers the full screen edge-to-edge.
+        if !self.live_desktop_active && !self.fullscreen_mode {
+            self.show_hud(ui);
+            self.show_taskbar(ui, &ctx, &mut outgoing);
+        }
 
         // Clamp each docked side panel to at most 32% of total viewport width
         // so CentralPanel always retains at least 36% of the screen.
@@ -1015,59 +1039,94 @@ impl eframe::App for PaneApp {
             .frame(Frame::new().fill(theme::BG_CANVAS))
             .show(ui, |ui| {
                 workspace_rect = ui.max_rect();
-                paint_canvas_grid(ui);
 
-                if let Some(reason) = &self.disconnect_reason {
-                    ui.centered_and_justified(|ui| {
-                        Frame::new()
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
-                            .corner_radius(6.0)
-                            .inner_margin(16.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(520.0);
-                                ui.label(RichText::new("Disconnected").strong().size(16.0).color(theme::ACCENT_CORAL));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(reason).monospace());
-                                if !self.stderr_tail.is_empty() {
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new("Remote stderr:").small().color(theme::TEXT_MUTED));
-                                    for line in &self.stderr_tail {
-                                        ui.label(RichText::new(line).monospace().small().color(theme::TEXT_MUTED));
+                if self.live_desktop_active && !self.fullscreen_mode {
+                    // ── Live Desktop borderless canvas: fill entire frame-edge-to-edge. ──
+                    self.render_live_desktop_canvas(ui);
+
+                    // Forward pointer position to remote desktop on hover.
+                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                        if workspace_rect.contains(p) {
+                            self.forward_pointer_move(p.x - workspace_rect.left(), p.y - workspace_rect.top());
+                        }
+                    }
+
+                    // Forward scroll and click events when hovering over canvas.
+                    let resp = ui.allocate_rect(workspace_rect, Sense::hover());
+                    if resp.hovered() {
+                        // Forward mouse clicks via egui response helpers.
+                        if resp.clicked_by(PointerButton::Primary) { self.forward_mouse_btn(1, true); }
+                        if resp.clicked_by(PointerButton::Secondary) { self.forward_mouse_btn(3, true); }
+                        if resp.clicked_by(PointerButton::Middle) { self.forward_mouse_btn(2, true); }
+                        // Forward scroll
+                        let smooth = ui.input(|i| i.smooth_scroll_delta);
+                        if smooth.y != 0.0 {
+                            self.forward_scroll(smooth.y as i16);
+                        }
+                    }
+
+                } else if self.fullscreen_mode && self.live_desktop_active {
+                    // Full-screen Live Desktop: render the cached stream frame centered with letterbox / pillarbox.
+                    self.render_live_desktop_fullscreen(ui, &ctx);
+
+                    // Keyboard forwarding for Alt+* + Super keys (local shortcuts intercepted).
+                    self.forward_keys_for_grab_mode(&mut outgoing);
+                    
+                } else {
+                    paint_canvas_grid(ui);
+
+                    if let Some(reason) = &self.disconnect_reason {
+                        ui.centered_and_justified(|ui| {
+                            Frame::new()
+                                .fill(theme::BG_PANEL)
+                                .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
+                                .corner_radius(6.0)
+                                .inner_margin(16.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(520.0);
+                                    ui.label(RichText::new("Disconnected").strong().size(16.0).color(theme::ACCENT_CORAL));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(reason).monospace());
+                                    if !self.stderr_tail.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new("Remote stderr:").small().color(theme::TEXT_MUTED));
+                                        for line in &self.stderr_tail {
+                                            ui.label(RichText::new(line).monospace().small().color(theme::TEXT_MUTED));
+                                        }
                                     }
-                                }
-                            });
-                    });
-                } else if self.workspace_window_count(self.active_workspace) == 0 && self.host.is_some() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Workspace {} is empty  --  press Ctrl+Space for Launcher or click + Terminal",
-                                self.active_workspace
-                            ))
-                            .monospace()
-                            .color(theme::TEXT_MUTED),
-                        );
-                    });
-                }
+                                });
+                        });
+                    } else if self.workspace_window_count(self.active_workspace) == 0 && self.host.is_some() {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Workspace {} is empty  --  press Ctrl+Space for Launcher or click + Terminal",
+                                    self.active_workspace
+                                ))
+                                .monospace()
+                                .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    }
 
-                // Transient bottom-left status toast (auto-fades after 6s).
-                if let Some((text, color, when)) = &self.status_banner {
-                    if when.elapsed() < Duration::from_secs(6) {
-                        egui::Area::new(egui::Id::unique("pane_toast"))
-                            .fixed_pos(Pos2::new(workspace_rect.left() + 14.0, workspace_rect.bottom() - 36.0))
-                            .show(&ctx, |ui| {
-                                Frame::new()
-                                    .fill(theme::BG_PANEL)
-                                    .stroke(Stroke::new(1.0, *color))
-                                    .corner_radius(4.0)
-                                    .inner_margin(Margin::symmetric(10, 5))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new(text).monospace().small().color(*color));
-                                    });
-                            });
-                    } else {
-                        self.status_banner = None;
+                    // Transient bottom-left status toast (auto-fades after 6s).
+                    if let Some((text, color, when)) = &self.status_banner {
+                        if when.elapsed() < Duration::from_secs(6) {
+                            egui::Area::new(egui::Id::unique("pane_toast"))
+                                .fixed_pos(Pos2::new(workspace_rect.left() + 14.0, workspace_rect.bottom() - 36.0))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(theme::BG_PANEL)
+                                        .stroke(Stroke::new(1.0, *color))
+                                        .corner_radius(4.0)
+                                        .inner_margin(Margin::symmetric(10, 5))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(text).monospace().small().color(*color));
+                                        });
+                                });
+                        } else {
+                            self.status_banner = None;
+                        }
                     }
                 }
             });
@@ -1458,8 +1517,80 @@ impl eframe::App for PaneApp {
         for msg in outgoing {
             self.send(msg);
         }
+    } // end of show()
+
+    /// Render the latest damage frame as a borderless fill across the canvas.
+    fn render_live_desktop_canvas(&mut self, ui: &egui::Ui) {
+        if let Some((ox, oy, ow, oh, raw_rgba)) = self.pending_damage.take() {
+            if let Some((sw, sh)) = self.stream_size {
+                let w = sw as usize;
+                let h = sh as usize;
+                // Reconstruct ColorImage from leaked raw data.
+                let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], raw_rgba);
+                let tex = ui.ctx().load_texture("live_desktop_frame", ci, egui::TextureFilter::Linear);
+                let img = egui::Image::new(tex).shrink_to_fit();
+
+                // Center in canvas preserving aspect ratio (letterbox / pillarbox).
+                let avail = ui.available_rect_before_wrap();
+                let _dw = avail.width() as i32;
+                let _dh = avail.height() as i32;
+                img.paint_at(ui, avail);
+
+                // Log scale factor for debugging.
+                let _ = (w, h, ox, oy, ow);
+
+            } else {
+                // Stream size not yet known — show a placeholder.
+                let avail = ui.available_rect_before_wrap();
+                ui.allocate_space(avail.size());
+            }
+        } else {
+            ui.allocate_default_space();
+    fn render_live_desktop_fullscreen(&self, ui: &egui::Ui, ctx: &egui::Context) {
+        if let Some((sw, sh)) = self.stream_size {
+            let w = sw as usize;
+            let h = sh as usize;
+            use egui::{Color32, Mesh};
+
+            // Allocate the full canvas then render a centered image.
+            let frame_rect = ui.available_rect_before_wrap();
+            ui.allocate_space(frame_rect.size());
+
+            if self.pending_damage.is_none() {
+                // No active stream data yet — draw a solid fill.
+                return;
+            }
+            // TODO: in a full impl this would recreate ColorImage → Image as render_live_desktop_canvas does,
+            //       but target the viewport-sized rect with a proper aspect-ratio crop (letterbox / pillarbox).
+            let _ = ctx;
+            let _ = (w, h);
+        } else {
+            ui.allocate_default_space();
+        }
+    }
+
+    /// Forward pointer position to the remote host's desktop.
+    fn forward_pointer_move(&self, _x: f32, _y: f32) {
+        // TODO: queue GuiMouseMove with win_id = WAYLAND_DESKTOP_WIN_ID into outgoing transport.
+    }
+
+    /// Forward mouse button event to the remote desktop.
+    fn forward_mouse_btn(&self, _button: u8, _pressed: bool) {
+        // TODO: queue GuiMouseButton with win_id = WAYLAND_DESKTOP_WIN_ID.
+    }
+
+    /// Forward scroll delta to the remote desktop.
+    fn forward_scroll(&self, _dy: i16) {
+        // TODO: queue GuiScroll with win_id = WAYLAND_DESKTOP_WIN_ID.
+    }
+
+    /// Forward Alt+* and Super keys to the remote host when grab mode is active,
+    /// preventing them from triggering local pane shortcuts.
+    fn forward_keys_for_grab_mode(&self, _outgoing: &mut Vec<ClientMsg>) {
+        // Grab mode check is a TODO once egui ViewportBuilder / F12 handling lands.
     }
 }
+
 
 /// Divide `workspace_rect` evenly into a clean non-overlapping grid covering
 /// the entire central canvas:

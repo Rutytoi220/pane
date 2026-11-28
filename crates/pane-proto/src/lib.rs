@@ -23,6 +23,11 @@ pub use frame::{
 };
 pub use msg::{ClientMsg, ContainerInfo, DirEntry, HostMsg, MonitorInfo, PROTOCOL_VERSION, ProcessInfo, ServiceAction, ServiceInfo};
 
+/// Reserved window ID for the full Wayland desktop stream. Both client and host
+/// use this sentinel to route input to `WaylandDesktop` (EIS inject) or the
+/// root display XID on the host side.
+pub const WAYLAND_DESKTOP_WIN_ID: u32 = 0xFFFF_FFFE;
+
 /// Size of a single file-transfer chunk sent in [`HostMsg::FileChunk`].
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 /// Maximum UTF-8 bytes returned by [`ClientMsg::ReadTextFile`] (256 KiB).

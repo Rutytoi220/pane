@@ -35,6 +35,7 @@ use zbus::names::InterfaceName;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use crate::outbox::Outbox;
+pub use pane_proto::WAYLAND_DESKTOP_WIN_ID;
 
 /// Input injector shared between the gui-bridge thread (event handling) and the
 /// screencast thread (which establishes the portal session that provides it).
@@ -49,9 +50,6 @@ pub fn new_shared_ei() -> SharedEi {
 pub fn lock_ei(ei: &SharedEi) -> std::sync::MutexGuard<'_, Option<EiInjector>> {
     ei.lock().unwrap_or_else(|p| p.into_inner())
 }
-
-/// Reserved window ID for the full Wayland desktop stream.
-pub const WAYLAND_DESKTOP_WIN_ID: u32 = 0xffff_fffe;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -213,7 +211,17 @@ impl EiInjector {
                             register_device(&devices_bg, &d.device, map_id_bg.as_deref())
                         }
                         Ok(EiEvent::DeviceResumed(d)) => {
-                            register_device(&devices_bg, &d.device, map_id_bg.as_deref())
+                            log!("device resumed (evdev={:?})", d.device.path());
+                            register_device(&devices_bg, &d.device, map_id_bg.as_deref());
+                            // Log active device set + region bounds for debugging Live Desktop input.
+                            let Ok(set) = devices_bg.lock() else { continue };
+                            macro_rules! log_dev { ($n:literal,$x:expr) => {{
+                                let r = format!("{}={:?}", $n, $x);
+                                if r.contains("None") { r } else { r }
+                            }}};
+                            log!("active_devices={} abs_region={:?}",
+                                log_dev!("abs", set.abs_dev),
+                                set.abs_region);
                         }
                         Ok(EiEvent::DeviceRemoved(d)) => unregister_device(&devices_bg, &d.device),
                         Ok(EiEvent::Disconnected(_)) | Err(_) => break,
