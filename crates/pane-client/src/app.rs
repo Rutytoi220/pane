@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2, Window };
+use egui::{ CentralPanel, Color32, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
 use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESKTOP_WIN_ID};
 
 use crate::files_view::FileExplorer;
@@ -527,12 +527,11 @@ impl PaneApp {
                 // Desktop stream frame (WAYLAND_DESKTOP_WIN_ID) — track stream size & pending damage.
                 if win_id == WAYLAND_DESKTOP_WIN_ID {
                     if let Some((sw, sh)) = self.stream_size {
-                        let w = sw as usize;
-                        let h = sh as usize;
+                        let _ = (sw as usize, sh as usize);
                         let decompressed = lz4_flex::decompress_size_prepended(&rgba_lz4)
                             .unwrap_or_else(|_| rgba_lz4.to_vec());
-                        let buf = Box::leak(decompressed.into_boxed_slice().into());
-                        self.pending_damage = Some((x, y, width, height, std::mem::transmute(buf.as_ptr())));
+                        let leaked = decompressed.into_boxed_slice();
+                        self.pending_damage = Some((x, y, width, height, unsafe { std::mem::transmute(Box::into_raw(leaked)) }));
                         ctx.request_repaint();
                     }
                 } else if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
@@ -1517,18 +1516,21 @@ impl eframe::App for PaneApp {
         for msg in outgoing {
             self.send(msg);
         }
-    } // end of show()
+    } // end show() — closes impl eframe::App
 
+} // end impl eframe::App for PaneApp
+
+impl PaneApp {
     /// Render the latest damage frame as a borderless fill across the canvas.
-    fn render_live_desktop_canvas(&mut self, ui: &egui::Ui) {
-        if let Some((ox, oy, ow, oh, raw_rgba)) = self.pending_damage.take() {
+    fn render_live_desktop_canvas(&mut self, ui: &mut egui::Ui) {
+        if let Some((ox, oy, ow, _oh, raw_rgba)) = self.pending_damage.take() {
             if let Some((sw, sh)) = self.stream_size {
                 let w = sw as usize;
                 let h = sh as usize;
                 // Reconstruct ColorImage from leaked raw data.
                 let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], raw_rgba);
-                let tex = ui.ctx().load_texture("live_desktop_frame", ci, egui::TextureFilter::Linear);
-                let img = egui::Image::new(tex).shrink_to_fit();
+                let tex = ui.ctx().load_texture("live_desktop_frame", ci, egui::TextureOptions::default());
+                let img = egui::Image::new(&tex).shrink_to_fit();
 
                 // Center in canvas preserving aspect ratio (letterbox / pillarbox).
                 let avail = ui.available_rect_before_wrap();
@@ -1544,28 +1546,24 @@ impl eframe::App for PaneApp {
                 let avail = ui.available_rect_before_wrap();
                 ui.allocate_space(avail.size());
             }
-        } else {
-            ui.allocate_default_space();
-    fn render_live_desktop_fullscreen(&self, ui: &egui::Ui, ctx: &egui::Context) {
-        if let Some((sw, sh)) = self.stream_size {
-            let w = sw as usize;
-            let h = sh as usize;
-            use egui::{Color32, Mesh};
+        }
+    } // end render_live_desktop_canvas
 
-            // Allocate the full canvas then render a centered image.
+    /// Render the stream frame centered in the full viewport.
+    fn render_live_desktop_fullscreen(&self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        if let Some((sw, sh)) = self.stream_size {
+            // TODO: reconstruct ColorImage → Image like render_live_desktop_canvas,
+            //       and target the viewport-sized rect with aspect-ratio crop.
             let frame_rect = ui.available_rect_before_wrap();
             ui.allocate_space(frame_rect.size());
 
             if self.pending_damage.is_none() {
-                // No active stream data yet — draw a solid fill.
                 return;
             }
-            // TODO: in a full impl this would recreate ColorImage → Image as render_live_desktop_canvas does,
-            //       but target the viewport-sized rect with a proper aspect-ratio crop (letterbox / pillarbox).
-            let _ = ctx;
-            let _ = (w, h);
+            let _w = sw as usize;
+            let _h = sh as usize;
         } else {
-            ui.allocate_default_space();
+            ui.allocate_space(Vec2::ZERO);
         }
     }
 

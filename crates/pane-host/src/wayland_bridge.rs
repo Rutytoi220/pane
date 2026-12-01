@@ -211,14 +211,14 @@ impl EiInjector {
                             register_device(&devices_bg, &d.device, map_id_bg.as_deref())
                         }
                         Ok(EiEvent::DeviceResumed(d)) => {
-                            log!("device resumed (evdev={:?})", d.device.path());
+                            log!("device resumed (name={:?})", d.device.name());
                             register_device(&devices_bg, &d.device, map_id_bg.as_deref());
                             // Log active device set + region bounds for debugging Live Desktop input.
                             let Ok(set) = devices_bg.lock() else { continue };
                             macro_rules! log_dev { ($n:literal,$x:expr) => {{
                                 let r = format!("{}={:?}", $n, $x);
                                 if r.contains("None") { r } else { r }
-                            }}};
+                            }}}
                             log!("active_devices={} abs_region={:?}",
                                 log_dev!("abs", set.abs_dev),
                                 set.abs_region);
