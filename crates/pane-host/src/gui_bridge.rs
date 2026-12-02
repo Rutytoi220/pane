@@ -348,6 +348,7 @@ fn bridge_loop(
                     st.flush_damage(&outbox);
                     if let Some(wi) = lock_wayland_input(&st.wayland_input).as_ref() {
                         wi.expire_idle_pointer();
+                        wi.flush_pending_hover_focus();
                     }
                 }
             }

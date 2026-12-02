@@ -444,10 +444,15 @@ pub struct WaylandVirtualInput {
     last_pointer_activity: Mutex<Option<Instant>>,
     last_xy: Mutex<Option<(f64, f64)>>,
     follow_mouse: i32,
+    hypr_sock: Option<PathBuf>,
+    target_mon_x: i32,
+    target_mon_y: i32,
+    target_logical_w: f64,
+    target_logical_h: f64,
+    target_active_ws_id: Option<i32>,
     last_focus_check: Mutex<Instant>,
     last_focused_addr: Mutex<Option<String>>,
-    min_x: i32,
-    min_y: i32,
+    pending_hover_coords: Mutex<Option<(f64, f64)>>,
     keyboard: ZwpVirtualKeyboardV1,
     width: u32,
     height: u32,
@@ -551,30 +556,73 @@ impl WaylandVirtualInput {
         });
         self.flush();
 
-        if self.follow_mouse == 1 {
+        if self.follow_mouse == 1
+            && self.hypr_sock.is_some()
+        {
+            let lx = self.target_mon_x as f64 + f64::from(x.clamp(0.0, 1.0)) * self.target_logical_w;
+            let ly = self.target_mon_y as f64 + f64::from(y.clamp(0.0, 1.0)) * self.target_logical_h;
             let should_check = self
                 .last_focus_check
                 .lock()
                 .ok()
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(80));
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
             if should_check {
                 if let Ok(mut t_lock) = self.last_focus_check.lock() {
                     *t_lock = Instant::now();
                 }
-                let abs_x = self.min_x.saturating_add(gx as i32);
-                let abs_y = self.min_y.saturating_add(gy as i32);
-                if let Some(addr) = find_hovered_hypr_window(abs_x, abs_y)
-                    && let Ok(mut prev) = self.last_focused_addr.lock()
-                    && prev.as_deref() != Some(addr.as_str())
-                {
-                    *prev = Some(addr.clone());
-                    let _ = Command::new("hyprctl")
-                        .args(["dispatch", "focuswindow", &format!("address:{addr}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                if let Ok(mut pending) = self.pending_hover_coords.lock() {
+                    *pending = None;
                 }
+                self.apply_hover_focus(lx, ly);
+            } else if let Ok(mut pending) = self.pending_hover_coords.lock() {
+                *pending = Some((lx, ly));
+            }
+        }
+    }
+
+    /// Flush any throttled trailing hover coordinate so the final resting cursor
+    /// position always updates Hyprland's hovered window focus.
+    pub fn flush_pending_hover_focus(&self) {
+        if self.follow_mouse != 1 || self.hypr_sock.is_none() {
+            return;
+        }
+        let ready = self
+            .last_focus_check
+            .lock()
+            .ok()
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
+        if !ready {
+            return;
+        }
+        let coords = self.pending_hover_coords.lock().ok().and_then(|mut g| g.take());
+        if let Some((lx, ly)) = coords {
+            if let Ok(mut t_lock) = self.last_focus_check.lock() {
+                *t_lock = Instant::now();
+            }
+            self.apply_hover_focus(lx, ly);
+        }
+    }
+
+    fn apply_hover_focus(&self, lx: f64, ly: f64) {
+        let Some(ref sock) = self.hypr_sock else {
+            return;
+        };
+        let Ok(clients_json) = hyprland_ipc(sock, "j/clients") else {
+            return;
+        };
+        let hovered = find_hovered_window_in_json(&clients_json, lx, ly, self.target_active_ws_id);
+        let Ok(mut prev) = self.last_focused_addr.lock() else {
+            return;
+        };
+        match hovered {
+            Some(addr) => {
+                if prev.as_deref() != Some(addr.as_str()) {
+                    *prev = Some(addr.clone());
+                    let _ = hyprland_ipc(sock, &format!("dispatch focuswindow address:{addr}"));
+                }
+            }
+            None => {
+                *prev = None;
             }
         }
     }
@@ -694,6 +742,7 @@ pub struct HyprMonitor {
     pub height: u32,
     pub scale: f64,
     pub focused: bool,
+    pub active_workspace_id: Option<i32>,
 }
 
 impl HyprMonitor {
@@ -798,6 +847,9 @@ pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
                         extract_i32(obj, "width"),
                         extract_i32(obj, "height"),
                     ) {
+                        let active_workspace_id = obj
+                            .find("\"activeWorkspace\"")
+                            .and_then(|p| extract_i32(&obj[p..], "id"));
                         out.push(HyprMonitor {
                             id: extract_i32(obj, "id").unwrap_or(out.len() as i32).max(0) as u32,
                             name,
@@ -807,6 +859,7 @@ pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
                             height: h.max(1) as u32,
                             scale: extract_f64(obj, "scale").unwrap_or(1.0),
                             focused: extract_bool(obj, "focused").unwrap_or(false),
+                            active_workspace_id,
                         });
                     }
                 }
@@ -850,19 +903,83 @@ fn query_pipewire_node_output(node_id: u32, hypr_monitors: &[HyprMonitor]) -> Op
     None
 }
 
-fn query_hypr_follow_mouse() -> i32 {
-    let Ok(out) = Command::new("hyprctl")
-        .args(["getoption", "input:follow_mouse", "-j"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return 0;
-    };
-    if !out.status.success() {
-        return 0;
+/// Locate Hyprland's `.socket.sock` even when `pane-host` runs inside an SSH
+/// session where `HYPRLAND_INSTANCE_SIGNATURE` is unset.
+fn find_hyprland_socket() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let mut base_dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        base_dirs.push(PathBuf::from(xdg).join("hypr"));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let fallback_hypr = PathBuf::from(format!("/run/user/{uid}/hypr"));
+    if !base_dirs.contains(&fallback_hypr) {
+        base_dirs.push(fallback_hypr);
+    }
+
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        && !sig.is_empty()
+    {
+        for dir in &base_dirs {
+            let sock = dir.join(&sig).join(".socket.sock");
+            if sock.exists() {
+                return Some(sock);
+            }
+        }
+    }
+
+    let mut newest: Option<(SystemTime, String, PathBuf)> = None;
+    for dir in &base_dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let sock = path.join(".socket.sock");
+            if !sock.exists() {
+                continue;
+            }
+            let mtime = fs::metadata(&sock)
+                .and_then(|m| m.modified())
+                .or_else(|_| fs::metadata(&path).and_then(|m| m.modified()))
+                .unwrap_or(UNIX_EPOCH);
+            let sig = entry.file_name().to_string_lossy().into_owned();
+            if newest.as_ref().is_none_or(|(best_t, _, _)| mtime > *best_t) {
+                newest = Some((mtime, sig, sock));
+            }
+        }
+    }
+
+    if let Some((_, sig, sock)) = newest {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            // SAFETY: sets env for child processes/fallbacks in this host session.
+            unsafe { std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", &sig) };
+        }
+        return Some(sock);
+    }
+    None
+}
+
+/// Send a single command to Hyprland's UNIX IPC socket and read the full reply.
+fn hyprland_ipc(socket_path: &Path, cmd: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("hyprland ipc connect {}: {e}", socket_path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    stream
+        .write_all(cmd.as_bytes())
+        .map_err(|e| format!("hyprland ipc write: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("hyprland ipc read: {e}"))?;
+    Ok(resp)
+}
+
+fn parse_follow_mouse_int(text: &str) -> i32 {
     if let Some(pos) = text.find("\"int\"")
         && let Some(rest) = text[pos + 5..].trim_start().strip_prefix(':')
     {
@@ -878,54 +995,42 @@ fn query_hypr_follow_mouse() -> i32 {
     1
 }
 
-/// Find the visible Hyprland window under global `(abs_x, abs_y)` on an active workspace.
-fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
-    let mons_out = Command::new("hyprctl")
-        .args(["monitors", "-j"])
+fn query_hypr_follow_mouse(hypr_sock: Option<&Path>) -> i32 {
+    if let Some(sock) = hypr_sock
+        && let Ok(text) = hyprland_ipc(sock, "j/getoption input:follow_mouse")
+    {
+        return parse_follow_mouse_int(&text);
+    }
+    let Ok(out) = Command::new("hyprctl")
+        .args(["getoption", "input:follow_mouse", "-j"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
-    if !mons_out.status.success() {
-        return None;
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
     }
-    let mons_text = String::from_utf8_lossy(&mons_out.stdout);
-    let mut active_ws_ids: Vec<i32> = Vec::new();
-    for seg in mons_text.split("\"activeWorkspace\"") {
-        if let Some(pos) = seg.find("\"id\"")
-            && let Some(rest) = seg[pos + 4..].trim_start().strip_prefix(':')
-        {
-            let num: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| *c == '-' || c.is_ascii_digit())
-                .collect();
-            if let Ok(id) = num.parse::<i32>() {
-                active_ws_ids.push(id);
-            }
-        }
-    }
+    parse_follow_mouse_int(&String::from_utf8_lossy(&out.stdout))
+}
 
-    let clients_out = Command::new("hyprctl")
-        .args(["clients", "-j"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !clients_out.status.success() {
-        return None;
-    }
-    let json = String::from_utf8_lossy(&clients_out.stdout);
-
-    fn parse_pair(obj: &str, key: &str) -> Option<(i32, i32)> {
+/// Find the visible Hyprland window under logical `(lx, ly)` on `active_ws_id`.
+fn find_hovered_window_in_json(
+    json: &str,
+    lx: f64,
+    ly: f64,
+    active_ws_id: Option<i32>,
+) -> Option<String> {
+    fn parse_pair(obj: &str, key: &str) -> Option<(f64, f64)> {
         let pat = format!("\"{key}\"");
         let pos = obj.find(&pat)?;
         let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
         let inner = rest.strip_prefix('[')?;
         let end = inner.find(']')?;
         let mut parts = inner[..end].split(',');
-        let a: i32 = parts.next()?.trim().parse().ok()?;
-        let b: i32 = parts.next()?.trim().parse().ok()?;
+        let a: f64 = parts.next()?.trim().parse().ok()?;
+        let b: f64 = parts.next()?.trim().parse().ok()?;
         Some((a, b))
     }
 
@@ -967,7 +1072,7 @@ fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
                     }
                     let Some((ax, ay)) = parse_pair(obj, "at") else { continue };
                     let Some((sw, sh)) = parse_pair(obj, "size") else { continue };
-                    if abs_x < ax || abs_x >= ax + sw || abs_y < ay || abs_y >= ay + sh {
+                    if lx < ax || lx >= ax + sw || ly < ay || ly >= ay + sh {
                         continue;
                     }
                     let ws_id = obj
@@ -982,9 +1087,8 @@ fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
                                 .parse::<i32>()
                                 .ok()
                         });
-                    if let Some(id) = ws_id
-                        && !active_ws_ids.is_empty()
-                        && !active_ws_ids.contains(&id)
+                    if let Some(target_ws) = active_ws_id
+                        && ws_id != Some(target_ws)
                     {
                         continue;
                     }
@@ -994,7 +1098,10 @@ fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
                         .and_then(|r| r.trim_start().strip_prefix('"'))
                         .and_then(|r| r.find('"').map(|e| r[..e].to_owned()));
                     let Some(addr) = addr else { continue };
-                    let floating = obj.contains("\"floating\": true") || obj.contains("\"floating\":true");
+                    let floating = obj.contains("\"floating\": true")
+                        || obj.contains("\"floating\":true")
+                        || obj.contains("\"pinned\": true")
+                        || obj.contains("\"pinned\":true");
                     let fhist = obj
                         .find("\"focusHistoryID\"")
                         .and_then(|p| obj[p + 16..].trim_start().strip_prefix(':'))
@@ -1024,6 +1131,14 @@ fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
 }
 
 fn query_hyprctl_monitors() -> Vec<HyprMonitor> {
+    if let Some(sock) = find_hyprland_socket()
+        && let Ok(resp) = hyprland_ipc(&sock, "j/monitors")
+    {
+        let parsed = parse_hyprctl_monitors_json(&resp);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
     let Ok(out) = Command::new("hyprctl")
         .args(["monitors", "-j"])
         .stdin(Stdio::null())
@@ -1287,18 +1402,44 @@ fn connect_wayland_input(
     let monitor_names: Vec<String> = geoms.iter().filter_map(|g| g.name.clone()).collect();
     let active_name = target_idx.and_then(|idx| geoms[idx].name.clone());
 
-    let min_x = geoms.iter().filter(|g| g.w > 0).map(|g| g.x).min().unwrap_or(0);
-    let min_y = geoms.iter().filter(|g| g.h > 0).map(|g| g.y).min().unwrap_or(0);
-    let follow_mouse = if !hypr_monitors.is_empty() {
-        query_hypr_follow_mouse()
+    let hypr_sock = find_hyprland_socket();
+    let follow_mouse = if !hypr_monitors.is_empty() || hypr_sock.is_some() {
+        query_hypr_follow_mouse(hypr_sock.as_deref())
     } else {
         0
     };
+    let target_hypr = active_name
+        .as_deref()
+        .and_then(|name| hypr_monitors.iter().find(|m| m.name == name))
+        .or_else(|| target_idx.and_then(|idx| hypr_monitors.get(idx)));
+    let (target_mon_x, target_mon_y, target_logical_w, target_logical_h, target_active_ws_id) =
+        if let Some(hm) = target_hypr {
+            let scale = if hm.scale > 0.1 { hm.scale } else { 1.0 };
+            (
+                hm.x,
+                hm.y,
+                (hm.width as f64) / scale,
+                (hm.height as f64) / scale,
+                hm.active_workspace_id,
+            )
+        } else if let Some(g) = target_idx.and_then(|idx| geoms.get(idx)) {
+            (
+                g.x,
+                g.y,
+                f64::from(g.w.max(1)),
+                f64::from(g.h.max(1)),
+                None,
+            )
+        } else {
+            (0, 0, f64::from(stream_w.max(1)), f64::from(stream_h.max(1)), None)
+        };
     let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
     log!(
-        "using lazy global bounding-box zwlr_virtual_pointer_v1 target={:?} follow_mouse={} mapping={:?}",
+        "using lazy global bounding-box zwlr_virtual_pointer_v1 target={:?} follow_mouse={} hypr_sock={:?} ws={:?} mapping={:?}",
         active_name,
         follow_mouse,
+        hypr_sock,
+        target_active_ws_id,
         mapping
     );
     let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
@@ -1318,10 +1459,15 @@ fn connect_wayland_input(
             last_pointer_activity: Mutex::new(None),
             last_xy: Mutex::new(None),
             follow_mouse,
+            hypr_sock,
+            target_mon_x,
+            target_mon_y,
+            target_logical_w,
+            target_logical_h,
+            target_active_ws_id,
             last_focus_check: Mutex::new(Instant::now() - Duration::from_secs(1)),
             last_focused_addr: Mutex::new(None),
-            min_x,
-            min_y,
+            pending_hover_coords: Mutex::new(None),
             keyboard,
             width: stream_w,
             height: stream_h,
@@ -3959,5 +4105,29 @@ mod tests {
         assert_eq!(misses4, 1);
         assert_eq!(ops4.len(), 1);
         assert!(matches!(ops4[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));
+    }
+
+    #[test]
+    fn hovered_window_hit_test_prefers_floating_and_filters_workspace() {
+        let clients = r#"[
+            {"address":"0x111","mapped":true,"hidden":false,"at":[0,0],"size":[960,1080],"workspace":{"id":2},"floating":false,"pinned":false,"focusHistoryID":2},
+            {"address":"0x222","mapped":true,"hidden":false,"at":[200,200],"size":[400,300],"workspace":{"id":2},"floating":true,"pinned":false,"focusHistoryID":1},
+            {"address":"0x333","mapped":true,"hidden":false,"at":[960,0],"size":[960,1080],"workspace":{"id":5},"floating":false,"pinned":false,"focusHistoryID":0}
+        ]"#;
+        // Over floating window on workspace 2 -> returns floating 0x222.
+        assert_eq!(
+            find_hovered_window_in_json(clients, 300.0, 300.0, Some(2)).as_deref(),
+            Some("0x222")
+        );
+        // Over tiled window on workspace 2 -> returns tiled 0x111.
+        assert_eq!(
+            find_hovered_window_in_json(clients, 100.0, 100.0, Some(2)).as_deref(),
+            Some("0x111")
+        );
+        // Over workspace 5 window while workspace 2 is active -> returns None (empty space).
+        assert_eq!(
+            find_hovered_window_in_json(clients, 1200.0, 300.0, Some(2)),
+            None
+        );
     }
 }
