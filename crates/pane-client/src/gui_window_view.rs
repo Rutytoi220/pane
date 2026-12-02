@@ -12,8 +12,8 @@ use pane_proto::ClientMsg;
 
 use crate::theme;
 
-const XK_CONTROL_L: u32 = 0xffe3;
-const XK_SHIFT_L: u32 = 0xffe1;
+pub(crate) const XK_CONTROL_L: u32 = 0xffe3;
+pub(crate) const XK_SHIFT_L: u32 = 0xffe1;
 
 pub struct GuiWindowPane {
     pub id: u32,
@@ -290,14 +290,14 @@ pub fn show_gui_window(
     clicked
 }
 
-fn send_combo(win_id: u32, modifier_ks: u32, key_ks: u32, out: &mut Vec<ClientMsg>) {
+pub(crate) fn send_combo(win_id: u32, modifier_ks: u32, key_ks: u32, out: &mut Vec<ClientMsg>) {
     out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true });
     out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true });
     out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: false });
     out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: false });
 }
 
-fn char_to_keysym(ch: char) -> Option<u32> {
+pub(crate) fn char_to_keysym(ch: char) -> Option<u32> {
     let cp = ch as u32;
     if (0x20..=0x7e).contains(&cp) {
         Some(cp)
@@ -308,7 +308,7 @@ fn char_to_keysym(ch: char) -> Option<u32> {
     }
 }
 
-fn special_key_to_keysym(key: Key) -> Option<u32> {
+pub(crate) fn special_key_to_keysym(key: Key) -> Option<u32> {
     Some(match key {
         Key::Enter => 0xff0d,
         Key::Backspace => 0xff08,
@@ -340,7 +340,7 @@ fn special_key_to_keysym(key: Key) -> Option<u32> {
     })
 }
 
-fn letter_key_to_keysym(key: Key, shift: bool) -> Option<u32> {
+pub(crate) fn letter_key_to_keysym(key: Key, shift: bool) -> Option<u32> {
     let base = match key {
         Key::A => b'a',
         Key::B => b'b',
