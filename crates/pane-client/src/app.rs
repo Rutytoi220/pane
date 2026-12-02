@@ -437,7 +437,15 @@ impl PaneApp {
             .map(|t| t.rx.try_iter().collect())
             .unwrap_or_default();
 
-        for ev in events {
+        let last_desktop_jpeg_idx = events.iter().rposition(|ev| {
+            matches!(
+                ev,
+                TransportEvent::Msg { msg: HostMsg::GuiFrameJpeg { win_id, .. }, .. }
+                    if *win_id == WAYLAND_DESKTOP_WIN_ID
+            )
+        });
+
+        for (idx, ev) in events.into_iter().enumerate() {
             match ev {
                 TransportEvent::Sent { wire_bytes } => self.metrics.record_tx(wire_bytes),
                 TransportEvent::Stderr(line) => {
@@ -452,6 +460,18 @@ impl PaneApp {
                 }
                 TransportEvent::Msg { msg, wire_bytes } => {
                     self.metrics.record_rx(wire_bytes);
+                    // Discard stale desktop frames when a newer GuiFrameJpeg is already in this batch.
+                    if let Some(last_idx) = last_desktop_jpeg_idx
+                        && idx < last_idx
+                        && matches!(
+                            msg,
+                            HostMsg::GuiFrameJpeg { win_id, .. }
+                                | HostMsg::GuiWindowDamage { win_id, .. }
+                                if win_id == WAYLAND_DESKTOP_WIN_ID
+                        )
+                    {
+                        continue;
+                    }
                     self.handle_host_msg(ctx, msg, &mut outgoing);
                 }
             }
@@ -654,6 +674,24 @@ impl PaneApp {
                     }
                 } else if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     g.apply_damage(ctx, x, y, width, height, &rgba_lz4);
+                }
+            }
+            HostMsg::GuiFrameJpeg { win_id, width, height, jpeg } => {
+                if win_id == WAYLAND_DESKTOP_WIN_ID
+                    && let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+                {
+                    let rgba = img.to_rgba8();
+                    let dw = (rgba.width() as u16).max(1);
+                    let dh = (rgba.height() as u16).max(1);
+                    let _ = (width, height);
+                    if self.stream_size != Some((dw, dh)) {
+                        self.stream_size = Some((dw, dh));
+                        self.desktop_tex = None;
+                    }
+                    self.desktop_frame = rgba.into_raw();
+                    self.desktop_frame_dirty = true;
+                    self.live_desktop_active = true;
+                    ctx.request_repaint();
                 }
             }
             HostMsg::GuiWindowClosed { win_id } => {

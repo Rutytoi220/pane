@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use pane_proto::HostMsg;
@@ -541,8 +541,10 @@ pub fn map_virtual_pointer_coords(
 /// Connect to `$WAYLAND_DISPLAY` and create an absolute virtual pointer + keyboard,
 /// scoping the virtual pointer to the captured monitor when supported.
 fn connect_wayland_input(
-    width: u32,
-    height: u32,
+    stream_w: u32,
+    stream_h: u32,
+    native_w: u32,
+    native_h: u32,
     stream_pos: Option<(i32, i32)>,
     monitor_index: Option<u32>,
 ) -> Result<WaylandVirtualInput, String> {
@@ -580,7 +582,7 @@ fn connect_wayland_input(
     }
 
     let geoms: Vec<OutputGeometry> = state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect();
-    let target_idx = select_target_output(&geoms, width, height, stream_pos, monitor_index);
+    let target_idx = select_target_output(&geoms, native_w, native_h, stream_pos, monitor_index);
 
     let (pointer, mapping) = if vp_mgr.version() >= 2
         && let Some(idx) = target_idx
@@ -597,10 +599,10 @@ fn connect_wayland_input(
         );
         (
             vp_mgr.create_virtual_pointer_with_output(Some(&seat), Some(target_out), &qh, ()),
-            PointerMapping::MonitorLocal { width, height },
+            PointerMapping::MonitorLocal { width: stream_w, height: stream_h },
         )
     } else {
-        let mapping = compute_global_pointer_mapping(&geoms, target_idx, width, height);
+        let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
         log!("using unscoped zwlr_virtual_pointer_v1 fallback mapping: {:?}", mapping);
         (vp_mgr.create_virtual_pointer(Some(&seat), &qh, ()), mapping)
     };
@@ -616,8 +618,8 @@ fn connect_wayland_input(
         conn,
         pointer,
         keyboard,
-        width,
-        height,
+        width: stream_w,
+        height: stream_h,
         mapping,
         mods_depressed: AtomicU32::new(0),
         dead: AtomicBool::new(false),
@@ -1317,6 +1319,8 @@ pub fn spawn_desktop_stream(
     ei: SharedEi,
     wayland_input: SharedWaylandInput,
     monitor_index: Option<u32>,
+    max_width: u16,
+    max_height: u16,
 ) -> WaylandDesktopStream {
     let active = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1327,7 +1331,16 @@ pub fn spawn_desktop_stream(
         .name("wayland-screencast".into())
         .spawn(move || {
             ensure_session_env();
-            if let Err(msg) = run_screencast_loop(active_bg, stop_bg, &outbox, &ei, &wayland_input, monitor_index) {
+            if let Err(msg) = run_screencast_loop(
+                active_bg,
+                stop_bg,
+                &outbox,
+                &ei,
+                &wayland_input,
+                monitor_index,
+                max_width,
+                max_height,
+            ) {
                 log!("wayland desktop stream stopped: {msg}");
                 outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
             }
@@ -1361,6 +1374,8 @@ fn run_screencast_loop(
     ei: &SharedEi,
     wayland_input: &SharedWaylandInput,
     monitor_index: Option<u32>,
+    max_width: u16,
+    max_height: u16,
 ) -> Result<(), String> {
     // KWin direct EIS (KDE) is connected up-front by `gui_bridge`, so a plain
     // ScreenCast session only provides frames. Otherwise establish ONE combined
@@ -1398,18 +1413,26 @@ fn run_screencast_loop(
         }
     };
 
+    let (stream_w, stream_h) = scaled_dimensions(width, height, max_width, max_height);
+
     // Frame coordinates reported by the client are stream-frame sized; teach
-    // the injector the size (needed for the KWin path, where EIS connects before
-    // any stream exists). Harmless elsewhere — same values, set twice at most.
+    // the injector the downscaled size.
     if let Some(inj) = lock_ei(ei).as_ref() {
-        inj.set_stream_size(u32::from(width), u32::from(height));
+        inj.set_stream_size(u32::from(stream_w), u32::from(stream_h));
     }
 
     // ScreenCast-only (no EIS injector): fall back to native wlroots/Hyprland
     // virtual pointer + keyboard so input still works without /dev/uinput.
     let has_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
     if !has_ei {
-        match connect_wayland_input(u32::from(width), u32::from(height), stream_pos, monitor_index) {
+        match connect_wayland_input(
+            u32::from(stream_w),
+            u32::from(stream_h),
+            u32::from(width),
+            u32::from(height),
+            stream_pos,
+            monitor_index,
+        ) {
             Ok(wi) => {
                 *lock_wayland_input(wayland_input) = Some(wi);
                 log!("connected native Wayland virtual pointer + keyboard (wlroots/Hyprland)");
@@ -1418,7 +1441,7 @@ fn run_screencast_loop(
         }
     }
 
-    let result = capture_pw_frames(node_id, width, height, pw_fd, active, stop, outbox);
+    let result = capture_pw_frames(node_id, stream_w, stream_h, pw_fd, active, stop, outbox);
 
     *lock_wayland_input(wayland_input) = None;
     if installed_ei {
@@ -1426,6 +1449,58 @@ fn run_screencast_loop(
     }
     drop(session_keepalive);
     result
+}
+
+/// Fit `(native_w, native_h)` inside `(max_w, max_h)` while preserving aspect
+/// ratio and rounding to even pixel dimensions (>= 2).
+pub fn scaled_dimensions(native_w: u16, native_h: u16, max_w: u16, max_h: u16) -> (u16, u16) {
+    let nw = native_w.max(2);
+    let nh = native_h.max(2);
+    let mw = max_w.max(2);
+    let mh = max_h.max(2);
+    if nw <= mw && nh <= mh {
+        return ((nw & !1).max(2), (nh & !1).max(2));
+    }
+    let scale_w = f64::from(mw) / f64::from(nw);
+    let scale_h = f64::from(mh) / f64::from(nh);
+    let scale = scale_w.min(scale_h);
+    let sw = ((f64::from(nw) * scale).round() as u16).clamp(2, mw);
+    let sh = ((f64::from(nh) * scale).round() as u16).clamp(2, mh);
+    ((sw & !1).max(2), (sh & !1).max(2))
+}
+
+fn has_gst_jpegenc() -> bool {
+    Command::new("gst-inspect-1.0")
+        .arg("jpegenc")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Extract the next complete JPEG frame (`0xFF 0xD8` ..= `0xFF 0xD9`) from `buf`,
+/// draining consumed bytes and leaving any trailing partial frame in `buf`.
+pub fn extract_next_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let soi = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    if soi > 0 {
+        buf.drain(..soi);
+    }
+    let eoi_rel = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
+    let end = 2 + eoi_rel + 2;
+    let frame = buf[..end].to_vec();
+    buf.drain(..end);
+    Some(frame)
+}
+
+enum LatestPayload {
+    Jpeg(Vec<u8>),
+    Rgba(Vec<u8>),
+}
+
+struct LatestFrameState {
+    frame: Option<LatestPayload>,
+    closed: bool,
 }
 
 fn capture_pw_frames(
@@ -1437,28 +1512,47 @@ fn capture_pw_frames(
     stop: Arc<AtomicBool>,
     outbox: &Outbox,
 ) -> Result<(), String> {
-    log!("starting PipeWire Wayland desktop capture: node={node_id} ({width}x{height})");
+    let use_jpeg = has_gst_jpegenc();
+    log!(
+        "starting PipeWire Wayland desktop capture: node={node_id} ({width}x{height}, 30fps, codec={})",
+        if use_jpeg { "jpeg" } else { "rgba-dirty-lz4" }
+    );
 
     let raw_pw_fd = pw_fd.as_raw_fd();
     let mut cmd = Command::new("gst-launch-1.0");
-    cmd.args([
-        "-q",
-        "pipewiresrc",
-        "fd=3",
-        &format!("path={node_id}"),
-        "do-timestamp=true",
-        "keepalive-time=1000",
-        "!",
-        "videoconvert",
-        "!",
-        &format!("video/x-raw,format=RGBA,width={width},height={height}"),
-        "!",
-        "fdsink",
-        "fd=1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    let caps_fps = "video/x-raw,framerate=30/1";
+    let caps_scale = format!("video/x-raw,width={width},height={height}");
+    let caps_rgba = format!("video/x-raw,format=RGBA,width={width},height={height}");
+    let mut args = vec![
+        "-q".to_owned(),
+        "pipewiresrc".to_owned(),
+        "fd=3".to_owned(),
+        format!("path={node_id}"),
+        "do-timestamp=true".to_owned(),
+        "keepalive-time=1000".to_owned(),
+        "!".to_owned(),
+        "videorate".to_owned(),
+        "!".to_owned(),
+        caps_fps.to_owned(),
+        "!".to_owned(),
+        "videoscale".to_owned(),
+        "!".to_owned(),
+        caps_scale,
+        "!".to_owned(),
+        "videoconvert".to_owned(),
+        "!".to_owned(),
+    ];
+    if use_jpeg {
+        args.extend(["jpegenc".to_owned(), "quality=75".to_owned(), "!".to_owned()]);
+    } else {
+        args.extend([caps_rgba, "!".to_owned()]);
+    }
+    args.extend(["fdsink".to_owned(), "fd=1".to_owned()]);
+
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     // SAFETY: dup2 the PipeWire remote socket onto fd 3 in the child before exec.
     unsafe {
@@ -1501,62 +1595,148 @@ fn capture_pw_frames(
         height,
     });
 
+    // Single-slot latest-frame buffer decoupling the GStreamer reader from the
+    // SSH writer: any unsent older frame is overwritten in place.
+    let slot = Arc::new((
+        Mutex::new(LatestFrameState { frame: None, closed: false }),
+        Condvar::new(),
+    ));
+    let slot_reader = Arc::clone(&slot);
+    let stop_reader = Arc::clone(&stop);
+    let active_reader = Arc::clone(&active);
     let frame_bytes = (width as usize) * (height as usize) * 4;
+
+    let reader_handle = thread::Builder::new()
+        .name("pane-gst-reader".into())
+        .spawn(move || {
+            if use_jpeg {
+                let mut stream_buf = Vec::with_capacity(256 * 1024);
+                let mut chunk = [0u8; 64 * 1024];
+                while !stop_reader.load(Ordering::Relaxed) {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            stream_buf.extend_from_slice(&chunk[..n]);
+                            let mut latest = None;
+                            while let Some(jpeg) = extract_next_jpeg(&mut stream_buf) {
+                                latest = Some(jpeg);
+                            }
+                            if let Some(jpeg) = latest
+                                && active_reader.load(Ordering::Relaxed)
+                            {
+                                let (lock, cvar) = &*slot_reader;
+                                if let Ok(mut st) = lock.lock() {
+                                    st.frame = Some(LatestPayload::Jpeg(jpeg));
+                                    cvar.notify_one();
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            log!("PipeWire gst JPEG stream ended: {e}");
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut cur_frame = vec![0u8; frame_bytes];
+                while !stop_reader.load(Ordering::Relaxed) {
+                    if let Err(e) = read_exact_or_eof(&mut stdout, &mut cur_frame) {
+                        log!("PipeWire gst stream ended: {e}");
+                        break;
+                    }
+                    if !active_reader.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (lock, cvar) = &*slot_reader;
+                    if let Ok(mut st) = lock.lock() {
+                        st.frame = Some(LatestPayload::Rgba(cur_frame.clone()));
+                        cvar.notify_one();
+                    }
+                }
+            }
+            let (lock, cvar) = &*slot_reader;
+            if let Ok(mut st) = lock.lock() {
+                st.closed = true;
+                cvar.notify_all();
+            }
+        })
+        .map_err(|e| format!("spawn gst reader: {e}"))?;
+
     let mut prev_frame = vec![0u8; frame_bytes];
-    let mut cur_frame = vec![0u8; frame_bytes];
     let mut have_first = false;
-    let mut last_sent = Instant::now() - Duration::from_secs(1);
 
-    while !stop.load(Ordering::Relaxed) {
-        if let Err(e) = read_exact_or_eof(&mut stdout, &mut cur_frame) {
-            log!("PipeWire gst stream ended: {e}");
-            break;
-        }
-        if !active.load(Ordering::Relaxed) {
-            continue;
-        }
-        if last_sent.elapsed() < Duration::from_millis(33) {
-            continue;
-        }
-
-        if !have_first {
-            let rgba_lz4 = lz4_flex::compress_prepend_size(&cur_frame);
-            if !outbox.send_bulk(HostMsg::GuiWindowDamage {
-                win_id: WAYLAND_DESKTOP_WIN_ID,
-                x: 0,
-                y: 0,
-                width,
-                height,
-                rgba_lz4,
-            }) {
-                break;
+    'outer: loop {
+        let payload = {
+            let (lock, cvar) = &*slot;
+            let Ok(mut st) = lock.lock() else { break 'outer };
+            while st.frame.is_none() && !st.closed && !stop.load(Ordering::Relaxed) {
+                st = match cvar.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => break 'outer,
+                };
             }
-            prev_frame.copy_from_slice(&cur_frame);
-            have_first = true;
-            last_sent = Instant::now();
-            continue;
-        }
-
-        if let Some((rx, ry, rw, rh)) = compute_rgba_diff_rect(&prev_frame, &cur_frame, width, height) {
-            let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
-            let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
-            if !outbox.send_bulk(HostMsg::GuiWindowDamage {
-                win_id: WAYLAND_DESKTOP_WIN_ID,
-                x: rx,
-                y: ry,
-                width: rw,
-                height: rh,
-                rgba_lz4,
-            }) {
-                break;
+            if stop.load(Ordering::Relaxed) {
+                break 'outer;
             }
-            prev_frame.copy_from_slice(&cur_frame);
-            last_sent = Instant::now();
+            match st.frame.take() {
+                Some(p) => p,
+                None if st.closed => break 'outer,
+                None => continue 'outer,
+            }
+        };
+
+        match payload {
+            LatestPayload::Jpeg(jpeg) => {
+                if !outbox.send_latest_desktop(HostMsg::GuiFrameJpeg {
+                    win_id: WAYLAND_DESKTOP_WIN_ID,
+                    width,
+                    height,
+                    jpeg,
+                }) {
+                    break;
+                }
+            }
+            LatestPayload::Rgba(cur_frame) => {
+                if !have_first {
+                    let rgba_lz4 = lz4_flex::compress_prepend_size(&cur_frame);
+                    if !outbox.send_bulk(HostMsg::GuiWindowDamage {
+                        win_id: WAYLAND_DESKTOP_WIN_ID,
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                        rgba_lz4,
+                    }) {
+                        break;
+                    }
+                    prev_frame.copy_from_slice(&cur_frame);
+                    have_first = true;
+                } else if let Some((rx, ry, rw, rh)) =
+                    compute_rgba_diff_rect(&prev_frame, &cur_frame, width, height)
+                {
+                    let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
+                    let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
+                    if !outbox.send_bulk(HostMsg::GuiWindowDamage {
+                        win_id: WAYLAND_DESKTOP_WIN_ID,
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                        rgba_lz4,
+                    }) {
+                        break;
+                    }
+                    prev_frame.copy_from_slice(&cur_frame);
+                }
+            }
         }
     }
 
+    stop.store(true, Ordering::Relaxed);
     let _ = child.kill();
     let _ = child.wait();
+    let _ = reader_handle.join();
     Ok(())
 }
 
@@ -2085,5 +2265,20 @@ mod tests {
             map_virtual_pointer_coords(&global_right, 100.0, 200.0, 1920, 1080),
             (1920 + 2560 + 100, 200, 1920 + 2560 + 1920, 1440)
         );
+    }
+
+    #[test]
+    fn downscales_preserving_aspect_and_extracts_jpegs() {
+        assert_eq!(scaled_dimensions(1920, 1080, 1280, 720), (1280, 720));
+        assert_eq!(scaled_dimensions(2560, 1440, 1280, 720), (1280, 720));
+        assert_eq!(scaled_dimensions(1680, 1050, 1280, 720), (1152, 720));
+        assert_eq!(scaled_dimensions(1024, 600, 1280, 720), (1024, 600));
+
+        let mut buf = vec![0x00, 0x11, 0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0xCC];
+        assert_eq!(extract_next_jpeg(&mut buf), Some(vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]));
+        assert_eq!(extract_next_jpeg(&mut buf), None);
+        buf.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(extract_next_jpeg(&mut buf), Some(vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9]));
+        assert!(buf.is_empty());
     }
 }

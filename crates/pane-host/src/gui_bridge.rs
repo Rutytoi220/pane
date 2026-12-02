@@ -62,11 +62,11 @@ pub struct GuiBridge {
 }
 
 impl GuiBridge {
-    pub fn spawn(outbox: Outbox) -> Self {
+    pub fn spawn(outbox: Outbox, max_width: u16, max_height: u16) -> Self {
         let (tx, rx) = unbounded();
         let handle = thread::Builder::new()
             .name("gui-bridge".into())
-            .spawn(move || bridge_loop(rx, outbox))
+            .spawn(move || bridge_loop(rx, outbox, max_width, max_height))
             .expect("spawn gui bridge");
         Self { tx, handle: Some(handle) }
     }
@@ -199,7 +199,7 @@ impl Drop for X11State {
     }
 }
 
-fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox) {
+fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox, max_width: u16, max_height: u16) {
     let mut x11: Option<X11State> = None;
     let tick = crossbeam_channel::tick(CAPTURE_TICK);
 
@@ -235,7 +235,7 @@ fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox) {
                         }
                     }
                     if let Some(st) = x11.as_mut()
-                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index)
+                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, max_width, max_height)
                     {
                         outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
                     }
@@ -556,6 +556,8 @@ impl X11State {
         req_id: u64,
         outbox: &Outbox,
         monitor_index: Option<u32>,
+        max_width: u16,
+        max_height: u16,
     ) -> Result<(), String> {
         let root = self.root;
         let geom = self
@@ -583,7 +585,15 @@ impl X11State {
                     old.stop();
                 }
                 self.wayland_stream =
-                    Some(wayland_bridge::spawn_desktop_stream(req_id, outbox.clone(), self.ei.clone(), self.wayland_input.clone(), monitor_index));
+                    Some(wayland_bridge::spawn_desktop_stream(
+                        req_id,
+                        outbox.clone(),
+                        self.ei.clone(),
+                        self.wayland_input.clone(),
+                        monitor_index,
+                        max_width,
+                        max_height,
+                    ));
                 if adopted > 0 {
                     log!("adopted {adopted} Xwayland window(s) alongside Wayland desktop stream");
                 }
