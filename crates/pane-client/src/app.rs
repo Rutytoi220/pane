@@ -90,8 +90,16 @@ pub struct PaneApp {
     live_desktop_active: bool,
     /// Last known stream frame size (reported from host).
     stream_size: Option<(u16, u16)>,
-    /// Damage region and raw RGBA pixels received during the current tick.
-    pending_damage: Option<(u16, u16, u16, u16, &'static [u8])>,
+    /// Persistent full-frame RGBA buffer for the live desktop stream. Damage
+    /// patches from the host are blitted into this at their `(x, y)` offset.
+    desktop_frame: Vec<u8>,
+    /// True when `desktop_frame` holds new pixels that need a texture upload.
+    desktop_frame_dirty: bool,
+    /// Cached GPU texture for the live desktop stream (reused across frames).
+    desktop_tex: Option<egui::TextureHandle>,
+    /// Screen-space rect where the stream image was last drawn (aspect-fit).
+    /// Used to map local pointer coordinates into stream-pixel coordinates.
+    desktop_image_rect: Option<Rect>,
     fullscreen_mode: bool,
     pending_fullscreen: bool,
 
@@ -139,7 +147,10 @@ impl PaneApp {
             pending_live_desktop: false,
             live_desktop_active: false,
             stream_size: None,
-            pending_damage: None,
+            desktop_frame: Vec::new(),
+            desktop_frame_dirty: false,
+            desktop_tex: None,
+            desktop_image_rect: None,
             fullscreen_mode: false,
             pending_fullscreen: false,
             pending_monitor_index: usize::MAX,
@@ -508,15 +519,26 @@ impl PaneApp {
                 self.notify(message, if ok { theme::ACCENT_GREEN } else { theme::ACCENT_CORAL });
             }
             HostMsg::GuiWindowOpened { win_id, title, width, height } => {
-                if let Some(existing) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
+                if win_id == WAYLAND_DESKTOP_WIN_ID {
+                    // Live Desktop stream: record dimensions and (re)allocate the
+                    // persistent full-frame buffer so damage patches can be blitted.
+                    self.stream_size = Some((width, height));
+                    let frame_len = width as usize * height as usize * 4;
+                    self.desktop_frame = vec![0u8; frame_len];
+                    self.desktop_frame_dirty = true;
+                    self.desktop_tex = None;
+                    self.live_desktop_active = true;
+                } else if let Some(existing) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     existing.title = title;
                     existing.open = true;
                     existing.apply_resize(ctx, width, height);
                 } else {
                     self.gui_windows.push(GuiWindowPane::new(win_id, self.active_workspace, title, width, height));
                 }
-                self.active_window = Some(WinKey::GuiApp(win_id));
-                self.focused_term = None;
+                if win_id != WAYLAND_DESKTOP_WIN_ID {
+                    self.active_window = Some(WinKey::GuiApp(win_id));
+                    self.focused_term = None;
+                }
             }
             HostMsg::GuiWindowResized { win_id, width, height } => {
                 if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
@@ -524,14 +546,39 @@ impl PaneApp {
                 }
             }
             HostMsg::GuiWindowDamage { win_id, x, y, width, height, rgba_lz4 } => {
-                // Desktop stream frame (WAYLAND_DESKTOP_WIN_ID) — track stream size & pending damage.
+                // Desktop stream frame (WAYLAND_DESKTOP_WIN_ID): the host sends the
+                // first frame in full, then only dirty sub-rects. Blit each patch
+                // into the persistent full-frame buffer at its (x, y) offset.
                 if win_id == WAYLAND_DESKTOP_WIN_ID {
                     if let Some((sw, sh)) = self.stream_size {
-                        let _ = (sw as usize, sh as usize);
-                        let decompressed = lz4_flex::decompress_size_prepended(&rgba_lz4)
+                        let (sw, sh) = (sw as usize, sh as usize);
+                        let frame_len = sw * sh * 4;
+                        if self.desktop_frame.len() != frame_len {
+                            self.desktop_frame = vec![0u8; frame_len];
+                            self.desktop_tex = None;
+                        }
+                        let patch = lz4_flex::decompress_size_prepended(&rgba_lz4)
                             .unwrap_or_else(|_| rgba_lz4.to_vec());
-                        let leaked = decompressed.into_boxed_slice();
-                        self.pending_damage = Some((x, y, width, height, unsafe { std::mem::transmute(Box::into_raw(leaked)) }));
+                        let (px, py, pw, ph) =
+                            (x as usize, y as usize, width as usize, height as usize);
+                        let row_bytes = pw * 4;
+                        for row in 0..ph {
+                            let dst_y = py + row;
+                            if dst_y >= sh {
+                                break;
+                            }
+                            let src_off = row * row_bytes;
+                            if src_off + row_bytes > patch.len() {
+                                break;
+                            }
+                            let dst_off = (dst_y * sw + px) * 4;
+                            if dst_off + row_bytes > self.desktop_frame.len() {
+                                break;
+                            }
+                            self.desktop_frame[dst_off..dst_off + row_bytes]
+                                .copy_from_slice(&patch[src_off..src_off + row_bytes]);
+                        }
+                        self.desktop_frame_dirty = true;
                         ctx.request_repaint();
                     }
                 } else if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
@@ -1042,35 +1089,17 @@ impl eframe::App for PaneApp {
                 if self.live_desktop_active && !self.fullscreen_mode {
                     // ── Live Desktop borderless canvas: fill entire frame-edge-to-edge. ──
                     self.render_live_desktop_canvas(ui);
-
-                    // Forward pointer position to remote desktop on hover.
-                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
-                        if workspace_rect.contains(p) {
-                            self.forward_pointer_move(p.x - workspace_rect.left(), p.y - workspace_rect.top());
-                        }
-                    }
-
-                    // Forward scroll and click events when hovering over canvas.
-                    let resp = ui.allocate_rect(workspace_rect, Sense::hover());
-                    if resp.hovered() {
-                        // Forward mouse clicks via egui response helpers.
-                        if resp.clicked_by(PointerButton::Primary) { self.forward_mouse_btn(1, true); }
-                        if resp.clicked_by(PointerButton::Secondary) { self.forward_mouse_btn(3, true); }
-                        if resp.clicked_by(PointerButton::Middle) { self.forward_mouse_btn(2, true); }
-                        // Forward scroll
-                        let smooth = ui.input(|i| i.smooth_scroll_delta);
-                        if smooth.y != 0.0 {
-                            self.forward_scroll(smooth.y as i16);
-                        }
-                    }
+                    // Forward pointer move / button press+release / scroll to remote.
+                    self.forward_live_desktop_input(ui);
 
                 } else if self.fullscreen_mode && self.live_desktop_active {
                     // Full-screen Live Desktop: render the cached stream frame centered with letterbox / pillarbox.
-                    self.render_live_desktop_fullscreen(ui, &ctx);
+                    self.render_live_desktop_fullscreen(ui);
+                    self.forward_live_desktop_input(ui);
 
                     // Keyboard forwarding for Alt+* + Super keys (local shortcuts intercepted).
                     self.forward_keys_for_grab_mode(&mut outgoing);
-                    
+
                 } else {
                     paint_canvas_grid(ui);
 
@@ -1521,65 +1550,154 @@ impl eframe::App for PaneApp {
 } // end impl eframe::App for PaneApp
 
 impl PaneApp {
-    /// Render the latest damage frame as a borderless fill across the canvas.
-    fn render_live_desktop_canvas(&mut self, ui: &mut egui::Ui) {
-        if let Some((ox, oy, ow, _oh, raw_rgba)) = self.pending_damage.take() {
-            if let Some((sw, sh)) = self.stream_size {
-                let w = sw as usize;
-                let h = sh as usize;
-                // Reconstruct ColorImage from leaked raw data.
-                let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], raw_rgba);
-                let tex = ui.ctx().load_texture("live_desktop_frame", ci, egui::TextureOptions::default());
-                let img = egui::Image::new(&tex).shrink_to_fit();
-
-                // Center in canvas preserving aspect ratio (letterbox / pillarbox).
-                let avail = ui.available_rect_before_wrap();
-                let _dw = avail.width() as i32;
-                let _dh = avail.height() as i32;
-                img.paint_at(ui, avail);
-
-                // Log scale factor for debugging.
-                let _ = (w, h, ox, oy, ow);
-
-            } else {
-                // Stream size not yet known — show a placeholder.
-                let avail = ui.available_rect_before_wrap();
-                ui.allocate_space(avail.size());
-            }
-        }
-    } // end render_live_desktop_canvas
-
-    /// Render the stream frame centered in the full viewport.
-    fn render_live_desktop_fullscreen(&self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        if let Some((sw, sh)) = self.stream_size {
-            // TODO: reconstruct ColorImage → Image like render_live_desktop_canvas,
-            //       and target the viewport-sized rect with aspect-ratio crop.
-            let frame_rect = ui.available_rect_before_wrap();
-            ui.allocate_space(frame_rect.size());
-
-            if self.pending_damage.is_none() {
-                return;
-            }
-            let _w = sw as usize;
-            let _h = sh as usize;
+    /// Compute the aspect-fit (letterbox / pillarbox) rect for drawing the
+    /// stream image inside `canvas`, preserving the stream's aspect ratio.
+    fn live_desktop_image_rect(canvas: Rect, sw: u16, sh: u16) -> Rect {
+        let sw = sw.max(1) as f32;
+        let sh = sh.max(1) as f32;
+        let stream_aspect = sw / sh;
+        let canvas_aspect = canvas.width().max(1.0) / canvas.height().max(1.0);
+        if canvas_aspect > stream_aspect {
+            // Canvas wider than stream: pillarbox (bars left/right).
+            let h = canvas.height();
+            let w = (h * stream_aspect).min(canvas.width());
+            let x = canvas.left() + (canvas.width() - w) * 0.5;
+            Rect::from_min_size(Pos2::new(x, canvas.top()), Vec2::new(w, h))
         } else {
-            ui.allocate_space(Vec2::ZERO);
+            // Canvas taller than stream: letterbox (bars top/bottom).
+            let w = canvas.width();
+            let h = (w / stream_aspect).min(canvas.height());
+            let y = canvas.top() + (canvas.height() - h) * 0.5;
+            Rect::from_min_size(Pos2::new(canvas.left(), y), Vec2::new(w, h))
         }
+    }
+
+    /// Upload `desktop_frame` to the cached texture when new pixels arrived.
+    fn sync_desktop_texture(&mut self, ctx: &egui::Context) {
+        let Some((sw, sh)) = self.stream_size else { return };
+        let (sw, sh) = (sw as usize, sh as usize);
+        if sw == 0 || sh == 0 || self.desktop_frame.len() != sw * sh * 4 {
+            return;
+        }
+        if !self.desktop_frame_dirty && self.desktop_tex.is_some() {
+            return;
+        }
+        let ci = egui::ColorImage::from_rgba_unmultiplied([sw, sh], &self.desktop_frame);
+        match self.desktop_tex.as_mut() {
+            Some(tex) => tex.set(ci, egui::TextureOptions::default()),
+            None => {
+                self.desktop_tex = Some(ctx.load_texture(
+                    "live_desktop_frame",
+                    ci,
+                    egui::TextureOptions::default(),
+                ));
+            }
+        }
+        self.desktop_frame_dirty = false;
+    }
+
+    /// Render the live desktop stream into the canvas, aspect-fit, and record the
+    /// drawn rect so pointer input can be mapped back into stream-pixel space.
+    fn render_live_desktop_canvas(&mut self, ui: &mut egui::Ui) {
+        let canvas = ui.available_rect_before_wrap();
+        ui.allocate_space(canvas.size());
+        let Some((sw, sh)) = self.stream_size else {
+            self.desktop_image_rect = None;
+            return;
+        };
+        self.sync_desktop_texture(ui.ctx());
+        let image_rect = Self::live_desktop_image_rect(canvas, sw, sh);
+        if let Some(tex) = self.desktop_tex.clone() {
+            let img = egui::Image::new(&tex).fit_to_exact_size(image_rect.size());
+            img.paint_at(ui, image_rect);
+        }
+        self.desktop_image_rect = Some(image_rect);
+    }
+
+    /// Fullscreen variant: the CentralPanel already spans the whole viewport, so
+    /// this shares the canvas renderer.
+    fn render_live_desktop_fullscreen(&mut self, ui: &mut egui::Ui) {
+        self.render_live_desktop_canvas(ui);
+    }
+
+    /// Map a screen-space pointer position to stream-pixel coordinates using the
+    /// last drawn image rect. Returns `None` when the pointer is outside the image.
+    fn map_pointer_to_stream(&self, p: Pos2) -> Option<(i16, i16)> {
+        let rect = self.desktop_image_rect?;
+        let (sw, sh) = self.stream_size?;
+        if !rect.contains(p) || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let nx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let ny = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let sx = (nx * sw as f32).round() as i32;
+        let sy = (ny * sh as f32).round() as i32;
+        Some((
+            sx.clamp(0, i16::MAX as i32) as i16,
+            sy.clamp(0, i16::MAX as i32) as i16,
+        ))
     }
 
     /// Forward pointer position to the remote host's desktop.
-    fn forward_pointer_move(&self, _x: f32, _y: f32) {
-        // TODO: queue GuiMouseMove with win_id = WAYLAND_DESKTOP_WIN_ID into outgoing transport.
+    fn forward_pointer_move(&self, p: Pos2) {
+        if let Some((x, y)) = self.map_pointer_to_stream(p) {
+            self.send(ClientMsg::GuiMouseMove { win_id: WAYLAND_DESKTOP_WIN_ID, x, y });
+        }
     }
 
-    /// Forward mouse button event to the remote desktop.
-    fn forward_mouse_btn(&self, _button: u8, _pressed: bool) {
-        // TODO: queue GuiMouseButton with win_id = WAYLAND_DESKTOP_WIN_ID.
+    /// Forward a mouse button press/release to the remote desktop.
+    fn forward_mouse_btn(&self, button: u8, pressed: bool, p: Pos2) {
+        if let Some((x, y)) = self.map_pointer_to_stream(p) {
+            self.send(ClientMsg::GuiMouseButton {
+                win_id: WAYLAND_DESKTOP_WIN_ID,
+                button,
+                pressed,
+                x,
+                y,
+            });
+        }
     }
 
     /// Forward scroll delta to the remote desktop.
-    fn forward_scroll(&self, _dy: i16) {
-        // TODO: queue GuiScroll with win_id = WAYLAND_DESKTOP_WIN_ID.
+    fn forward_scroll(&self, dy: i16, p: Pos2) {
+        if dy == 0 {
+            return;
+        }
+        if let Some((x, y)) = self.map_pointer_to_stream(p) {
+            self.send(ClientMsg::GuiScroll { win_id: WAYLAND_DESKTOP_WIN_ID, delta_y: dy, x, y });
+        }
+    }
+
+    /// Read pointer/button/scroll input and forward it to the remote desktop when
+    /// the cursor is over the streamed image.
+    fn forward_live_desktop_input(&self, ui: &egui::Ui) {
+        let (hover, pp, pr, sp, sr, mp, mr, scroll) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.button_released(PointerButton::Primary),
+                i.pointer.button_pressed(PointerButton::Secondary),
+                i.pointer.button_released(PointerButton::Secondary),
+                i.pointer.button_pressed(PointerButton::Middle),
+                i.pointer.button_released(PointerButton::Middle),
+                i.smooth_scroll_delta.y,
+            )
+        });
+        let Some(p) = hover else { return };
+        let over = self.desktop_image_rect.map(|r| r.contains(p)).unwrap_or(false);
+        if !over {
+            return;
+        }
+        self.forward_pointer_move(p);
+        if pp { self.forward_mouse_btn(1, true, p); }
+        if pr { self.forward_mouse_btn(1, false, p); }
+        if sp { self.forward_mouse_btn(3, true, p); }
+        if sr { self.forward_mouse_btn(3, false, p); }
+        if mp { self.forward_mouse_btn(2, true, p); }
+        if mr { self.forward_mouse_btn(2, false, p); }
+        if scroll != 0.0 {
+            self.forward_scroll(scroll as i16, p);
+        }
     }
 
     /// Forward Alt+* and Super keys to the remote host when grab mode is active,
