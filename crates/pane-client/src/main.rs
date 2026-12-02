@@ -14,7 +14,6 @@ mod transport;
 mod viewer_view;
 
 use std::fs::OpenOptions;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -52,6 +51,11 @@ struct Args {
     /// Terminal-only mode (no live desktop stream).
     #[arg(long)]
     shell: bool,
+
+    /// Auto-open a terminal tab on connect (GUI desktop mode opens the Live
+    /// Desktop stream unobstructed by default).
+    #[arg(long)]
+    terminal: bool,
 
     /// Automatically reset a changed remote host key (`ssh-keygen -R`) and retry
     /// instead of prompting in the GUI.
@@ -92,6 +96,7 @@ fn main() -> Result<()> {
     }
 
     let shell = args.shell;
+    let terminal = args.terminal;
     let trust_new_host = args.trust_new_host;
     let title = format!("pane - {}", mode.label());
     let native_options = eframe::NativeOptions {
@@ -107,22 +112,38 @@ fn main() -> Result<()> {
         native_options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::PaneApp::new(cc.egui_ctx.clone(), mode, !shell, trust_new_host)))
+            Ok(Box::new(app::PaneApp::new(
+                cc.egui_ctx.clone(),
+                mode,
+                !shell,
+                terminal,
+                trust_new_host,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
     .context("failed to start native GPU workspace")
 }
 
-/// Re-exec `pane` in a new session (`setsid`) with stdio detached from the
-/// launching terminal so the shell prompt returns immediately and doesn't stay
-/// open with remote logs. Logs go to `~/.local/state/pane/pane.log`.
-fn spawn_detached() -> Result<()> {
-    let exe = std::env::current_exe().context("locate current pane executable")?;
-    let log_dir = dirs::state_dir()
+/// Directory for the detached GUI log (`~/.local/state/pane` on Unix,
+/// `%LOCALAPPDATA%\pane` on Windows).
+fn pane_log_dir() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("pane");
+        .join("pane")
+}
+
+/// Re-exec `pane` in a new session with stdio detached from the launching
+/// terminal so the shell prompt returns immediately and doesn't stay open with
+/// remote logs. Logs go to `~/.local/state/pane/pane.log`.
+#[cfg(unix)]
+fn spawn_detached() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().context("locate current pane executable")?;
+    let log_dir = pane_log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path: PathBuf = log_dir.join("pane.log");
     let stderr_target = OpenOptions::new()
@@ -149,6 +170,37 @@ fn spawn_detached() -> Result<()> {
     Ok(())
 }
 
+/// Windows: re-exec `pane` with `DETACHED_PROCESS` so it is not tied to the
+/// invoking console, then let the parent return.
+#[cfg(windows)]
+fn spawn_detached() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let exe = std::env::current_exe().context("locate current pane executable")?;
+    let log_dir = pane_log_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path: PathBuf = log_dir.join("pane.log");
+    let stderr_target = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env(DETACH_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_target)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn().context("detach pane GUI process")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +210,7 @@ mod tests {
         let a = Args::try_parse_from(["pane"]).unwrap();
         assert!(!a.demo);
         assert!(!a.foreground);
+        assert!(!a.terminal);
         assert!(!a.trust_new_host);
         assert_eq!(a.target, DEFAULT_TARGET);
         assert_eq!(a.host_bin, "pane-host");
@@ -176,8 +229,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_trust_new_host() {
-        let a = Args::try_parse_from(["pane", "--trust-new-host"]).unwrap();
+    fn cli_parses_trust_new_host_and_terminal() {
+        let a = Args::try_parse_from(["pane", "--trust-new-host", "--terminal"]).unwrap();
         assert!(a.trust_new_host);
+        assert!(a.terminal);
     }
 }

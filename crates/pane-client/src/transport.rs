@@ -405,8 +405,9 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Write a temporary askpass helper that prints `$PANE_SSH_PASS`. The password
-/// itself is passed via the environment (never written to disk).
+/// Write a temporary askpass helper that prints the password from the
+/// `PANE_SSH_PASS` environment variable (never written to disk).
+#[cfg(unix)]
 fn write_askpass_helper() -> Result<PathBuf> {
     let dir = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
@@ -414,17 +415,24 @@ fn write_askpass_helper() -> Result<PathBuf> {
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(format!("pane-askpass-{}.sh", std::process::id()));
     fs::write(&path, "#!/bin/sh\nprintf '%s\\n' \"$PANE_SSH_PASS\"\n").context("write askpass helper")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).context("chmod askpass helper")?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).context("chmod askpass helper")?;
+    Ok(path)
+}
+
+/// Windows askpass helper: a `.cmd` that echoes `%PANE_SSH_PASS%`.
+#[cfg(windows)]
+fn write_askpass_helper() -> Result<PathBuf> {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("pane-askpass-{}.cmd", std::process::id()));
+    fs::write(&path, "@echo off\r\necho %PANE_SSH_PASS%\r\n").context("write askpass helper")?;
     Ok(path)
 }
 
 /// Install the local public key into the remote `~/.ssh/authorized_keys` using
-/// the supplied password via `SSH_ASKPASS` + `setsid` (password never touches
-/// disk). Duplicate entries are avoided with `grep -qxF`.
+/// the supplied password via `SSH_ASKPASS` (password never touches disk).
+/// Duplicate entries are avoided with `grep -qxF`.
 pub fn install_pubkey(target: &str, password: &str, ssh_opts: &[String]) -> Result<()> {
     let key = ensure_local_key()?;
     let pub_path = key.with_extension("pub");
@@ -434,13 +442,21 @@ pub fn install_pubkey(target: &str, password: &str, ssh_opts: &[String]) -> Resu
     if pubkey.is_empty() {
         bail!("public key {} is empty", pub_path.display());
     }
+    // The remote is always Linux (pane-host), so POSIX shell commands are correct
+    // even when the client runs on Windows.
     let q = sh_single_quote(pubkey);
     let remote_cmd = format!(
         "mkdir -p ~/.ssh && chmod 700 ~/.ssh && \
          touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && \
          (grep -qxF {q} ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' {q} >> ~/.ssh/authorized_keys)"
     );
+    run_ssh_with_password(target, password, ssh_opts, &remote_cmd)
+}
 
+/// Unix: run `ssh` under `setsid` with `SSH_ASKPASS` so the password is supplied
+/// without a controlling terminal and never stored on disk.
+#[cfg(unix)]
+fn run_ssh_with_password(target: &str, password: &str, ssh_opts: &[String], remote_cmd: &str) -> Result<()> {
     let askpass = write_askpass_helper()?;
     let mut cmd = Command::new("setsid");
     cmd.arg("-w").arg("ssh");
@@ -473,8 +489,48 @@ pub fn install_pubkey(target: &str, password: &str, ssh_opts: &[String]) -> Resu
     Ok(())
 }
 
+/// Windows: run the built-in `ssh.exe` with `SSH_ASKPASS` (no `setsid`), hidden
+/// behind `CREATE_NO_WINDOW`.
+#[cfg(windows)]
+fn run_ssh_with_password(target: &str, password: &str, ssh_opts: &[String], remote_cmd: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let askpass = write_askpass_helper()?;
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "BatchMode=no",
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+    ]);
+    for opt in ssh_opts {
+        cmd.args(["-o", opt]);
+    }
+    cmd.arg(target).arg(remote_cmd);
+    cmd.env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("PANE_SSH_PASS", password)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().context("run ssh to install public key");
+    let _ = fs::remove_file(&askpass);
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("failed to install public key on {target}: {}", stderr.trim());
+    }
+    Ok(())
+}
+
 /// Prompt for a password on `/dev/tty` with echo disabled. Returns `None` when
 /// no controlling terminal is available (e.g. detached) or input is empty.
+#[cfg(unix)]
 fn prompt_password_terminal(prompt: &str) -> Option<String> {
     use std::os::unix::io::AsRawFd;
 
@@ -504,6 +560,13 @@ fn prompt_password_terminal(prompt: &str) -> Option<String> {
 
     let pw = line.trim_end_matches(['\r', '\n']).to_string();
     if pw.is_empty() { None } else { Some(pw) }
+}
+
+/// Windows: no echo-suppressed console read without extra crates; defer to the
+/// GUI password overlay instead.
+#[cfg(windows)]
+fn prompt_password_terminal(_prompt: &str) -> Option<String> {
+    None
 }
 
 /// Best-effort foreground onboarding run before the GUI detaches: ensure a local

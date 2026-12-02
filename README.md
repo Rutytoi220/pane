@@ -58,6 +58,24 @@ Every message on `stdin`/`stdout` uses a deterministic binary frame envelope:
 
 ## Quickstart
 
+### Install (1-line)
+
+**Linux (x86_64):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Rutytoi220/pane/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Rutytoi220/pane/main/install.ps1 | iex
+```
+
+Both installers fetch the latest GitHub release, verify its SHA256, and place
+`pane` on your `PATH` (plus a desktop entry on Linux / a Start Menu shortcut on
+Windows). Pass `--from-source` to `install.sh` to build from a clone instead.
+
 ### Clone, Build & Test
 
 ```bash

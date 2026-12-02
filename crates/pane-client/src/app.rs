@@ -56,6 +56,10 @@ enum ConnectAction {
 pub struct PaneApp {
     mode: LaunchMode,
     live_streaming: bool,
+    /// Auto-open a `[TERM]` tab on connect (only when `--terminal` is passed, or
+    /// in `--shell` mode). In GUI desktop mode this stays false so the Live
+    /// Desktop stream opens unobstructed.
+    auto_terminal: bool,
     transport: Option<Transport>,
     host: Option<HostInfo>,
     telemetry: TelemetryState,
@@ -137,10 +141,11 @@ pub struct PaneApp {
 }
 
 impl PaneApp {
-    pub fn new(ctx: egui::Context, mode: LaunchMode, live_streaming: bool, trust_new_host: bool) -> Self {
+    pub fn new(ctx: egui::Context, mode: LaunchMode, live_streaming: bool, auto_terminal: bool, trust_new_host: bool) -> Self {
         let mut app = Self {
             mode: mode.clone(),
             live_streaming,
+            auto_terminal,
             transport: None,
             host: None,
             telemetry: TelemetryState::default(),
@@ -473,7 +478,10 @@ impl PaneApp {
                     out.push(ClientMsg::ListMonitors { req_id });
                 }
 
-                if self.terminals.is_empty() {
+                // Auto-open an initial terminal only when explicitly requested
+                // (`--terminal`) or in `--shell` mode. In GUI desktop mode the
+                // Live Desktop stream opens unobstructed (no floating [TERM]).
+                if self.terminals.is_empty() && (self.auto_terminal || !self.live_streaming) {
                     let id = self.next_term_id;
                     self.next_term_id += 1;
                     self.terminals.push(TerminalPane::new(id, 1, 96, 28));
@@ -714,8 +722,11 @@ impl PaneApp {
                 } else if i.consume_key(egui::Modifiers::ALT, Key::Num3) {
                     target_ws = Some(3);
                 }
-                // Alt+N: new terminal
+                // Alt+N / Alt+T: new terminal
                 if i.consume_key(egui::Modifiers::ALT, Key::N) {
+                    self.pending_new_terminal = true;
+                }
+                if i.consume_key(egui::Modifiers::ALT, Key::T) {
                     self.pending_new_terminal = true;
                 }
                 // Alt+D: live desktop attach (no specific monitor → auto-select)
