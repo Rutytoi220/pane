@@ -991,6 +991,10 @@ impl PaneApp {
                 }
             }
 
+            // When the monitor-selection modal is open, let it consume keyboard events first.
+            if self.monitor_picker_pending > 0 {
+                return;
+            }
             // F12 toggles exclusive shortcut grab when a Live Desktop is attached.
             // Always handled locally so it never leaks to the host.
             if self.live_desktop_active && i.consume_key(egui::Modifiers::NONE, Key::F12) {
@@ -1512,71 +1516,147 @@ impl PaneApp {
         }
     }
 
-    /// Render the monitor picker overlay (keyboard-navigable list).
+    /// Render the monitor picker overlay (opaque modal card + keyboard navigation).
     fn show_monitor_picker(&mut self, ui: &mut egui::Ui) {
         let n = self.monitors.len();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Choose a monitor to attach:").strong().size(12.5).color(theme::TEXT_PRIMARY));
-        });
-        ui.add_space(4.0);
-
-        // Keyboard selection highlight tracking
-        if self.pending_monitor_selection.is_none() && n > 0 {
-            self.pending_monitor_selection =
-                self.monitors.iter().position(|m| m.is_primary).map(|i| i as u32).or(Some(0));
+        // Ensure a valid monitor is highlighted.
+        if n > 0
+            && !self
+                .pending_monitor_selection
+                .is_some_and(|sel| self.monitors.iter().any(|m| m.index == sel))
+        {
+            self.pending_monitor_selection = self
+                .monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| self.monitors.first())
+                .map(|m| m.index);
         }
+
+        let cur_pos = self
+            .pending_monitor_selection
+            .and_then(|sel| self.monitors.iter().position(|m| m.index == sel))
+            .unwrap_or(0);
 
         let mut selected_monitor: Option<u32> = None;
+        let mut cancelled = false;
 
-        for (i, monitor) in self.monitors.iter().enumerate() {
-            let is_selected = self.pending_monitor_selection == Some(monitor.index);
-            let primary_hint = if monitor.is_primary { " ★" } else { "" };
-            let label = format!("[{}] {} {}x{}{}", monitor.index, monitor.name, monitor.width as u32, monitor.height, primary_hint);
-            
-            let resp = ui.selectable_label(is_selected, RichText::new(&label).monospace().size(11.0))
-                .on_hover_text(if is_selected { "Enter to confirm" } else { "Click or Arrow keys to select" });
-
-            if resp.clicked() {
-                self.pending_monitor_selection = Some(monitor.index);
-                selected_monitor = Some(monitor.index);
+        // Consume modal keyboard events before anything else can see them.
+        ui.ctx().input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                cancelled = true;
+                return;
             }
-            if resp.has_focus() || (is_selected && n > 0 && ui.ctx().input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. })))) {
-                selected_monitor = self.monitors.get(i).map(|m| m.index);
-            }
-        }
-
-        // Arrow key navigation (index-based for safety)
-        ui.input(|i| {
-            if let Some(sel) = self.pending_monitor_selection {
-                let delta = if i.key_pressed(Key::ArrowUp) {
-                    -1
-                } else if i.key_pressed(Key::ArrowDown) {
-                    1
-                } else {
-                    return;
-                };
-                let new_sel = ((sel as isize + delta).max(0) as u32).min(n.saturating_sub(1) as u32);
-                self.pending_monitor_selection = Some(new_sel);
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button(RichText::new("Confirm").color(theme::ACCENT_GREEN)).clicked() {
-                selected_monitor = self.pending_monitor_selection;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align:: BOTTOM), |ui| {
-                ui.add_space(32.0);
-                if ui.button(RichText::new("Cancel").color(theme::ACCENT_CORAL)).clicked()
-                    || ui.ctx().input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. }))) {
-                    self.pending_monitor_selection = None;
+            if n > 0 {
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                    || i.consume_key(egui::Modifiers::NONE, Key::K)
+                {
+                    let new_pos = (cur_pos + n - 1) % n;
+                    self.pending_monitor_selection = Some(self.monitors[new_pos].index);
                 }
-            });
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                    || i.consume_key(egui::Modifiers::NONE, Key::J)
+                {
+                    let new_pos = (cur_pos + 1) % n;
+                    self.pending_monitor_selection = Some(self.monitors[new_pos].index);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, Key::Space)
+                {
+                    selected_monitor = self
+                        .pending_monitor_selection
+                        .or_else(|| self.monitors.get(cur_pos).map(|m| m.index));
+                }
+                let digit_keys = [
+                    (Key::Num0, 0u32),
+                    (Key::Num1, 1),
+                    (Key::Num2, 2),
+                    (Key::Num3, 3),
+                    (Key::Num4, 4),
+                    (Key::Num5, 5),
+                    (Key::Num6, 6),
+                    (Key::Num7, 7),
+                    (Key::Num8, 8),
+                    (Key::Num9, 9),
+                ];
+                for (key, digit) in digit_keys {
+                    if i.consume_key(egui::Modifiers::NONE, key)
+                        && let Some(m) = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.index == digit)
+                            .or_else(|| self.monitors.get(digit as usize))
+                    {
+                        self.pending_monitor_selection = Some(m.index);
+                        selected_monitor = Some(m.index);
+                        break;
+                    }
+                }
+            }
         });
 
-        // Confirm selection and send AttachDesktop, then dismiss picker
-        if let Some(monitor_index) = selected_monitor {
+        Frame::new()
+            .fill(theme::BG_PANEL)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_min_width(340.0);
+                ui.label(
+                    RichText::new("Choose a monitor to attach:")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Up/Down or j/k to move  •  0-9 or Enter/Space to attach  •  Esc to cancel")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                for monitor in &self.monitors {
+                    let is_selected = self.pending_monitor_selection == Some(monitor.index);
+                    let primary_hint = if monitor.is_primary { " ★" } else { "" };
+                    let label = format!(
+                        "[{}] {} {}x{}{}",
+                        monitor.index,
+                        monitor.name,
+                        monitor.width as u32,
+                        monitor.height,
+                        primary_hint
+                    );
+
+                    let resp = ui
+                        .selectable_label(is_selected, RichText::new(&label).monospace().size(12.0))
+                        .on_hover_text("Click, press 0-9, or Enter/Space to attach");
+
+                    if resp.clicked() {
+                        self.pending_monitor_selection = Some(monitor.index);
+                        selected_monitor = Some(monitor.index);
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if n > 0 && ui.button(RichText::new("Confirm").color(theme::ACCENT_GREEN)).clicked() {
+                        selected_monitor = self.pending_monitor_selection;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(RichText::new("Cancel").color(theme::ACCENT_CORAL)).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            });
+
+        if cancelled {
+            self.monitor_picker_pending = 0;
+            self.pending_monitor_selection = None;
+            ui.ctx().request_repaint();
+        } else if let Some(monitor_index) = selected_monitor {
             self.send_attach_confirm(monitor_index);
             self.monitor_picker_pending = 0;
             self.pending_monitor_selection = None;
@@ -1752,7 +1832,11 @@ impl eframe::App for PaneApp {
                                     }
                                 });
                         });
-                    } else if self.workspace_window_count(self.active_workspace) == 0 && self.host.is_some() {
+                    } else if self.workspace_window_count(self.active_workspace) == 0
+                        && self.host.is_some()
+                        && !self.live_desktop_active
+                        && self.monitor_picker_pending == 0
+                    {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -1802,13 +1886,20 @@ impl eframe::App for PaneApp {
 
         // ── Monitor picker overlay (shown when multiple monitors detected in live-streaming mode) ──
         if self.monitor_picker_pending > 0 {
-            let center = workspace_rect.center();
-
-            let area_pos = Pos2::new(center.x - 190.0, center.y - 70.0);
+            let full_rect = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("monitor_picker_scrim"))
+                .fixed_pos(full_rect.min)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    let (_id, rect) = ui.allocate_space(full_rect.size());
+                    ui.interact(rect, ui.scope_id().with("scrim_block"), Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                });
 
             egui::Area::new(monitor_picker_id)
-                .default_pos(area_pos)
-                .sense(Sense::click())
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
                 .show(&ctx, |ui| {
                     self.show_monitor_picker(ui);
                 });
