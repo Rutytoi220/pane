@@ -35,13 +35,18 @@ use zbus::names::InterfaceName;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use wayland_client::{
-    Connection as WlConnection, QueueHandle,
+    Connection as WlConnection, Dispatch, Proxy as WlProxy, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
+        wl_output::{self, WlOutput},
         wl_pointer::{Axis, ButtonState},
         wl_registry,
         wl_seat::WlSeat,
     },
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -99,10 +104,87 @@ const VIRTUAL_KEYBOARD_KEYMAP: &str = "xkb_keymap {\n\
 \txkb_symbols { include \"pc+us+inet(evdev)\" };\n\
 };\n";
 
-/// Dummy dispatch state: we only send requests, never dispatch events.
-struct WlInputState;
+/// Per-output geometry discovered via `wl_output` and `zxdg_output_v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub mode_w: i32,
+    pub mode_h: i32,
+    pub name: Option<String>,
+}
 
-impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlInputState {
+/// How `WaylandVirtualInput::motion_absolute` maps stream-local `(x, y)` into
+/// compositor coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerMapping {
+    /// Virtual pointer was scoped to the captured `wl_output` via
+    /// `create_virtual_pointer_with_output`, so `(0..width, 0..height)` maps 1:1.
+    MonitorLocal { width: u32, height: u32 },
+    /// Virtual pointer spans the global compositor bounding box (fallback when
+    /// `create_virtual_pointer_with_output` is unsupported or no single output
+    /// matched). Coordinates are offset by `(off_x, off_y)` and scaled to the
+    /// target output's logical `(target_w, target_h)` inside `(extent_w, extent_h)`.
+    GlobalBox {
+        off_x: u32,
+        off_y: u32,
+        target_w: u32,
+        target_h: u32,
+        extent_w: u32,
+        extent_h: u32,
+    },
+}
+
+struct WaylandOutputInfo {
+    wl_output: WlOutput,
+    name: Option<String>,
+    mode_w: i32,
+    mode_h: i32,
+    scale: i32,
+    xdg_x: Option<i32>,
+    xdg_y: Option<i32>,
+    xdg_w: Option<i32>,
+    xdg_h: Option<i32>,
+}
+
+impl WaylandOutputInfo {
+    fn new(wl_output: WlOutput) -> Self {
+        Self {
+            wl_output,
+            name: None,
+            mode_w: 0,
+            mode_h: 0,
+            scale: 1,
+            xdg_x: None,
+            xdg_y: None,
+            xdg_w: None,
+            xdg_h: None,
+        }
+    }
+
+    fn to_geometry(&self) -> OutputGeometry {
+        let scale = self.scale.max(1);
+        let fallback_w = if self.mode_w > 0 { self.mode_w / scale } else { 0 };
+        let fallback_h = if self.mode_h > 0 { self.mode_h / scale } else { 0 };
+        OutputGeometry {
+            x: self.xdg_x.unwrap_or(0),
+            y: self.xdg_y.unwrap_or(0),
+            w: self.xdg_w.unwrap_or(fallback_w),
+            h: self.xdg_h.unwrap_or(fallback_h),
+            mode_w: self.mode_w,
+            mode_h: self.mode_h,
+            name: self.name.clone(),
+        }
+    }
+}
+
+struct WlInputState {
+    outputs: Vec<WaylandOutputInfo>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlInputState {
     fn event(
         _: &mut Self,
         _: &wl_registry::WlRegistry,
@@ -114,11 +196,76 @@ impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for W
     }
 }
 
+impl Dispatch<WlOutput, usize> for WlInputState {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(*idx) else { return };
+        match event {
+            wl_output::Event::Mode { flags, width, height, .. } => {
+                if let WEnum::Value(f) = flags
+                    && f.contains(wl_output::Mode::Current)
+                {
+                    info.mode_w = width;
+                    info.mode_h = height;
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                info.scale = factor.max(1);
+            }
+            wl_output::Event::Name { name } => {
+                if info.name.is_none() {
+                    info.name = Some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for WlInputState {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(*idx) else { return };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                info.xdg_x = Some(x);
+                info.xdg_y = Some(y);
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                info.xdg_w = Some(width);
+                info.xdg_h = Some(height);
+            }
+            zxdg_output_v1::Event::Name { name } => {
+                info.name = Some(name);
+            }
+            _ => {}
+        }
+    }
+}
+
 wayland_client::delegate_noop!(WlInputState: ignore WlSeat);
 wayland_client::delegate_noop!(WlInputState: ignore ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(WlInputState: ignore ZwlrVirtualPointerV1);
 wayland_client::delegate_noop!(WlInputState: ignore ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(WlInputState: ignore ZwpVirtualKeyboardV1);
+wayland_client::delegate_noop!(WlInputState: ignore ZxdgOutputManagerV1);
+
+const XKB_MOD_SHIFT: u32 = 1 << 0;
+const XKB_MOD_CTRL: u32 = 1 << 2;
+const XKB_MOD_ALT: u32 = 1 << 3;
+const XKB_MOD_SUPER: u32 = 1 << 6;
 
 /// Native wlroots/Hyprland virtual pointer + keyboard.
 pub struct WaylandVirtualInput {
@@ -127,6 +274,8 @@ pub struct WaylandVirtualInput {
     keyboard: ZwpVirtualKeyboardV1,
     width: u32,
     height: u32,
+    mapping: PointerMapping,
+    mods_depressed: AtomicU32,
     dead: AtomicBool,
 }
 
@@ -149,9 +298,9 @@ impl WaylandVirtualInput {
     }
 
     fn absolute(&self, t: u32, x: f32, y: f32) {
-        let x = x.clamp(0.0, self.width as f32) as u32;
-        let y = y.clamp(0.0, self.height as f32) as u32;
-        self.pointer.motion_absolute(t, x, y, self.width, self.height);
+        let (mx, my, ext_w, ext_h) =
+            map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
+        self.pointer.motion_absolute(t, mx, my, ext_w, ext_h);
     }
 
     pub fn mouse_move(&self, x: f32, y: f32) {
@@ -195,19 +344,210 @@ impl WaylandVirtualInput {
         self.flush();
     }
 
-    pub fn key(&self, keysym: u32, pressed: bool) {
-        let Some((evdev, _shift)) = keysym_to_evdev(keysym) else { return };
+    fn update_mod_mask(&self, mask: u32, pressed: bool) {
+        let mut cur = self.mods_depressed.load(Ordering::Relaxed);
+        if pressed {
+            cur |= mask;
+        } else {
+            cur &= !mask;
+        }
+        self.mods_depressed.store(cur, Ordering::Relaxed);
+        self.keyboard.modifiers(cur, 0, 0, 0);
+    }
+
+    fn mod_mask_for_evdev(evdev: u32) -> u32 {
+        match evdev {
+            EVDEV_KEY_LEFTSHIFT | 54 => XKB_MOD_SHIFT,
+            EVDEV_KEY_LEFTCTRL | 97 => XKB_MOD_CTRL,
+            EVDEV_KEY_LEFTALT | 100 => XKB_MOD_ALT,
+            EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => XKB_MOD_SUPER,
+            _ => 0,
+        }
+    }
+
+    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool) {
+        let Some((evdev, needs_shift)) = keysym_to_evdev(keysym) else { return };
         let t = Self::now_ms();
         let state = if pressed { 1u32 } else { 0u32 };
+
+        if super_mod && pressed {
+            self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 1);
+            self.update_mod_mask(XKB_MOD_SUPER, true);
+        }
+        if needs_shift && pressed {
+            self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 1);
+            self.update_mod_mask(XKB_MOD_SHIFT, true);
+        }
+
         self.keyboard.key(t, evdev, state);
+        let direct_mask = Self::mod_mask_for_evdev(evdev);
+        if direct_mask != 0 {
+            self.update_mod_mask(direct_mask, pressed);
+        }
+
+        if needs_shift && !pressed {
+            self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 0);
+            self.update_mod_mask(XKB_MOD_SHIFT, false);
+        }
+        if super_mod && !pressed {
+            self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 0);
+            self.update_mod_mask(XKB_MOD_SUPER, false);
+        }
         self.flush();
     }
 }
 
-/// Connect to `$WAYLAND_DISPLAY` and create an absolute virtual pointer + keyboard.
-fn connect_wayland_input(width: u32, height: u32) -> Result<WaylandVirtualInput, String> {
+/// Select the `wl_output` index matching the captured ScreenCast stream.
+pub fn select_target_output(
+    outputs: &[OutputGeometry],
+    stream_w: u32,
+    stream_h: u32,
+    stream_pos: Option<(i32, i32)>,
+    monitor_index: Option<u32>,
+) -> Option<usize> {
+    if outputs.is_empty() {
+        return None;
+    }
+    let sw = stream_w as i32;
+    let sh = stream_h as i32;
+
+    if let Some((px, py)) = stream_pos {
+        if let Some(idx) = outputs
+            .iter()
+            .position(|o| o.x == px && o.y == py && ((o.w == sw && o.h == sh) || (o.mode_w == sw && o.mode_h == sh)))
+        {
+            return Some(idx);
+        }
+        if let Some(idx) = outputs.iter().position(|o| o.x == px && o.y == py) {
+            return Some(idx);
+        }
+    }
+
+    let size_matches: Vec<usize> = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| (o.w == sw && o.h == sh) || (o.mode_w == sw && o.mode_h == sh))
+        .map(|(i, _)| i)
+        .collect();
+
+    if size_matches.len() == 1 {
+        return Some(size_matches[0]);
+    }
+    if !size_matches.is_empty() {
+        if let Some(mi) = monitor_index {
+            let mi_usize = mi as usize;
+            if size_matches.contains(&mi_usize) {
+                return Some(mi_usize);
+            }
+            if let Some(&idx) = size_matches.get(mi_usize) {
+                return Some(idx);
+            }
+        }
+        return Some(size_matches[0]);
+    }
+
+    if outputs.len() == 1 {
+        return Some(0);
+    }
+    monitor_index
+        .map(|mi| mi as usize)
+        .filter(|&idx| idx < outputs.len())
+}
+
+/// Compute global compositor bounding-box mapping when `create_virtual_pointer_with_output`
+/// is unavailable or no specific `wl_output` matched.
+pub fn compute_global_pointer_mapping(
+    outputs: &[OutputGeometry],
+    target_idx: Option<usize>,
+    stream_w: u32,
+    stream_h: u32,
+) -> PointerMapping {
+    let valid: Vec<(usize, &OutputGeometry)> = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.w > 0 && o.h > 0)
+        .collect();
+    if valid.is_empty() {
+        return PointerMapping::MonitorLocal { width: stream_w.max(1), height: stream_h.max(1) };
+    }
+    let min_x = valid.iter().map(|(_, o)| o.x).min().unwrap_or(0);
+    let min_y = valid.iter().map(|(_, o)| o.y).min().unwrap_or(0);
+    let max_x = valid.iter().map(|(_, o)| o.x + o.w).max().unwrap_or(stream_w as i32);
+    let max_y = valid.iter().map(|(_, o)| o.y + o.h).max().unwrap_or(stream_h as i32);
+    let extent_w = (max_x - min_x).max(1) as u32;
+    let extent_h = (max_y - min_y).max(1) as u32;
+
+    if let Some(idx) = target_idx
+        && let Some(target) = outputs.get(idx)
+        && target.w > 0
+        && target.h > 0
+    {
+        return PointerMapping::GlobalBox {
+            off_x: (target.x - min_x).max(0) as u32,
+            off_y: (target.y - min_y).max(0) as u32,
+            target_w: target.w as u32,
+            target_h: target.h as u32,
+            extent_w,
+            extent_h,
+        };
+    }
+
+    PointerMapping::GlobalBox {
+        off_x: 0,
+        off_y: 0,
+        target_w: stream_w.max(1),
+        target_h: stream_h.max(1),
+        extent_w,
+        extent_h,
+    }
+}
+
+/// Map stream-local pointer `(x, y)` to `(mx, my, extent_w, extent_h)` for
+/// `zwlr_virtual_pointer_v1::motion_absolute`.
+pub fn map_virtual_pointer_coords(
+    mapping: &PointerMapping,
+    x: f32,
+    y: f32,
+    stream_w: u32,
+    stream_h: u32,
+) -> (u32, u32, u32, u32) {
+    let sw = stream_w.max(1) as f32;
+    let sh = stream_h.max(1) as f32;
+    let cx = x.clamp(0.0, sw);
+    let cy = y.clamp(0.0, sh);
+    match *mapping {
+        PointerMapping::MonitorLocal { width, height } => {
+            let w = width.max(1);
+            let h = height.max(1);
+            let mx = (cx * w as f32 / sw).round().clamp(0.0, w as f32) as u32;
+            let my = (cy * h as f32 / sh).round().clamp(0.0, h as f32) as u32;
+            (mx, my, w, h)
+        }
+        PointerMapping::GlobalBox {
+            off_x,
+            off_y,
+            target_w,
+            target_h,
+            extent_w,
+            extent_h,
+        } => {
+            let lx = (cx * target_w as f32 / sw).round().clamp(0.0, target_w as f32) as u32;
+            let ly = (cy * target_h as f32 / sh).round().clamp(0.0, target_h as f32) as u32;
+            (off_x.saturating_add(lx), off_y.saturating_add(ly), extent_w.max(1), extent_h.max(1))
+        }
+    }
+}
+
+/// Connect to `$WAYLAND_DISPLAY` and create an absolute virtual pointer + keyboard,
+/// scoping the virtual pointer to the captured monitor when supported.
+fn connect_wayland_input(
+    width: u32,
+    height: u32,
+    stream_pos: Option<(i32, i32)>,
+    monitor_index: Option<u32>,
+) -> Result<WaylandVirtualInput, String> {
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
-    let (globals, event_queue) =
+    let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
     let qh = event_queue.handle();
 
@@ -219,7 +559,52 @@ fn connect_wayland_input(width: u32, height: u32) -> Result<WaylandVirtualInput,
         .bind(&qh, 1..=1, ())
         .map_err(|e| format!("bind zwp_virtual_keyboard_manager_v1: {e}"))?;
 
-    let pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
+    let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+    let mut state = WlInputState { outputs: Vec::new() };
+    let registry = globals.registry();
+
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let idx = state.outputs.len();
+            let ver = global.version.min(4);
+            let wl_out: WlOutput = registry.bind(global.name, ver, &qh, idx);
+            if let Some(ref xdg_mgr) = xdg_output_mgr {
+                let _xdg_out = xdg_mgr.get_xdg_output(&wl_out, &qh, idx);
+            }
+            state.outputs.push(WaylandOutputInfo::new(wl_out));
+        }
+    }
+
+    if !state.outputs.is_empty() {
+        let _ = event_queue.roundtrip(&mut state);
+    }
+
+    let geoms: Vec<OutputGeometry> = state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect();
+    let target_idx = select_target_output(&geoms, width, height, stream_pos, monitor_index);
+
+    let (pointer, mapping) = if vp_mgr.version() >= 2
+        && let Some(idx) = target_idx
+    {
+        let target_out = &state.outputs[idx].wl_output;
+        log!(
+            "scoping zwlr_virtual_pointer_v1 to output[{}] {:?} ({}x{} at {},{})",
+            idx,
+            geoms[idx].name,
+            geoms[idx].w,
+            geoms[idx].h,
+            geoms[idx].x,
+            geoms[idx].y
+        );
+        (
+            vp_mgr.create_virtual_pointer_with_output(Some(&seat), Some(target_out), &qh, ()),
+            PointerMapping::MonitorLocal { width, height },
+        )
+    } else {
+        let mapping = compute_global_pointer_mapping(&geoms, target_idx, width, height);
+        log!("using unscoped zwlr_virtual_pointer_v1 fallback mapping: {:?}", mapping);
+        (vp_mgr.create_virtual_pointer(Some(&seat), &qh, ()), mapping)
+    };
+
     let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
 
     let (fd, size) = keymap_fd(VIRTUAL_KEYBOARD_KEYMAP)?;
@@ -227,7 +612,16 @@ fn connect_wayland_input(width: u32, height: u32) -> Result<WaylandVirtualInput,
     conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
     drop(fd);
 
-    Ok(WaylandVirtualInput { conn, pointer, keyboard, width, height, dead: AtomicBool::new(false) })
+    Ok(WaylandVirtualInput {
+        conn,
+        pointer,
+        keyboard,
+        width,
+        height,
+        mapping,
+        mods_depressed: AtomicU32::new(0),
+        dead: AtomicBool::new(false),
+    })
 }
 
 /// Write the keymap into a memfd and return it (rewound to offset 0) plus its size.
@@ -252,6 +646,10 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+const EVDEV_KEY_LEFTCTRL: u32 = 29;
+const EVDEV_KEY_LEFTALT: u32 = 56;
+const EVDEV_KEY_LEFTMETA: u32 = 125;
+const EVDEV_KEY_RIGHTMETA: u32 = 126;
 
 /// Ensure `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` point to the active
 /// desktop user's session bus when launched from a bare SSH session.
@@ -548,7 +946,7 @@ impl EiInjector {
         let _ = self.conn.flush();
     }
 
-    pub fn key(&self, keysym: u32, pressed: bool) {
+    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool) {
         let Some((evdev_code, needs_shift)) = keysym_to_evdev(keysym) else {
             return;
         };
@@ -567,12 +965,18 @@ impl EiInjector {
             ei::keyboard::KeyState::Released
         };
         dev.device().start_emulating(serial, seq);
+        if super_mod && pressed {
+            kbd.key(EVDEV_KEY_LEFTMETA, ei::keyboard::KeyState::Press);
+        }
         if needs_shift && pressed {
             kbd.key(EVDEV_KEY_LEFTSHIFT, ei::keyboard::KeyState::Press);
         }
         kbd.key(evdev_code, state);
         if needs_shift && !pressed {
             kbd.key(EVDEV_KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+        }
+        if super_mod && !pressed {
+            kbd.key(EVDEV_KEY_LEFTMETA, ei::keyboard::KeyState::Released);
         }
         dev.device().frame(serial, Self::now_us());
         dev.device().stop_emulating(serial);
@@ -651,8 +1055,7 @@ impl EiInjector {
         ss.insert("handle_token", Variant::from(handle3.as_str()));
         ss.insert("types", Variant::from(1u32)); // MONITOR
         ss.insert("multiple", Variant::from(false));
-        ss.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
-        portal_call(&conn, &sc, "SelectSources", &handle3, &(&session_path, ss)).await?;
+        select_screencast_sources(&conn, &sc, &session_path, &handle3, ss).await?;
 
         // 4. RemoteDesktop.Start — the single combined consent dialog; the
         // response carries `restore_token` AND the ScreenCast `streams`.
@@ -666,7 +1069,7 @@ impl EiInjector {
         {
             save_token(rd_token_path(), &tok);
         }
-        let (node_id, width, height, mapping_id) = stream_from_results(&start_res)?;
+        let (node_id, width, height, mapping_id, _position) = stream_from_results(&start_res)?;
 
         // 5. RemoteDesktop.ConnectToEIS -> libei sender fd for input injection.
         let empty: HashMap<&str, Variant<'_>> = HashMap::new();
@@ -805,6 +1208,7 @@ struct ScreenCastSession {
     node_id: u32,
     width: u16,
     height: u16,
+    position: Option<(i32, i32)>,
     pw_fd: OwnedFd,
     _conn: Connection,
     _session: OwnedObjectPath,
@@ -821,12 +1225,12 @@ fn session_handle_of(results: &HashMap<String, OwnedVariant>) -> Result<OwnedObj
     OwnedObjectPath::try_from(s).map_err(|e| format!("session path: {e}"))
 }
 
-/// Extract `(node_id, width, height, mapping_id)` from a Start Response's
+/// Extract `(node_id, width, height, mapping_id, position)` from a Start Response's
 /// `streams` array (shared by the plain ScreenCast and combined RemoteDesktop
 /// Start paths).
 fn stream_from_results(
     results: &HashMap<String, OwnedVariant>,
-) -> Result<(u32, u16, u16, Option<String>), String> {
+) -> Result<(u32, u16, u16, Option<String>, Option<(i32, i32)>), String> {
     let streams_val = results.get("streams").ok_or("Start returned no streams")?;
     let streams_arr = streams_val
         .downcast_ref::<zbus::wire::Array<'_>>()
@@ -841,7 +1245,7 @@ fn stream_from_results(
         .ok_or("stream missing node_id")?
         .downcast_ref::<u32>()
         .map_err(|e| format!("decode node_id: {e}"))?;
-    let (width, height, mapping_id) = fields
+    let (width, height, mapping_id, position) = fields
         .get(1)
         .and_then(|v| v.downcast_ref::<zbus::wire::Dict<'_, '_>>().ok())
         .and_then(|dict| {
@@ -852,10 +1256,15 @@ fn stream_from_results(
                 .ok()
                 .flatten()
                 .and_then(|v| v.downcast_ref::<String>().ok());
-            Some(((w.max(1)) as u16, (h.max(1)) as u16, map_id))
+            let pos = dict
+                .get::<&str, Variant<'_>>(&"position")
+                .ok()
+                .flatten()
+                .and_then(|v| v.downcast_ref::<(i32, i32)>().ok());
+            Some(((w.max(1)) as u16, (h.max(1)) as u16, map_id, pos))
         })
-        .unwrap_or((1680, 1050, None));
-    Ok((node_id, width, height, mapping_id))
+        .unwrap_or((1680, 1050, None, None));
+    Ok((node_id, width, height, mapping_id, position))
 }
 
 /// Cached `RemoteDesktop` restore token (single-use; refreshed on every Start).
@@ -964,11 +1373,11 @@ fn run_screencast_loop(
     // dropping it closes the session (disconnecting EIS and PipeWire).
     let session_keepalive: Option<(Connection, OwnedObjectPath)>;
 
-    let (node_id, width, height, pw_fd) = if have_ei {
+    let (node_id, width, height, stream_pos, pw_fd) = if have_ei {
         let s = zbus::block_on(open_portal_screencast(monitor_index))?;
-        let ScreenCastSession { node_id, width, height, pw_fd, _conn, _session } = s;
+        let ScreenCastSession { node_id, width, height, position, pw_fd, _conn, _session } = s;
         session_keepalive = Some((_conn, _session));
-        (node_id, width, height, pw_fd)
+        (node_id, width, height, position, pw_fd)
     } else {
         log!("requesting combined RemoteDesktop + ScreenCast session (one consent dialog)");
         match zbus::block_on(EiInjector::connect_portal(monitor_index)) {
@@ -977,14 +1386,14 @@ fn run_screencast_loop(
                 *lock_ei(ei) = Some(injector);
                 installed_ei = true;
                 session_keepalive = Some((_conn, _session));
-                (node_id, width, height, pw_fd)
+                (node_id, width, height, None, pw_fd)
             }
             Err(e) => {
                 log!("combined RemoteDesktop + ScreenCast session failed ({e}); falling back to ScreenCast-only capture");
                 let s = zbus::block_on(open_portal_screencast(monitor_index))?;
-                let ScreenCastSession { node_id, width, height, pw_fd, _conn, _session } = s;
+                let ScreenCastSession { node_id, width, height, position, pw_fd, _conn, _session } = s;
                 session_keepalive = Some((_conn, _session));
-                (node_id, width, height, pw_fd)
+                (node_id, width, height, position, pw_fd)
             }
         }
     };
@@ -1000,7 +1409,7 @@ fn run_screencast_loop(
     // virtual pointer + keyboard so input still works without /dev/uinput.
     let has_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
     if !has_ei {
-        match connect_wayland_input(u32::from(width), u32::from(height)) {
+        match connect_wayland_input(u32::from(width), u32::from(height), stream_pos, monitor_index) {
             Ok(wi) => {
                 *lock_wayland_input(wayland_input) = Some(wi);
                 log!("connected native Wayland virtual pointer + keyboard (wlroots/Hyprland)");
@@ -1201,13 +1610,12 @@ async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<ScreenCast
     sel_opts.insert("handle_token", Variant::from(handle_token2.as_str()));
     sel_opts.insert("types", Variant::from(1u32)); // MONITOR
     sel_opts.insert("multiple", Variant::from(false));
-    sel_opts.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
     sel_opts.insert("persist_mode", Variant::from(2u32)); // PERSIST UNTIL REVOKED
     let cached_token = fs::read_to_string(token_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if let Some(ref tok) = cached_token {
         sel_opts.insert("restore_token", Variant::from(tok.as_str()));
     }
-    let _ = portal_call(&conn, &sc, "SelectSources", &handle_token2, &(&session_path, sel_opts)).await?;
+    select_screencast_sources(&conn, &sc, &session_path, &handle_token2, sel_opts).await?;
 
     // 3. Start (may prompt once on remote desktop if no restore_token was saved yet).
     let mut start_opts: HashMap<&str, Variant<'_>> = HashMap::new();
@@ -1222,7 +1630,7 @@ async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<ScreenCast
         save_token(token_path(), &tok);
     }
 
-    let (node_id, width, height, _mapping_id) = stream_from_results(&start_res)?;
+    let (node_id, width, height, _mapping_id, position) = stream_from_results(&start_res)?;
 
     // 4. OpenPipeWireRemote
     let empty_opts: HashMap<&str, Variant<'_>> = HashMap::new();
@@ -1237,10 +1645,47 @@ async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<ScreenCast
         node_id,
         width,
         height,
+        position,
         pw_fd: OwnedFd::from(zfd),
         _conn: conn,
         _session: session_path,
     })
+}
+
+/// Call `ScreenCast.SelectSources` with Embedded cursor (`cursor_mode = 2`) when
+/// supported by `AvailableCursorModes`, falling back cleanly if unsupported.
+async fn select_screencast_sources(
+    conn: &Connection,
+    sc: &Proxy<'_>,
+    session_path: &OwnedObjectPath,
+    handle_token: &str,
+    mut sel_opts: HashMap<&str, Variant<'_>>,
+) -> Result<(), String> {
+    match sc.get_property::<u32>("AvailableCursorModes").await {
+        Ok(modes) => {
+            if (modes & 2) != 0 {
+                sel_opts.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
+            } else {
+                log!("ScreenCast AvailableCursorModes={modes:#x} lacks Embedded (2); omitting cursor_mode");
+            }
+            portal_call(conn, sc, "SelectSources", handle_token, &(session_path, sel_opts)).await?;
+            Ok(())
+        }
+        Err(_) => {
+            let mut fallback_opts = sel_opts.clone();
+            sel_opts.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
+            if portal_call(conn, sc, "SelectSources", handle_token, &(session_path, sel_opts))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let retry_token = format!("{handle_token}_nc");
+            fallback_opts.insert("handle_token", Variant::from(retry_token.as_str()));
+            portal_call(conn, sc, "SelectSources", &retry_token, &(session_path, fallback_opts)).await?;
+            Ok(())
+        }
+    }
 }
 
 async fn portal_call<B: serde::Serialize + zbus::wire::Type>(
@@ -1443,7 +1888,10 @@ pub fn keysym_to_evdev(ks: u32) -> Option<(u32, bool)> {
         0xffe4 => (97, false),  // Control_R
         0xffe9 => (56, false),  // Alt_L
         0xffea => (100, false), // Alt_R
+        0xffe7 => (125, false), // Meta_L
+        0xffe8 => (126, false), // Meta_R
         0xffeb => (125, false), // Super_L
+        0xffec => (126, false), // Super_R
         _ => return None,
     };
     Some(pair)
@@ -1604,5 +2052,38 @@ mod tests {
         // Unknown stream size or region falls back to identity.
         assert_eq!(map_stream_to_region(10.0, 20.0, 0.0, 0.0, Some((5.0, 5.0, 100.0, 100.0))), (10.0, 20.0));
         assert_eq!(map_stream_to_region(10.0, 20.0, 1920.0, 1080.0, None), (10.0, 20.0));
+    }
+
+    #[test]
+    fn three_monitor_output_selection_and_pointer_mapping() {
+        let outputs = vec![
+            OutputGeometry { x: -1920, y: 0, w: 1920, h: 1080, mode_w: 1920, mode_h: 1080, name: Some("DP-1".into()) },
+            OutputGeometry { x: 0, y: 0, w: 2560, h: 1440, mode_w: 2560, mode_h: 1440, name: Some("DP-2".into()) },
+            OutputGeometry { x: 2560, y: 0, w: 1920, h: 1080, mode_w: 1920, mode_h: 1080, name: Some("HDMI-A-1".into()) },
+        ];
+
+        // Unique size match selects middle 2560x1440 monitor.
+        let mid_idx = select_target_output(&outputs, 2560, 1440, None, None);
+        assert_eq!(mid_idx, Some(1));
+
+        // Stream position disambiguates identical 1920x1080 monitors.
+        let right_idx = select_target_output(&outputs, 1920, 1080, Some((2560, 0)), None);
+        assert_eq!(right_idx, Some(2));
+
+        // Scoped virtual pointer maps 1:1 to monitor dimensions.
+        let scoped = PointerMapping::MonitorLocal { width: 2560, height: 1440 };
+        assert_eq!(map_virtual_pointer_coords(&scoped, 1280.0, 720.0, 2560, 1440), (1280, 720, 2560, 1440));
+
+        // Unscoped fallback maps into global bounding box (6400x1440) with shifted offset.
+        let global_mid = compute_global_pointer_mapping(&outputs, mid_idx, 2560, 1440);
+        assert_eq!(
+            map_virtual_pointer_coords(&global_mid, 100.0, 200.0, 2560, 1440),
+            (1920 + 100, 200, 1920 + 2560 + 1920, 1440)
+        );
+        let global_right = compute_global_pointer_mapping(&outputs, right_idx, 1920, 1080);
+        assert_eq!(
+            map_virtual_pointer_coords(&global_right, 100.0, 200.0, 1920, 1080),
+            (1920 + 2560 + 100, 200, 1920 + 2560 + 1920, 1440)
+        );
     }
 }

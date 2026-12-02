@@ -23,7 +23,29 @@ use clap::Parser;
 const DEFAULT_TARGET: &str = "rutytoi@100.100.33.5";
 const DETACH_ENV: &str = "PANE_DETACHED";
 
-/// Zero-daemon, retained-mode remote desktop workspace over SSH stdio.
+/// Which local key (if any) aliases to remote `Super` (`KEY_LEFTMETA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SuperAlias {
+    /// Do not alias any key to `Super`.
+    None,
+    /// Map Right Alt (`AltGr`) to `Super` (recommended on Chromebook Crostini).
+    RightAlt,
+}
+
+impl SuperAlias {
+    /// Default to `RightAlt` on `aarch64` / Chromebook Crostini (`$SOMMELIER_VERSION`
+    /// or Crostini container), and `None` on standard x86_64 desktops.
+    pub fn default_for_env() -> Self {
+        let in_crostini = std::env::var_os("SOMMELIER_VERSION").is_some()
+            || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| v.contains("sommelier"))
+            || std::path::Path::new("/dev/.cros_milestone").exists();
+        if cfg!(target_arch = "aarch64") || in_crostini {
+            Self::RightAlt
+        } else {
+            Self::None
+        }
+    }
+}
 #[derive(Debug, Parser)]
 #[command(name = "pane", version, about)]
 struct Args {
@@ -61,6 +83,11 @@ struct Args {
     /// instead of prompting in the GUI.
     #[arg(long)]
     trust_new_host: bool,
+
+    /// Alias a local key to remote `Super` (`KEY_LEFTMETA`). Defaults to
+    /// `right-alt` on `aarch64` / Chromebook Crostini, `none` on x86_64.
+    #[arg(long, value_enum)]
+    super_alias: Option<SuperAlias>,
 }
 
 fn main() -> Result<()> {
@@ -98,6 +125,7 @@ fn main() -> Result<()> {
     let shell = args.shell;
     let terminal = args.terminal;
     let trust_new_host = args.trust_new_host;
+    let super_alias = args.super_alias.unwrap_or_else(SuperAlias::default_for_env);
     let title = format!("pane - {}", mode.label());
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -118,6 +146,7 @@ fn main() -> Result<()> {
                 !shell,
                 terminal,
                 trust_new_host,
+                super_alias == SuperAlias::RightAlt,
             )))
         }),
     )
@@ -233,5 +262,13 @@ mod tests {
         let a = Args::try_parse_from(["pane", "--trust-new-host", "--terminal"]).unwrap();
         assert!(a.trust_new_host);
         assert!(a.terminal);
+    }
+
+    #[test]
+    fn cli_parses_super_alias_flag() {
+        let ra = Args::try_parse_from(["pane", "--super-alias", "right-alt"]).unwrap();
+        assert_eq!(ra.super_alias, Some(SuperAlias::RightAlt));
+        let none = Args::try_parse_from(["pane", "--super-alias", "none"]).unwrap();
+        assert_eq!(none.super_alias, Some(SuperAlias::None));
     }
 }
