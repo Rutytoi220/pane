@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,24 @@ use reis::event::{Device, DeviceCapability, EiEvent};
 use zbus::names::InterfaceName;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
+use wayland_client::{
+    Connection as WlConnection, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_pointer::{Axis, ButtonState},
+        wl_registry,
+        wl_seat::WlSeat,
+    },
+};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+
 use crate::outbox::Outbox;
 pub use pane_proto::WAYLAND_DESKTOP_WIN_ID;
 
@@ -49,6 +67,183 @@ pub fn new_shared_ei() -> SharedEi {
 /// Lock the shared injector slot without poisoning on panics in other threads.
 pub fn lock_ei(ei: &SharedEi) -> std::sync::MutexGuard<'_, Option<EiInjector>> {
     ei.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+// ── Native Wayland virtual input (wlroots / Hyprland) ──────────────────────
+//
+// When no EIS injector is available (ScreenCast-only capture on wlroots-based
+// compositors like Hyprland), emulate input via `zwlr_virtual_pointer_manager_v1`
+// (absolute pointer) and `zwp_virtual_keyboard_manager_v1` (keyboard). This needs
+// no `/dev/uinput` and no root.
+
+/// Shared slot for the native Wayland virtual input, populated by the screencast
+/// thread when EIS is unavailable.
+pub type SharedWaylandInput = Arc<Mutex<Option<WaylandVirtualInput>>>;
+
+/// Fresh empty [`SharedWaylandInput`] slot.
+pub fn new_shared_wayland_input() -> SharedWaylandInput {
+    Arc::new(Mutex::new(None))
+}
+
+/// Lock the shared Wayland-input slot without poisoning on panics.
+pub fn lock_wayland_input(wi: &SharedWaylandInput) -> std::sync::MutexGuard<'_, Option<WaylandVirtualInput>> {
+    wi.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Standard XKB keymap. The compositor's libxkbcommon resolves the `include`
+/// directives against the system XKB data, so this stays tiny yet complete.
+const VIRTUAL_KEYBOARD_KEYMAP: &str = "xkb_keymap {\n\
+\txkb_keycodes { include \"evdev+aliases(qwerty)\" };\n\
+\txkb_types { include \"complete\" };\n\
+\txkb_compat { include \"complete\" };\n\
+\txkb_symbols { include \"pc+us+inet(evdev)\" };\n\
+};\n";
+
+/// Dummy dispatch state: we only send requests, never dispatch events.
+struct WlInputState;
+
+impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlInputState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+wayland_client::delegate_noop!(WlInputState: ignore WlSeat);
+wayland_client::delegate_noop!(WlInputState: ignore ZwlrVirtualPointerManagerV1);
+wayland_client::delegate_noop!(WlInputState: ignore ZwlrVirtualPointerV1);
+wayland_client::delegate_noop!(WlInputState: ignore ZwpVirtualKeyboardManagerV1);
+wayland_client::delegate_noop!(WlInputState: ignore ZwpVirtualKeyboardV1);
+
+/// Native wlroots/Hyprland virtual pointer + keyboard.
+pub struct WaylandVirtualInput {
+    conn: WlConnection,
+    pointer: ZwlrVirtualPointerV1,
+    keyboard: ZwpVirtualKeyboardV1,
+    width: u32,
+    height: u32,
+    dead: AtomicBool,
+}
+
+impl WaylandVirtualInput {
+    fn now_ms() -> u32 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u32)
+            .unwrap_or(0)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.dead.load(Ordering::Relaxed)
+    }
+
+    fn flush(&self) {
+        if self.conn.flush().is_err() {
+            self.dead.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn absolute(&self, t: u32, x: f32, y: f32) {
+        let x = x.clamp(0.0, self.width as f32) as u32;
+        let y = y.clamp(0.0, self.height as f32) as u32;
+        self.pointer.motion_absolute(t, x, y, self.width, self.height);
+    }
+
+    pub fn mouse_move(&self, x: f32, y: f32) {
+        let t = Self::now_ms();
+        self.absolute(t, x, y);
+        self.pointer.frame();
+        self.flush();
+    }
+
+    pub fn mouse_button(&self, button: u8, pressed: bool, x: f32, y: f32) {
+        let t = Self::now_ms();
+        self.absolute(t, x, y);
+        let btn = match button {
+            1 => BTN_LEFT,
+            2 => BTN_MIDDLE,
+            3 => BTN_RIGHT,
+            8 => BTN_SIDE,
+            9 => BTN_EXTRA,
+            _ => BTN_LEFT,
+        };
+        let state = if pressed {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        self.pointer.button(t, btn, state);
+        self.pointer.frame();
+        self.flush();
+    }
+
+    pub fn scroll(&self, delta_y: i16, x: f32, y: f32) {
+        if delta_y == 0 {
+            return;
+        }
+        let t = Self::now_ms();
+        self.absolute(t, x, y);
+        // egui: positive = scroll up; wl_pointer: positive = scroll down.
+        let value = if delta_y > 0 { -15.0 } else { 15.0 };
+        self.pointer.axis(t, Axis::VerticalScroll, value);
+        self.pointer.frame();
+        self.flush();
+    }
+
+    pub fn key(&self, keysym: u32, pressed: bool) {
+        let Some((evdev, _shift)) = keysym_to_evdev(keysym) else { return };
+        let t = Self::now_ms();
+        let state = if pressed { 1u32 } else { 0u32 };
+        self.keyboard.key(t, evdev, state);
+        self.flush();
+    }
+}
+
+/// Connect to `$WAYLAND_DISPLAY` and create an absolute virtual pointer + keyboard.
+fn connect_wayland_input(width: u32, height: u32) -> Result<WaylandVirtualInput, String> {
+    let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+    let (globals, event_queue) =
+        registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
+    let qh = event_queue.handle();
+
+    let seat: WlSeat = globals.bind(&qh, 1..=9, ()).map_err(|e| format!("bind wl_seat: {e}"))?;
+    let vp_mgr: ZwlrVirtualPointerManagerV1 = globals
+        .bind(&qh, 1..=2, ())
+        .map_err(|e| format!("bind zwlr_virtual_pointer_manager_v1: {e}"))?;
+    let vk_mgr: ZwpVirtualKeyboardManagerV1 = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|e| format!("bind zwp_virtual_keyboard_manager_v1: {e}"))?;
+
+    let pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
+    let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
+
+    let (fd, size) = keymap_fd(VIRTUAL_KEYBOARD_KEYMAP)?;
+    keyboard.keymap(1, fd.as_fd(), size); // format 1 = XKB_V1
+    conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
+    drop(fd);
+
+    Ok(WaylandVirtualInput { conn, pointer, keyboard, width, height, dead: AtomicBool::new(false) })
+}
+
+/// Write the keymap into a memfd and return it (rewound to offset 0) plus its size.
+fn keymap_fd(keymap: &str) -> Result<(OwnedFd, u32), String> {
+    use std::io::{Seek, Write};
+    let name = std::ffi::CString::new("pane-vk-keymap").map_err(|e| e.to_string())?;
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+    }
+    let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let mut file = std::fs::File::from(fd);
+    file.write_all(keymap.as_bytes()).map_err(|e| format!("write keymap: {e}"))?;
+    file.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("seek keymap: {e}"))?;
+    let size = keymap.len() as u32;
+    Ok((OwnedFd::from(file), size))
 }
 
 const BTN_LEFT: u32 = 0x110;
@@ -602,6 +797,19 @@ pub struct PortalSession {
     _session: OwnedObjectPath,
 }
 
+/// A plain `ScreenCast` session. The `_conn`/`_session` fields MUST be kept alive
+/// for the entire PipeWire capture lifetime: dropping the D-Bus connection closes
+/// the portal session, which makes `xdg-desktop-portal-hyprland` tear down the
+/// PipeWire node immediately (the dreaded `gst stream ended: eof`).
+struct ScreenCastSession {
+    node_id: u32,
+    width: u16,
+    height: u16,
+    pw_fd: OwnedFd,
+    _conn: Connection,
+    _session: OwnedObjectPath,
+}
+
 /// Extract the session object path from a portal `CreateSession` Response.
 fn session_handle_of(results: &HashMap<String, OwnedVariant>) -> Result<OwnedObjectPath, String> {
     let val = results.get("session_handle").ok_or("CreateSession missing session_handle")?;
@@ -694,7 +902,13 @@ fn save_token(path: PathBuf, token: &str) {
 /// `ScreenCast` + PipeWire; when no direct KWin EIS connection is already active,
 /// a combined `RemoteDesktop` + `ScreenCast` session is established first so the
 /// returned EIS injector lands in the shared `ei` slot (one consent dialog).
-pub fn spawn_desktop_stream(req_id: u64, outbox: Outbox, ei: SharedEi, monitor_index: Option<u32>) -> WaylandDesktopStream {
+pub fn spawn_desktop_stream(
+    req_id: u64,
+    outbox: Outbox,
+    ei: SharedEi,
+    wayland_input: SharedWaylandInput,
+    monitor_index: Option<u32>,
+) -> WaylandDesktopStream {
     let active = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
     let active_bg = Arc::clone(&active);
@@ -704,7 +918,7 @@ pub fn spawn_desktop_stream(req_id: u64, outbox: Outbox, ei: SharedEi, monitor_i
         .name("wayland-screencast".into())
         .spawn(move || {
             ensure_session_env();
-            if let Err(msg) = run_screencast_loop(active_bg, stop_bg, &outbox, &ei, monitor_index) {
+            if let Err(msg) = run_screencast_loop(active_bg, stop_bg, &outbox, &ei, &wayland_input, monitor_index) {
                 log!("wayland desktop stream stopped: {msg}");
                 outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
             }
@@ -716,7 +930,19 @@ pub fn spawn_desktop_stream(req_id: u64, outbox: Outbox, ei: SharedEi, monitor_i
 }
 
 fn token_path() -> PathBuf {
-    crate::files::home_dir().join(".cache/pane/screencast.token")
+    let new_path = state_dir().join("pane/screencast.token");
+    let legacy = crate::files::home_dir().join(".cache/pane/screencast.token");
+    if !new_path.exists() && legacy.exists() {
+        if let Some(parent) = new_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::rename(&legacy, &new_path).is_err() {
+            if fs::copy(&legacy, &new_path).is_ok() {
+                let _ = fs::remove_file(&legacy);
+            }
+        }
+    }
+    new_path
 }
 
 fn run_screencast_loop(
@@ -724,6 +950,7 @@ fn run_screencast_loop(
     stop: Arc<AtomicBool>,
     outbox: &Outbox,
     ei: &SharedEi,
+    wayland_input: &SharedWaylandInput,
     monitor_index: Option<u32>,
 ) -> Result<(), String> {
     // KWin direct EIS (KDE) is connected up-front by `gui_bridge`, so a plain
@@ -735,10 +962,13 @@ fn run_screencast_loop(
     let mut installed_ei = false;
     // Keeps the portal session's D-Bus connection alive for the whole stream;
     // dropping it closes the session (disconnecting EIS and PipeWire).
-    let mut session_keepalive: Option<(Connection, OwnedObjectPath)> = None;
+    let session_keepalive: Option<(Connection, OwnedObjectPath)>;
 
     let (node_id, width, height, pw_fd) = if have_ei {
-        zbus::block_on(open_portal_screencast(monitor_index))?
+        let s = zbus::block_on(open_portal_screencast(monitor_index))?;
+        let ScreenCastSession { node_id, width, height, pw_fd, _conn, _session } = s;
+        session_keepalive = Some((_conn, _session));
+        (node_id, width, height, pw_fd)
     } else {
         log!("requesting combined RemoteDesktop + ScreenCast session (one consent dialog)");
         match zbus::block_on(EiInjector::connect_portal(monitor_index)) {
@@ -751,7 +981,10 @@ fn run_screencast_loop(
             }
             Err(e) => {
                 log!("combined RemoteDesktop + ScreenCast session failed ({e}); falling back to ScreenCast-only capture");
-                zbus::block_on(open_portal_screencast(monitor_index))?
+                let s = zbus::block_on(open_portal_screencast(monitor_index))?;
+                let ScreenCastSession { node_id, width, height, pw_fd, _conn, _session } = s;
+                session_keepalive = Some((_conn, _session));
+                (node_id, width, height, pw_fd)
             }
         }
     };
@@ -763,8 +996,22 @@ fn run_screencast_loop(
         inj.set_stream_size(u32::from(width), u32::from(height));
     }
 
+    // ScreenCast-only (no EIS injector): fall back to native wlroots/Hyprland
+    // virtual pointer + keyboard so input still works without /dev/uinput.
+    let has_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
+    if !has_ei {
+        match connect_wayland_input(u32::from(width), u32::from(height)) {
+            Ok(wi) => {
+                *lock_wayland_input(wayland_input) = Some(wi);
+                log!("connected native Wayland virtual pointer + keyboard (wlroots/Hyprland)");
+            }
+            Err(e) => log!("native Wayland virtual input unavailable: {e}"),
+        }
+    }
+
     let result = capture_pw_frames(node_id, width, height, pw_fd, active, stop, outbox);
 
+    *lock_wayland_input(wayland_input) = None;
     if installed_ei {
         *lock_ei(ei) = None;
     }
@@ -824,6 +1071,20 @@ fn capture_pw_frames(
     drop(pw_fd);
 
     let mut stdout = child.stdout.take().ok_or_else(|| "gst-launch stdout missing".to_owned())?;
+
+    // Forward gst-launch stderr into [pane-host] logs so early pipeline exits
+    // (e.g. a torn-down PipeWire node) are visible instead of silently hanging.
+    if let Some(stderr) = child.stderr.take() {
+        let _ = thread::Builder::new()
+            .name("pane-gst-stderr".into())
+            .spawn(move || {
+                let r = std::io::BufReader::new(stderr);
+                for line in std::io::BufRead::lines(r).map_while(Result::ok) {
+                    log!("gst: {line}");
+                }
+            });
+    }
+
     outbox.send(HostMsg::GuiWindowOpened {
         win_id: WAYLAND_DESKTOP_WIN_ID,
         title: "Live Desktop (Wayland)".into(),
@@ -905,7 +1166,7 @@ fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<()> {
 
 /// Call `org.freedesktop.portal.ScreenCast` (`CreateSession` -> `SelectSources` ->
 /// `Start` -> `OpenPipeWireRemote`), caching `restore_token` in `~/.cache/pane/`.
-async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<(u32, u16, u16, OwnedFd), String> {
+async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<ScreenCastSession, String> {
     let conn = Connection::session().await.map_err(|e| format!("D-Bus session error: {e}"))?;
     let sc = Proxy::new(
         &conn,
@@ -970,7 +1231,16 @@ async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<(u32, u16,
         .await
         .map_err(|e| format!("OpenPipeWireRemote: {e}"))?;
     let zfd: zbus::OwnedFd = reply.body().deserialize().map_err(|e| format!("decode PipeWire fd: {e}"))?;
-    Ok((node_id, width, height, OwnedFd::from(zfd)))
+    // Keep `conn` + `session_path` alive for the whole capture: dropping them
+    // closes the portal session and tears down the PipeWire node.
+    Ok(ScreenCastSession {
+        node_id,
+        width,
+        height,
+        pw_fd: OwnedFd::from(zfd),
+        _conn: conn,
+        _session: session_path,
+    })
 }
 
 async fn portal_call<B: serde::Serialize + zbus::wire::Type>(

@@ -86,6 +86,8 @@ pub enum ConnectError {
     HostKeyChanged { target: String, detail: String },
     /// Public-key auth failed; a password is required to install the key.
     PermissionDenied { target: String, detail: String },
+    /// Tailscale SSH requires browser re-authentication at `url`.
+    TailscaleAuth { target: String, url: String },
     /// Any other failure (network, DNS, bootstrap, etc.).
     Other(String),
 }
@@ -94,7 +96,9 @@ impl ConnectError {
     /// The SSH target this error refers to, if any.
     pub fn target(&self) -> Option<&str> {
         match self {
-            Self::HostKeyChanged { target, .. } | Self::PermissionDenied { target, .. } => Some(target),
+            Self::HostKeyChanged { target, .. }
+            | Self::PermissionDenied { target, .. }
+            | Self::TailscaleAuth { target, .. } => Some(target),
             Self::Other(_) => None,
         }
     }
@@ -107,6 +111,9 @@ impl ConnectError {
             }
             Self::PermissionDenied { target, .. } => {
                 format!("SSH authentication to {target} failed (no key installed yet).")
+            }
+            Self::TailscaleAuth { target, url } => {
+                format!("Tailscale SSH for {target} needs browser authentication.\nOpen: {url}")
             }
             Self::Other(m) => m.clone(),
         }
@@ -320,6 +327,11 @@ fn classify_ssh_failure(target: &str, stderr: &str) -> ConnectError {
     let lower = stderr.to_ascii_lowercase();
     let detail = stderr.trim().to_string();
 
+    // Tailscale SSH prints a browser check URL; surface it directly.
+    if let Some(url) = extract_tailscale_url(stderr) {
+        return ConnectError::TailscaleAuth { target: target.to_string(), url };
+    }
+
     if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
         || lower.contains("host key verification failed")
         || (lower.contains("host key for") && lower.contains("has changed"))
@@ -340,6 +352,19 @@ fn classify_ssh_failure(target: &str, stderr: &str) -> ConnectError {
     } else {
         ConnectError::Other(format!("SSH connection to {target} failed: {detail}"))
     }
+}
+
+/// Extract a `https://login.tailscale.com/...` check URL from SSH stderr.
+fn extract_tailscale_url(stderr: &str) -> Option<String> {
+    let marker = "https://login.tailscale.com/";
+    let start = stderr.find(marker)?;
+    let rest = &stderr[start..];
+    // The URL ends at the first whitespace or closing punctuation.
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ')' || c == '>' || c == '"' || c == '\'')
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim().to_string();
+    if url.len() > marker.len() { Some(url) } else { None }
 }
 
 /// Strip `user@` and `:port` from an SSH destination to get the bare host.
@@ -601,6 +626,13 @@ pub fn preflight(mode: &LaunchMode, trust_new_host: bool) {
                 }
             }
         }
+        Err(ConnectError::TailscaleAuth { url, .. }) => {
+            eprintln!();
+            eprintln!("[pane] Tailscale SSH requires browser authentication.");
+            eprintln!("[pane] Open this URL to approve the connection, then retry:");
+            eprintln!("[pane]   {url}");
+            eprintln!();
+        }
         Err(ConnectError::Other(e)) => eprintln!("[pane] preflight: {e}"),
     }
 }
@@ -715,6 +747,28 @@ mod tests {
     fn classifies_other_errors() {
         let err = classify_ssh_failure("u@h", "ssh: Could not resolve hostname h: Name or service not known");
         assert!(matches!(err, ConnectError::Other(_)));
+    }
+
+    #[test]
+    fn classifies_tailscale_auth_url() {
+        let stderr = "# Tailscale SSH requires an additional check.\n\
+                      To authenticate, visit: https://login.tailscale.com/a/abc123def\n";
+        let err = classify_ssh_failure("u@h", stderr);
+        match err {
+            ConnectError::TailscaleAuth { url, .. } => {
+                assert_eq!(url, "https://login.tailscale.com/a/abc123def");
+            }
+            other => panic!("expected TailscaleAuth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_tailscale_url_trimmed() {
+        assert_eq!(
+            extract_tailscale_url("visit: https://login.tailscale.com/a/xyz).").as_deref(),
+            Some("https://login.tailscale.com/a/xyz")
+        );
+        assert_eq!(extract_tailscale_url("no url here"), None);
     }
 
     #[test]

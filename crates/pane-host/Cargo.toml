@@ -19,3 +19,6 @@ reis.workspace = true
 serde.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
+wayland-client.workspace = true
+wayland-protocols-wlr.workspace = true
+wayland-protocols-misc.workspace = true
