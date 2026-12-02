@@ -197,6 +197,7 @@ fn main() {
             ClientMsg::ResizeDesktopView { win_id, width, height } => gui.resize_desktop_view(win_id, width, height),
             ClientMsg::FrameAck { frame_id } => frame_ack.ack(frame_id),
             ClientMsg::SetActiveMonitor(name) => gui.set_active_monitor(name),
+            ClientMsg::TileCacheMiss { tiles } => gui.invalidate_tiles(tiles),
         }
     }
 

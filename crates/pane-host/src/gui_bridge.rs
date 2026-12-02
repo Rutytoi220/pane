@@ -50,6 +50,7 @@ enum Cmd {
     AttachDesktop { req_id: u64, monitor_index: Option<u32>, monitor_name: Option<String> },
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
     SetActiveMonitor(String),
+    InvalidateTiles(Vec<(u16, u16)>),
     MouseMove { win_id: u32, x: i16, y: i16 },
     MouseButton { win_id: u32, button: u8, pressed: bool, x: i16, y: i16 },
     Scroll { win_id: u32, delta_y: i16, x: i16, y: i16 },
@@ -88,6 +89,12 @@ impl GuiBridge {
 
     pub fn set_active_monitor(&self, name: String) {
         let _ = self.tx.send(Cmd::SetActiveMonitor(name));
+    }
+
+    pub fn invalidate_tiles(&self, tiles: Vec<(u16, u16)>) {
+        if !tiles.is_empty() {
+            let _ = self.tx.send(Cmd::InvalidateTiles(tiles));
+        }
     }
 
     pub fn mouse_move(&self, win_id: u32, x: i16, y: i16) {
@@ -283,6 +290,14 @@ fn bridge_loop(
                             }
                             Err(e) => log!("set active monitor failed: {e}"),
                         }
+                    }
+                }
+                Ok(Cmd::InvalidateTiles(tiles)) => {
+                    if let Some(st) = x11.as_ref()
+                        && let Ok(mut guard) = st.wayland_meta.lock()
+                        && let Some(meta) = guard.as_mut()
+                    {
+                        meta.invalidated_tiles.extend(tiles);
                     }
                 }
                 Ok(Cmd::MouseMove { win_id, x, y }) => {

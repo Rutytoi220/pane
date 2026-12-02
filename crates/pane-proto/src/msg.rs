@@ -75,6 +75,8 @@ pub enum ClientMsg {
     FrameAck { frame_id: u64 },
     /// Switch the active monitor (both video output and pointer target) by connector name.
     SetActiveMonitor(String),
+    /// Report missed `CachedRef` tile coordinates so the host re-sends `TileOp::Pixels`.
+    TileCacheMiss { tiles: Vec<(u16, u16)> },
 }
 
 /// Messages sent from the remote headless host to the local GPU client.

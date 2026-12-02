@@ -109,6 +109,7 @@ pub struct WaylandStreamMeta {
     pub monitor_index: Option<u32>,
     pub pw_output_name: Option<String>,
     pub requested_monitor: Option<String>,
+    pub invalidated_tiles: Vec<(u16, u16)>,
 }
 
 pub type SharedWaylandStreamMeta = Arc<Mutex<Option<WaylandStreamMeta>>>;
@@ -1885,6 +1886,7 @@ fn run_screencast_loop(
             monitor_index,
             pw_output_name: pw_output_name.clone(),
             requested_monitor: None,
+            invalidated_tiles: Vec::new(),
         });
         let preferred = monitor_name
             .as_deref()
@@ -1933,6 +1935,7 @@ pub struct TileGridEncoder {
     rows: usize,
     current_hashes: Vec<u64>,
     history: Vec<VecDeque<u64>>,
+    force_miss: Vec<bool>,
     have_first: bool,
     tile_buf: Vec<u8>,
 }
@@ -1949,8 +1952,29 @@ impl TileGridEncoder {
             rows,
             current_hashes: vec![0; total],
             history: (0..total).map(|_| VecDeque::with_capacity(TILE_HISTORY_CAP)).collect(),
+            force_miss: vec![false; total],
             have_first: false,
             tile_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.current_hashes.fill(0);
+        for h in &mut self.history {
+            h.clear();
+        }
+        self.force_miss.fill(false);
+        self.have_first = false;
+    }
+
+    pub fn invalidate(&mut self, tile_x: u16, tile_y: u16) {
+        let tx = tile_x as usize;
+        let ty = tile_y as usize;
+        if tx < self.cols && ty < self.rows {
+            let slot = ty * self.cols + tx;
+            self.current_hashes[slot] = 0;
+            self.history[slot].clear();
+            self.force_miss[slot] = true;
         }
     }
 
@@ -1984,12 +2008,13 @@ impl TileGridEncoder {
 
                 let hash = twox_hash::XxHash64::oneshot(0, &self.tile_buf);
                 let slot = ty * self.cols + tx;
+                let forced = std::mem::take(&mut self.force_miss[slot]);
 
-                if self.have_first && hash == self.current_hashes[slot] {
+                if self.have_first && !forced && hash == self.current_hashes[slot] {
                     continue;
                 }
 
-                if self.have_first && self.history[slot].contains(&hash) {
+                if self.have_first && !forced && self.history[slot].contains(&hash) {
                     self.current_hashes[slot] = hash;
                     ops.push(pane_proto::TileOp::CachedRef {
                         tile_x: tx as u16,
@@ -2045,6 +2070,11 @@ fn send_rgba_via_tiles_or_jpeg(
         && miss_count.saturating_mul(100) > total_tiles.saturating_mul(60)
         && let Some(jpeg) = encode_rgba_patch_jpeg(rgba, width, height, max_width.min(1280), 58)
     {
+        // Strict cache invariant: client did not receive `TileOp::Pixels` for this
+        // JPEG frame, so clear tile histories while keeping `current_hashes` intact.
+        for h in &mut tiles.history {
+            h.clear();
+        }
         outbox.send_bulk(HostMsg::GuiFrameJpeg {
             win_id: WAYLAND_DESKTOP_WIN_ID,
             frame_id: fid,
@@ -2405,6 +2435,7 @@ fn try_run_screencopy_loop(
         monitor_index,
         pw_output_name: geoms[target_idx].name.clone(),
         requested_monitor: None,
+        invalidated_tiles: Vec::new(),
     });
 
     let (wi, monitors, active_name) = connect_wayland_input(
@@ -2449,11 +2480,17 @@ fn try_run_screencopy_loop(
         }
 
         // Handle live 1-click monitor switch (`SetActiveMonitor`) without reconnecting.
-        let req_mon = wayland_meta
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
-            .and_then(|m| m.requested_monitor.take());
+        let (req_mon, inv_tiles) = {
+            let mut guard = wayland_meta.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(m) = guard.as_mut() {
+                (m.requested_monitor.take(), std::mem::take(&mut m.invalidated_tiles))
+            } else {
+                (None, Vec::new())
+            }
+        };
+        for (tx, ty) in inv_tiles {
+            tiles.invalidate(tx, ty);
+        }
         if let Some(req_name) = req_mon
             && let Some(new_idx) = geoms.iter().position(|g| g.name.as_deref() == Some(req_name.as_str()))
         {
@@ -2469,17 +2506,19 @@ fn try_run_screencopy_loop(
                 m.native_h = u32::from(nh);
                 m.pw_output_name = geoms[target_idx].name.clone();
             }
-            if (nw, nh) != (cur_w, cur_h) {
-                cur_w = nw;
-                cur_h = nh;
+            // Always reset tile hashes & history on monitor switch (even if same resolution).
+            cur_w = nw;
+            cur_h = nh;
+            tiles.clear_all();
+            if (nw, nh) != (tiles.width, tiles.height) {
                 tiles = TileGridEncoder::new(cur_w, cur_h);
-                outbox.send(HostMsg::GuiWindowOpened {
-                    win_id: WAYLAND_DESKTOP_WIN_ID,
-                    title: "Live Desktop (Wayland)".into(),
-                    width: cur_w,
-                    height: cur_h,
-                });
             }
+            outbox.send(HostMsg::GuiWindowOpened {
+                win_id: WAYLAND_DESKTOP_WIN_ID,
+                title: "Live Desktop (Wayland)".into(),
+                width: cur_w,
+                height: cur_h,
+            });
             if let Ok((wi, mons, act)) = connect_wayland_input(
                 u32::from(cur_w),
                 u32::from(cur_h),
@@ -3609,5 +3648,12 @@ mod tests {
         assert_eq!(misses3, 0);
         assert_eq!(ops3.len(), 1);
         assert!(matches!(ops3[0], pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }));
+
+        // Invalidate tile (1, 0): next encode must emit Pixels (self-healing miss recovery).
+        enc.invalidate(1, 0);
+        let (ops4, misses4, _) = enc.encode_tiles(&frame_a);
+        assert_eq!(misses4, 1);
+        assert_eq!(ops4.len(), 1);
+        assert!(matches!(ops4[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));
     }
 }
