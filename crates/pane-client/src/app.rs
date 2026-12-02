@@ -143,6 +143,8 @@ pub struct PaneApp {
     /// Per-tile-slot 24-entry temporal pattern hash cache (`(hash, ColorImage)`).
     tile_cache: Vec<VecDeque<(u64, egui::ColorImage)>>,
     tile_cache_dims: (usize, usize),
+    /// Last normalized `(u, v)` pointer position sent via `GuiMouseMove` (for dedup).
+    last_pointer_uv: Option<(f64, f64)>,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -225,6 +227,7 @@ impl PaneApp {
             pointer_monitors: Vec::new(),
             tile_cache: Vec::new(),
             tile_cache_dims: (0, 0),
+            last_pointer_uv: None,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -793,6 +796,7 @@ impl PaneApp {
                     self.desktop_tex = None;
                     self.desktop_image_rect = None;
                     self.active_pointer_monitor = None;
+                    self.last_pointer_uv = None;
                 }
                 self.gui_windows.retain(|g| g.id != win_id);
                 self.window_layers.remove(&WinKey::GuiApp(win_id));
@@ -2288,9 +2292,22 @@ impl PaneApp {
         ))
     }
 
-    /// Forward pointer position to the remote host's desktop.
-    fn forward_pointer_move(&self, p: Pos2) {
+    /// Forward pointer position to the remote host's desktop only when `(u, v)` changed.
+    fn forward_pointer_move(&mut self, p: Pos2) {
+        let Some(rect) = self.desktop_image_rect else { return };
+        if !rect.contains(p) || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let u = f64::from(p.x - rect.left()) / f64::from(rect.width());
+        let v = f64::from(p.y - rect.top()) / f64::from(rect.height());
+        if let Some((lu, lv)) = self.last_pointer_uv
+            && (u - lu).abs() <= 1e-5
+            && (v - lv).abs() <= 1e-5
+        {
+            return;
+        }
         if let Some((x, y)) = self.map_pointer_to_stream(p) {
+            self.last_pointer_uv = Some((u, v));
             self.send(ClientMsg::GuiMouseMove { win_id: WAYLAND_DESKTOP_WIN_ID, x, y });
         }
     }
@@ -2320,7 +2337,7 @@ impl PaneApp {
 
     /// Read pointer/button/scroll input and forward it to the remote desktop when
     /// the cursor is over the streamed image.
-    fn forward_live_desktop_input(&self, ui: &egui::Ui) {
+    fn forward_live_desktop_input(&mut self, ui: &egui::Ui) {
         let (hover, pp, pr, sp, sr, mp, mr, scroll) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),

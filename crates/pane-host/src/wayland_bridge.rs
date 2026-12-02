@@ -431,15 +431,40 @@ const XKB_MOD_HYPER: u32 = 1 << 5;
 const XKB_MOD_SUPER: u32 = 1 << 6;
 
 /// Native wlroots/Hyprland virtual pointer + keyboard.
+///
+/// The `zwlr_virtual_pointer_v1` object is created lazily on the first pointer
+/// event and automatically destroyed after 1.5 s of pointer inactivity so it
+/// never locks or overrides the host PC's physical mouse.
 pub struct WaylandVirtualInput {
     conn: WlConnection,
-    pointer: ZwlrVirtualPointerV1,
+    seat: WlSeat,
+    vp_mgr: ZwlrVirtualPointerManagerV1,
+    qh: QueueHandle<WlInputState>,
+    pointer: Mutex<Option<ZwlrVirtualPointerV1>>,
+    last_pointer_activity: Mutex<Option<Instant>>,
+    last_xy: Mutex<Option<(f64, f64)>>,
+    follow_mouse: i32,
+    last_focus_check: Mutex<Instant>,
+    last_focused_addr: Mutex<Option<String>>,
+    min_x: i32,
+    min_y: i32,
     keyboard: ZwpVirtualKeyboardV1,
     width: u32,
     height: u32,
     mapping: PointerMapping,
     mods_depressed: AtomicU32,
     dead: AtomicBool,
+}
+
+impl Drop for WaylandVirtualInput {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pointer.lock()
+            && let Some(ptr) = guard.take()
+        {
+            ptr.destroy();
+            let _ = self.conn.flush();
+        }
+    }
 }
 
 impl WaylandVirtualInput {
@@ -460,22 +485,104 @@ impl WaylandVirtualInput {
         }
     }
 
-    fn absolute(&self, t: u32, x: f32, y: f32) {
-        let (mx, my, ext_w, ext_h) =
-            map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
-        self.pointer.motion_absolute(t, mx, my, ext_w, ext_h);
+    fn with_pointer<F: FnOnce(&ZwlrVirtualPointerV1)>(&self, f: F) {
+        let Ok(mut guard) = self.pointer.lock() else { return };
+        if guard.is_none() {
+            *guard = Some(self.vp_mgr.create_virtual_pointer(Some(&self.seat), &self.qh, ()));
+        }
+        if let Ok(mut act) = self.last_pointer_activity.lock() {
+            *act = Some(Instant::now());
+        }
+        if let Some(ref ptr) = *guard {
+            f(ptr);
+        }
+    }
+
+    /// Destroy the virtual pointer after 1.5 s of client pointer inactivity so
+    /// `seat0` has zero active virtual pointer interfering with physical mice.
+    pub fn expire_idle_pointer(&self) {
+        let expired = self
+            .last_pointer_activity
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
+        if !expired {
+            return;
+        }
+        if let Ok(mut guard) = self.pointer.lock()
+            && let Some(ptr) = guard.take()
+        {
+            ptr.destroy();
+            self.flush();
+        }
+        if let Ok(mut act) = self.last_pointer_activity.lock() {
+            *act = None;
+        }
+        if let Ok(mut xy) = self.last_xy.lock() {
+            *xy = None;
+        }
     }
 
     pub fn mouse_move(&self, x: f32, y: f32) {
         let t = Self::now_ms();
-        self.absolute(t, x, y);
-        self.pointer.frame();
+        let (gx, gy, ext_w, ext_h) =
+            map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
+        let (dx, dy) = if let Ok(mut last) = self.last_xy.lock() {
+            let (mut dx, dy) = match *last {
+                Some((lx, ly)) => (f64::from(gx) - lx, f64::from(gy) - ly),
+                None => (0.001, 0.0),
+            };
+            if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+                dx = 0.001;
+            }
+            *last = Some((f64::from(gx), f64::from(gy)));
+            (dx, dy)
+        } else {
+            (0.001, 0.0)
+        };
+
+        self.with_pointer(|ptr| {
+            ptr.motion_absolute(t, gx, gy, ext_w, ext_h);
+            // Emit a relative motion event before frame() so Hyprland's
+            // CInputManager::onMouseMove runs mouseMoveUnified hover hit-testing.
+            ptr.motion(t, dx, dy);
+            ptr.frame();
+        });
         self.flush();
+
+        if self.follow_mouse == 1 {
+            let should_check = self
+                .last_focus_check
+                .lock()
+                .ok()
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(80));
+            if should_check {
+                if let Ok(mut t_lock) = self.last_focus_check.lock() {
+                    *t_lock = Instant::now();
+                }
+                let abs_x = self.min_x.saturating_add(gx as i32);
+                let abs_y = self.min_y.saturating_add(gy as i32);
+                if let Some(addr) = find_hovered_hypr_window(abs_x, abs_y)
+                    && let Ok(mut prev) = self.last_focused_addr.lock()
+                    && prev.as_deref() != Some(addr.as_str())
+                {
+                    *prev = Some(addr.clone());
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+        }
     }
 
     pub fn mouse_button(&self, button: u8, pressed: bool, x: f32, y: f32) {
         let t = Self::now_ms();
-        self.absolute(t, x, y);
+        let (gx, gy, ext_w, ext_h) =
+            map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
         let btn = match button {
             1 => BTN_LEFT,
             2 => BTN_MIDDLE,
@@ -489,8 +596,11 @@ impl WaylandVirtualInput {
         } else {
             ButtonState::Released
         };
-        self.pointer.button(t, btn, state);
-        self.pointer.frame();
+        self.with_pointer(|ptr| {
+            ptr.motion_absolute(t, gx, gy, ext_w, ext_h);
+            ptr.button(t, btn, state);
+            ptr.frame();
+        });
         self.flush();
     }
 
@@ -499,11 +609,15 @@ impl WaylandVirtualInput {
             return;
         }
         let t = Self::now_ms();
-        self.absolute(t, x, y);
+        let (gx, gy, ext_w, ext_h) =
+            map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
         // egui: positive = scroll up; wl_pointer: positive = scroll down.
         let value = if delta_y > 0 { -15.0 } else { 15.0 };
-        self.pointer.axis(t, Axis::VerticalScroll, value);
-        self.pointer.frame();
+        self.with_pointer(|ptr| {
+            ptr.motion_absolute(t, gx, gy, ext_w, ext_h);
+            ptr.axis(t, Axis::VerticalScroll, value);
+            ptr.frame();
+        });
         self.flush();
     }
 
@@ -734,6 +848,179 @@ fn query_pipewire_node_output(node_id: u32, hypr_monitors: &[HyprMonitor]) -> Op
         }
     }
     None
+}
+
+fn query_hypr_follow_mouse() -> i32 {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["getoption", "input:follow_mouse", "-j"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(pos) = text.find("\"int\"")
+        && let Some(rest) = text[pos + 5..].trim_start().strip_prefix(':')
+    {
+        let num: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| *c == '-' || c.is_ascii_digit())
+            .collect();
+        if let Ok(v) = num.parse::<i32>() {
+            return v;
+        }
+    }
+    1
+}
+
+/// Find the visible Hyprland window under global `(abs_x, abs_y)` on an active workspace.
+fn find_hovered_hypr_window(abs_x: i32, abs_y: i32) -> Option<String> {
+    let mons_out = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !mons_out.status.success() {
+        return None;
+    }
+    let mons_text = String::from_utf8_lossy(&mons_out.stdout);
+    let mut active_ws_ids: Vec<i32> = Vec::new();
+    for seg in mons_text.split("\"activeWorkspace\"") {
+        if let Some(pos) = seg.find("\"id\"")
+            && let Some(rest) = seg[pos + 4..].trim_start().strip_prefix(':')
+        {
+            let num: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| *c == '-' || c.is_ascii_digit())
+                .collect();
+            if let Ok(id) = num.parse::<i32>() {
+                active_ws_ids.push(id);
+            }
+        }
+    }
+
+    let clients_out = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !clients_out.status.success() {
+        return None;
+    }
+    let json = String::from_utf8_lossy(&clients_out.stdout);
+
+    fn parse_pair(obj: &str, key: &str) -> Option<(i32, i32)> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let inner = rest.strip_prefix('[')?;
+        let end = inner.find(']')?;
+        let mut parts = inner[..end].split(',');
+        let a: i32 = parts.next()?.trim().parse().ok()?;
+        let b: i32 = parts.next()?.trim().parse().ok()?;
+        Some((a, b))
+    }
+
+    let mut best: Option<(bool, i32, String)> = None;
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, ch) in json.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    let obj = &json[start..=idx];
+                    let mapped = obj.contains("\"mapped\": true") || obj.contains("\"mapped\":true");
+                    let hidden = obj.contains("\"hidden\": true") || obj.contains("\"hidden\":true");
+                    if !mapped || hidden {
+                        continue;
+                    }
+                    let Some((ax, ay)) = parse_pair(obj, "at") else { continue };
+                    let Some((sw, sh)) = parse_pair(obj, "size") else { continue };
+                    if abs_x < ax || abs_x >= ax + sw || abs_y < ay || abs_y >= ay + sh {
+                        continue;
+                    }
+                    let ws_id = obj
+                        .find("\"workspace\"")
+                        .and_then(|p| obj[p..].find("\"id\"").map(|ip| p + ip + 4))
+                        .and_then(|p| obj[p..].trim_start().strip_prefix(':'))
+                        .and_then(|r| {
+                            r.trim_start()
+                                .chars()
+                                .take_while(|c| *c == '-' || c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<i32>()
+                                .ok()
+                        });
+                    if let Some(id) = ws_id
+                        && !active_ws_ids.is_empty()
+                        && !active_ws_ids.contains(&id)
+                    {
+                        continue;
+                    }
+                    let addr = obj
+                        .find("\"address\"")
+                        .and_then(|p| obj[p + 9..].trim_start().strip_prefix(':'))
+                        .and_then(|r| r.trim_start().strip_prefix('"'))
+                        .and_then(|r| r.find('"').map(|e| r[..e].to_owned()));
+                    let Some(addr) = addr else { continue };
+                    let floating = obj.contains("\"floating\": true") || obj.contains("\"floating\":true");
+                    let fhist = obj
+                        .find("\"focusHistoryID\"")
+                        .and_then(|p| obj[p + 16..].trim_start().strip_prefix(':'))
+                        .and_then(|r| {
+                            r.trim_start()
+                                .chars()
+                                .take_while(|c| *c == '-' || c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<i32>()
+                                .ok()
+                        })
+                        .unwrap_or(999);
+                    let replace = match &best {
+                        None => true,
+                        Some((bf, bhist, _)) => (floating && !*bf) || (floating == *bf && fhist < *bhist),
+                    };
+                    if replace {
+                        best = Some((floating, fhist, addr));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best.map(|(_, _, addr)| addr)
 }
 
 fn query_hyprctl_monitors() -> Vec<HyprMonitor> {
@@ -1000,13 +1287,20 @@ fn connect_wayland_input(
     let monitor_names: Vec<String> = geoms.iter().filter_map(|g| g.name.clone()).collect();
     let active_name = target_idx.and_then(|idx| geoms[idx].name.clone());
 
+    let min_x = geoms.iter().filter(|g| g.w > 0).map(|g| g.x).min().unwrap_or(0);
+    let min_y = geoms.iter().filter(|g| g.h > 0).map(|g| g.y).min().unwrap_or(0);
+    let follow_mouse = if !hypr_monitors.is_empty() {
+        query_hypr_follow_mouse()
+    } else {
+        0
+    };
     let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
     log!(
-        "using global bounding-box zwlr_virtual_pointer_v1 target={:?} mapping={:?}",
+        "using lazy global bounding-box zwlr_virtual_pointer_v1 target={:?} follow_mouse={} mapping={:?}",
         active_name,
+        follow_mouse,
         mapping
     );
-    let pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
     let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
 
     let (fd, size) = keymap_fd(VIRTUAL_KEYBOARD_KEYMAP)?;
@@ -1017,7 +1311,17 @@ fn connect_wayland_input(
     Ok((
         WaylandVirtualInput {
             conn,
-            pointer,
+            seat,
+            vp_mgr,
+            qh,
+            pointer: Mutex::new(None),
+            last_pointer_activity: Mutex::new(None),
+            last_xy: Mutex::new(None),
+            follow_mouse,
+            last_focus_check: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            last_focused_addr: Mutex::new(None),
+            min_x,
+            min_y,
             keyboard,
             width: stream_w,
             height: stream_h,
