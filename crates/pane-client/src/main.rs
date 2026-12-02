@@ -52,22 +52,47 @@ struct Args {
     /// Terminal-only mode (no live desktop stream).
     #[arg(long)]
     shell: bool,
+
+    /// Automatically reset a changed remote host key (`ssh-keygen -R`) and retry
+    /// instead of prompting in the GUI.
+    #[arg(long)]
+    trust_new_host: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    if !args.foreground && std::env::var_os(DETACH_ENV).is_none() {
-        spawn_detached()?;
-        return Ok(());
-    }
-
     let mode = if args.demo {
-        transport::LaunchMode::Demo { host_bin_override: (args.host_bin != "pane-host").then_some(args.host_bin) }
+        transport::LaunchMode::Demo {
+            host_bin_override: (args.host_bin != "pane-host").then(|| args.host_bin.clone()),
+        }
     } else {
-        transport::LaunchMode::Ssh { target: args.target, host_bin: args.host_bin, ssh_opts: args.ssh_opts }
+        transport::LaunchMode::Ssh {
+            target: args.target.clone(),
+            host_bin: args.host_bin.clone(),
+            ssh_opts: args.ssh_opts.clone(),
+        }
     };
 
+    let gui = !args.shell;
+    let already_detached = std::env::var_os(DETACH_ENV).is_some();
+
+    if gui && !already_detached {
+        // Foreground onboarding: ensure a key, verify connectivity, and (when a
+        // terminal is available) prompt for a password to install the key. Runs
+        // before the GUI starts so the terminal prompt works in both `--foreground`
+        // and default (detached) modes.
+        transport::preflight(&mode, args.trust_new_host);
+        if !args.foreground {
+            // Detach the GUI into its own session so the shell prompt returns
+            // immediately (no tiling alongside the GUI on Hyprland).
+            spawn_detached()?;
+            return Ok(());
+        }
+    }
+
+    let shell = args.shell;
+    let trust_new_host = args.trust_new_host;
     let title = format!("pane - {}", mode.label());
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -82,7 +107,7 @@ fn main() -> Result<()> {
         native_options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::PaneApp::new(cc.egui_ctx.clone(), mode, !args.shell)))
+            Ok(Box::new(app::PaneApp::new(cc.egui_ctx.clone(), mode, !shell, trust_new_host)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
@@ -91,11 +116,11 @@ fn main() -> Result<()> {
 
 /// Re-exec `pane` in a new session (`setsid`) with stdio detached from the
 /// launching terminal so the shell prompt returns immediately and doesn't stay
-/// open with remote logs. Logs go to `~/.cache/pane/pane.log`.
+/// open with remote logs. Logs go to `~/.local/state/pane/pane.log`.
 fn spawn_detached() -> Result<()> {
     let exe = std::env::current_exe().context("locate current pane executable")?;
-    let log_dir = dirs::cache_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+    let log_dir = dirs::state_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))
         .unwrap_or_else(std::env::temp_dir)
         .join("pane");
     let _ = std::fs::create_dir_all(&log_dir);
@@ -133,6 +158,7 @@ mod tests {
         let a = Args::try_parse_from(["pane"]).unwrap();
         assert!(!a.demo);
         assert!(!a.foreground);
+        assert!(!a.trust_new_host);
         assert_eq!(a.target, DEFAULT_TARGET);
         assert_eq!(a.host_bin, "pane-host");
     }
@@ -147,5 +173,11 @@ mod tests {
         assert!(!custom.demo);
         assert_eq!(custom.target, "otheruser@otherhost");
         assert_eq!(custom.host_bin, "/opt/pane-host");
+    }
+
+    #[test]
+    fn cli_parses_trust_new_host() {
+        let a = Args::try_parse_from(["pane", "--trust-new-host"]).unwrap();
+        assert!(a.trust_new_host);
     }
 }

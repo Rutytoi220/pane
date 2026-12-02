@@ -6,7 +6,13 @@
 //! static `x86_64-unknown-linux-musl` `pane-host` binary embedded in this
 //! executable is automatically deployed to `~/.cache/pane/pane-host-<version>`
 //! on the remote machine if not already present.
+//!
+//! Zero-config onboarding: a local ed25519 key is generated on demand, new host
+//! keys are accepted (`StrictHostKeyChecking=accept-new`), and connection
+//! failures are classified so the UI can offer a one-click host-key reset or an
+//! inline password prompt that installs the local public key.
 
+use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -73,6 +79,48 @@ impl LaunchMode {
     }
 }
 
+/// A classified SSH connection failure that the UI can act on.
+#[derive(Debug, Clone)]
+pub enum ConnectError {
+    /// Remote host key changed (possible MITM). Needs `ssh-keygen -R <host>`.
+    HostKeyChanged { target: String, detail: String },
+    /// Public-key auth failed; a password is required to install the key.
+    PermissionDenied { target: String, detail: String },
+    /// Any other failure (network, DNS, bootstrap, etc.).
+    Other(String),
+}
+
+impl ConnectError {
+    /// The SSH target this error refers to, if any.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::HostKeyChanged { target, .. } | Self::PermissionDenied { target, .. } => Some(target),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// A short human-readable summary for the overlay title/body.
+    pub fn message(&self) -> String {
+        match self {
+            Self::HostKeyChanged { target, detail } => {
+                format!("Host key for {target} has changed.\n{detail}")
+            }
+            Self::PermissionDenied { target, .. } => {
+                format!("SSH authentication to {target} failed (no key installed yet).")
+            }
+            Self::Other(m) => m.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
 /// Events emitted by the background transport threads toward the UI.
 pub enum TransportEvent {
     Msg { msg: HostMsg, wire_bytes: usize },
@@ -88,7 +136,7 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn connect(mode: &LaunchMode, ctx: egui::Context) -> Result<Self> {
+    pub fn connect(mode: &LaunchMode, ctx: egui::Context) -> Result<Self, ConnectError> {
         // Zero-config SSH bootstrap when `--host-bin` is left at its default.
         let effective_remote_bin = match mode {
             LaunchMode::Ssh { target, host_bin, ssh_opts } if host_bin == DEFAULT_HOST_BIN => {
@@ -102,14 +150,18 @@ impl Transport {
         let mut cmd = build_command(mode, effective_remote_bin.as_deref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().with_context(|| match mode {
-            LaunchMode::Ssh { target, .. } => format!("failed to spawn ssh to {target}"),
-            LaunchMode::Demo { .. } => "failed to spawn local pane-host (build it with `cargo build --workspace`)".into(),
+        let mut child = cmd.spawn().map_err(|e| match mode {
+            LaunchMode::Ssh { target, .. } => {
+                ConnectError::Other(format!("failed to spawn ssh to {target}: {e}"))
+            }
+            LaunchMode::Demo { .. } => ConnectError::Other(format!(
+                "failed to spawn local pane-host (build it with `cargo build --workspace`): {e}"
+            )),
         })?;
 
-        let stdin = child.stdin.take().context("child stdin missing")?;
-        let stdout = child.stdout.take().context("child stdout missing")?;
-        let stderr = child.stderr.take().context("child stderr missing")?;
+        let stdin = child.stdin.take().ok_or_else(|| ConnectError::Other("child stdin missing".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| ConnectError::Other("child stdout missing".into()))?;
+        let stderr = child.stderr.take().ok_or_else(|| ConnectError::Other("child stderr missing".into()))?;
 
         let (cmd_tx, cmd_rx) = unbounded::<ClientMsg>();
         let (ev_tx, ev_rx) = unbounded::<TransportEvent>();
@@ -135,7 +187,7 @@ impl Transport {
                     }
                 }
             })
-            .context("spawn writer thread")?;
+            .map_err(|e| ConnectError::Other(format!("spawn writer thread: {e}")))?;
 
         // Reader thread: decodes HostMsg frames from child stdout.
         let ev_tx_r = ev_tx.clone();
@@ -165,7 +217,7 @@ impl Transport {
                     }
                 }
             })
-            .context("spawn reader thread")?;
+            .map_err(|e| ConnectError::Other(format!("spawn reader thread: {e}")))?;
 
         // Stderr thread: forwards host diagnostics to local stderr + UI log.
         thread::Builder::new()
@@ -180,7 +232,7 @@ impl Transport {
                     ctx.request_repaint();
                 }
             })
-            .context("spawn stderr thread")?;
+            .map_err(|e| ConnectError::Other(format!("spawn stderr thread: {e}")))?;
 
         Ok(Self { tx: cmd_tx, rx: ev_rx, child: Some(child) })
     }
@@ -202,7 +254,17 @@ impl Drop for Transport {
 fn ssh_base_command(target: &str, ssh_opts: &[String]) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T"); // Disable remote PTY so stdio stays pure binary.
-    cmd.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
+    cmd.args([
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ConnectTimeout=10",
+        // Accept brand-new host keys automatically (no first-connect prompt);
+        // changed keys still fail and are surfaced as `HostKeyChanged`.
+        "-o", "StrictHostKeyChecking=accept-new",
+        // Never block on an interactive password prompt — auth failures are
+        // classified and handled by the UI (or the preflight terminal prompt).
+        "-o", "BatchMode=yes",
+    ]);
     for opt in ssh_opts {
         cmd.args(["-o", opt]);
     }
@@ -211,8 +273,12 @@ fn ssh_base_command(target: &str, ssh_opts: &[String]) -> Command {
 }
 
 /// Ensure the embedded static `pane-host` binary is installed at `deploy_path`
-/// on `target`.
-fn bootstrap_remote_host(target: &str, ssh_opts: &[String], deploy_path: &str) -> Result<()> {
+/// on `target`, classifying SSH failures for the UI.
+fn bootstrap_remote_host(
+    target: &str,
+    ssh_opts: &[String],
+    deploy_path: &str,
+) -> Result<(), ConnectError> {
     let mut cmd = ssh_base_command(target, ssh_opts);
     cmd.arg(remote_bootstrap_cmd(deploy_path))
         .stdin(Stdio::piped())
@@ -221,7 +287,7 @@ fn bootstrap_remote_host(target: &str, ssh_opts: &[String], deploy_path: &str) -
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("failed to spawn ssh while bootstrapping pane-host on {target}"))?;
+        .map_err(|e| ConnectError::Other(format!("failed to spawn ssh while bootstrapping pane-host on {target}: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         // If the remote already has the cached binary, the remote shell exits
@@ -231,7 +297,7 @@ fn bootstrap_remote_host(target: &str, ssh_opts: &[String], deploy_path: &str) -
         {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e).with_context(|| format!("failed to stream pane-host binary to {target}"));
+            return Err(ConnectError::Other(format!("failed to stream pane-host binary to {target}: {e}")));
         }
         // Explicitly close stdin so remote `cat` sees EOF.
         drop(stdin);
@@ -239,25 +305,241 @@ fn bootstrap_remote_host(target: &str, ssh_opts: &[String], deploy_path: &str) -
 
     let output = child
         .wait_with_output()
-        .with_context(|| format!("failed while waiting for remote bootstrap on {target}"))?;
+        .map_err(|e| ConnectError::Other(format!("failed while waiting for remote bootstrap on {target}: {e}")))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            bail!(
-                "SSH bootstrap of pane-host on {target} failed (exit status: {}). \
-                 Verify SSH authentication and remote shell access.",
-                output.status
-            );
-        } else {
-            bail!(
-                "SSH bootstrap of pane-host on {target} failed (exit status: {}): {stderr}",
-                output.status
-            );
-        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(classify_ssh_failure(target, &stderr));
     }
 
     Ok(())
+}
+
+/// Classify an SSH failure from its stderr into an actionable [`ConnectError`].
+fn classify_ssh_failure(target: &str, stderr: &str) -> ConnectError {
+    let lower = stderr.to_ascii_lowercase();
+    let detail = stderr.trim().to_string();
+
+    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || lower.contains("host key verification failed")
+        || (lower.contains("host key for") && lower.contains("has changed"))
+    {
+        return ConnectError::HostKeyChanged { target: target.to_string(), detail };
+    }
+
+    if lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("publickey")
+        || lower.contains("no supported authentication")
+    {
+        return ConnectError::PermissionDenied { target: target.to_string(), detail };
+    }
+
+    if detail.is_empty() {
+        ConnectError::Other(format!("SSH connection to {target} failed"))
+    } else {
+        ConnectError::Other(format!("SSH connection to {target} failed: {detail}"))
+    }
+}
+
+/// Strip `user@` and `:port` from an SSH destination to get the bare host.
+fn host_part(target: &str) -> &str {
+    let after_at = target.rsplit('@').next().unwrap_or(target);
+    after_at.split(':').next().unwrap_or(after_at)
+}
+
+/// Ensure a local SSH keypair exists; generate an ed25519 key if neither
+/// `~/.ssh/id_ed25519` nor `~/.ssh/id_rsa` is present. Returns the private key
+/// path that should be used.
+pub fn ensure_local_key() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("locate home directory")?;
+    let ssh_dir = home.join(".ssh");
+    let ed = ssh_dir.join("id_ed25519");
+    let rsa = ssh_dir.join("id_rsa");
+    if ed.is_file() {
+        return Ok(ed);
+    }
+    if rsa.is_file() {
+        return Ok(rsa);
+    }
+
+    fs::create_dir_all(&ssh_dir).context("create ~/.ssh")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let status = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&ed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("run ssh-keygen to generate ~/.ssh/id_ed25519")?;
+    if !status.success() {
+        bail!("ssh-keygen failed to generate {}", ed.display());
+    }
+    Ok(ed)
+}
+
+/// Remove a stale host key from `~/.ssh/known_hosts` (`ssh-keygen -R <host>`).
+pub fn reset_host_key(target: &str) -> Result<()> {
+    let host = host_part(target);
+    let status = Command::new("ssh-keygen")
+        .args(["-R", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("run ssh-keygen -R")?;
+    if !status.success() {
+        bail!("ssh-keygen -R {host} failed");
+    }
+    Ok(())
+}
+
+/// Single-quote a string for safe interpolation into a POSIX shell command.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Write a temporary askpass helper that prints `$PANE_SSH_PASS`. The password
+/// itself is passed via the environment (never written to disk).
+fn write_askpass_helper() -> Result<PathBuf> {
+    let dir = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("pane-askpass-{}.sh", std::process::id()));
+    fs::write(&path, "#!/bin/sh\nprintf '%s\\n' \"$PANE_SSH_PASS\"\n").context("write askpass helper")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).context("chmod askpass helper")?;
+    }
+    Ok(path)
+}
+
+/// Install the local public key into the remote `~/.ssh/authorized_keys` using
+/// the supplied password via `SSH_ASKPASS` + `setsid` (password never touches
+/// disk). Duplicate entries are avoided with `grep -qxF`.
+pub fn install_pubkey(target: &str, password: &str, ssh_opts: &[String]) -> Result<()> {
+    let key = ensure_local_key()?;
+    let pub_path = key.with_extension("pub");
+    let pubkey = fs::read_to_string(&pub_path)
+        .with_context(|| format!("read public key {}", pub_path.display()))?;
+    let pubkey = pubkey.trim();
+    if pubkey.is_empty() {
+        bail!("public key {} is empty", pub_path.display());
+    }
+    let q = sh_single_quote(pubkey);
+    let remote_cmd = format!(
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && \
+         touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && \
+         (grep -qxF {q} ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' {q} >> ~/.ssh/authorized_keys)"
+    );
+
+    let askpass = write_askpass_helper()?;
+    let mut cmd = Command::new("setsid");
+    cmd.arg("-w").arg("ssh");
+    cmd.args([
+        "-T",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "BatchMode=no",
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+    ]);
+    for opt in ssh_opts {
+        cmd.args(["-o", opt]);
+    }
+    cmd.arg(target).arg(remote_cmd);
+    cmd.env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("PANE_SSH_PASS", password)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd.output().context("run ssh to install public key");
+    let _ = fs::remove_file(&askpass);
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("failed to install public key on {target}: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// Prompt for a password on `/dev/tty` with echo disabled. Returns `None` when
+/// no controlling terminal is available (e.g. detached) or input is empty.
+fn prompt_password_terminal(prompt: &str) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+
+    let tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let fd = tty.as_raw_fd();
+
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    let have_term = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
+    let orig = term;
+    if have_term {
+        term.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
+    }
+
+    let mut w = &tty;
+    let _ = write!(w, "{prompt}");
+    let _ = w.flush();
+
+    let mut line = String::new();
+    let mut r = BufReader::new(&tty);
+    let _ = r.read_line(&mut line);
+
+    if have_term {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+    }
+    let _ = writeln!(w);
+
+    let pw = line.trim_end_matches(['\r', '\n']).to_string();
+    if pw.is_empty() { None } else { Some(pw) }
+}
+
+/// Best-effort foreground onboarding run before the GUI detaches: ensure a local
+/// key, verify connectivity, and (when a terminal is available) prompt for a
+/// password to install the key. Never returns an error — any remaining failure
+/// is surfaced by the GUI's connection overlay.
+pub fn preflight(mode: &LaunchMode, trust_new_host: bool) {
+    let LaunchMode::Ssh { target, ssh_opts, .. } = mode else {
+        return;
+    };
+
+    let _ = ensure_local_key();
+    let deploy_path = remote_deploy_path();
+
+    match bootstrap_remote_host(target, ssh_opts, &deploy_path) {
+        Ok(()) => {}
+        Err(ConnectError::HostKeyChanged { .. }) => {
+            if trust_new_host {
+                let _ = reset_host_key(target);
+                let _ = bootstrap_remote_host(target, ssh_opts, &deploy_path);
+            } else {
+                eprintln!(
+                    "[pane] host key for {target} has changed; re-run with --trust-new-host \
+                     or reset it from the GUI overlay"
+                );
+            }
+        }
+        Err(ConnectError::PermissionDenied { .. }) => {
+            if let Some(pw) = prompt_password_terminal(&format!("Password for {target}: ")) {
+                if install_pubkey(target, &pw, ssh_opts).is_ok() {
+                    let _ = bootstrap_remote_host(target, ssh_opts, &deploy_path);
+                }
+            }
+        }
+        Err(ConnectError::Other(e)) => eprintln!("[pane] preflight: {e}"),
+    }
 }
 
 fn build_command(mode: &LaunchMode, deployed_remote_bin: Option<&str>) -> Command {
@@ -274,7 +556,7 @@ fn build_command(mode: &LaunchMode, deployed_remote_bin: Option<&str>) -> Comman
                 "env",
                 "XDG_SESSION_TYPE=wayland",
                 "WAYLAND_DISPLAY=wayland-1",
-                &remote_bin,
+                remote_bin,
             ]);
             cmd
         }
@@ -341,5 +623,47 @@ mod tests {
         let deployed = build_command(&mode, Some(&deploy_path));
         let args2: Vec<_> = deployed.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args2.last().map(String::as_str), Some(deploy_path.as_str()));
+    }
+
+    #[test]
+    fn ssh_base_command_uses_accept_new_and_batch_mode() {
+        let cmd = ssh_base_command("user@host", &[]);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+    }
+
+    #[test]
+    fn classifies_host_key_change() {
+        let err = classify_ssh_failure(
+            "u@h",
+            "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
+        );
+        assert!(matches!(err, ConnectError::HostKeyChanged { .. }));
+    }
+
+    #[test]
+    fn classifies_permission_denied() {
+        let err = classify_ssh_failure("u@h", "u@h: Permission denied (publickey,password).");
+        assert!(matches!(err, ConnectError::PermissionDenied { .. }));
+    }
+
+    #[test]
+    fn classifies_other_errors() {
+        let err = classify_ssh_failure("u@h", "ssh: Could not resolve hostname h: Name or service not known");
+        assert!(matches!(err, ConnectError::Other(_)));
+    }
+
+    #[test]
+    fn host_part_strips_user_and_port() {
+        assert_eq!(host_part("user@example.com"), "example.com");
+        assert_eq!(host_part("user@example.com:2222"), "example.com");
+        assert_eq!(host_part("example.com"), "example.com");
+    }
+
+    #[test]
+    fn single_quote_escapes_embedded_quotes() {
+        assert_eq!(sh_single_quote("abc"), "'abc'");
+        assert_eq!(sh_single_quote("a'b"), "'a'\\''b'");
     }
 }

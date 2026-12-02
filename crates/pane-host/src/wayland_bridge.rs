@@ -651,11 +651,38 @@ fn stream_from_results(
 }
 
 /// Cached `RemoteDesktop` restore token (single-use; refreshed on every Start).
+///
+/// Stored under `$XDG_STATE_HOME/pane/` (`~/.local/state/pane/`) rather than the
+/// cache dir so cache cleaners don't wipe saved GNOME consent on persistent
+/// installs. Any legacy `~/.cache/pane/remotedesktop.token` is migrated once.
 fn rd_token_path() -> PathBuf {
-    crate::files::home_dir().join(".cache/pane/remotedesktop.token")
+    let new_path = state_dir().join("pane/remotedesktop.token");
+    let legacy = crate::files::home_dir().join(".cache/pane/remotedesktop.token");
+    if !new_path.exists() && legacy.exists() {
+        if let Some(parent) = new_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Try an atomic rename first; fall back to copy+remove across filesystems.
+        if fs::rename(&legacy, &new_path).is_err() {
+            if fs::copy(&legacy, &new_path).is_ok() {
+                let _ = fs::remove_file(&legacy);
+            }
+        }
+    }
+    new_path
 }
 
-/// Persist a portal restore token under `~/.cache/pane/` (best effort).
+/// `$XDG_STATE_HOME` (default `~/.local/state`).
+fn state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    crate::files::home_dir().join(".local/state")
+}
+
+/// Persist a portal restore token under `$XDG_STATE_HOME/pane/` (best effort).
 fn save_token(path: PathBuf, token: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
