@@ -60,11 +60,15 @@ Every message on `stdin`/`stdout` uses a deterministic binary frame envelope:
 
 ### Install (1-line)
 
-**Linux (x86_64):**
+**Linux (x86_64 & aarch64 / ARM64):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Rutytoi220/pane/main/install.sh | sh
 ```
+
+The Linux installer auto-detects your CPU architecture (`uname -m`) and fetches
+the matching `x86_64` or `aarch64` build — including ARM64 devices and Chromebook
+Crostini. Unsupported architectures exit with a clear message.
 
 **Windows (PowerShell):**
 
