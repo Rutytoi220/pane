@@ -75,6 +75,8 @@ pub enum ClientMsg {
     FrameAck { frame_id: u64 },
     /// Manually override (or reset to Auto with `None`) the target monitor for virtual pointer input.
     SetTargetMonitor { monitor_name: Option<String> },
+    /// Switch the virtual pointer target monitor by connector name and persist it.
+    SetPointerMonitor(String),
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
@@ -165,6 +167,8 @@ pub enum HostMsg {
     GuiWindowClosed { win_id: u32 },
     /// Active target monitor name for Wayland virtual pointer scoping (`None` if unscoped).
     TargetMonitorChanged { monitor_name: Option<String> },
+    /// Available monitor names and currently active pointer monitor on Live Desktop attach/switch.
+    PointerMonitors { monitors: Vec<String>, active: Option<String> },
 }
 
 /// Summary of one remote process from `/proc`.

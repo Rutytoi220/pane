@@ -35,7 +35,7 @@ use zbus::names::InterfaceName;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use wayland_client::{
-    Connection as WlConnection, Dispatch, Proxy as WlProxy, QueueHandle, WEnum,
+    Connection as WlConnection, Dispatch, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_output::{self, WlOutput},
@@ -109,18 +109,36 @@ pub fn new_shared_stream_meta() -> SharedWaylandStreamMeta {
     Arc::new(Mutex::new(None))
 }
 
+pub fn pointer_monitor_path() -> PathBuf {
+    state_dir().join("pane/pointer_monitor")
+}
+
+pub fn load_pointer_monitor() -> Option<String> {
+    fs::read_to_string(pointer_monitor_path())
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_pointer_monitor(name: &str) {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        save_token(pointer_monitor_path(), trimmed);
+    }
+}
+
 /// Re-bind `WaylandVirtualInput` to a manually selected monitor name (`None` = Auto).
 pub fn retarget_wayland_input(
     wayland_input: &SharedWaylandInput,
     meta: &SharedWaylandStreamMeta,
     monitor_name: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<(Vec<String>, Option<String>), String> {
     let m = meta
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
         .ok_or_else(|| "no active Wayland desktop stream".to_owned())?;
-    let (wi, active_name) = connect_wayland_input(
+    let (wi, monitors, active_name) = connect_wayland_input(
         m.stream_w,
         m.stream_h,
         m.native_w,
@@ -130,8 +148,8 @@ pub fn retarget_wayland_input(
         monitor_name.or(m.pw_output_name.as_deref()),
     )?;
     *lock_wayland_input(wayland_input) = Some(wi);
-    log!("retargeted Wayland virtual pointer to {:?}", active_name);
-    Ok(active_name)
+    log!("retargeted Wayland virtual pointer to {:?} (monitors={:?})", active_name, monitors);
+    Ok((monitors, active_name))
 }
 
 /// Shared credit-based flow-control & live RTT tracker for desktop frames.
@@ -266,7 +284,7 @@ pub enum PointerMapping {
 }
 
 struct WaylandOutputInfo {
-    wl_output: WlOutput,
+    _wl_output: WlOutput,
     name: Option<String>,
     mode_w: i32,
     mode_h: i32,
@@ -280,7 +298,7 @@ struct WaylandOutputInfo {
 impl WaylandOutputInfo {
     fn new(wl_output: WlOutput) -> Self {
         Self {
-            wl_output,
+            _wl_output: wl_output,
             name: None,
             mode_w: 0,
             mode_h: 0,
@@ -526,7 +544,7 @@ impl WaylandVirtualInput {
 }
 
 /// Metadata for one monitor from `hyprctl monitors -j`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HyprMonitor {
     pub id: u32,
     pub name: String,
@@ -534,7 +552,32 @@ pub struct HyprMonitor {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    pub scale: f64,
     pub focused: bool,
+}
+
+impl HyprMonitor {
+    pub fn logical_width(&self) -> i32 {
+        let s = if self.scale > 0.1 { self.scale } else { 1.0 };
+        ((self.width as f64) / s).round().max(1.0) as i32
+    }
+
+    pub fn logical_height(&self) -> i32 {
+        let s = if self.scale > 0.1 { self.scale } else { 1.0 };
+        ((self.height as f64) / s).round().max(1.0) as i32
+    }
+
+    pub fn to_output_geometry(&self) -> OutputGeometry {
+        OutputGeometry {
+            x: self.x,
+            y: self.y,
+            w: self.logical_width(),
+            h: self.logical_height(),
+            mode_w: self.width as i32,
+            mode_h: self.height as i32,
+            name: Some(self.name.clone()),
+        }
+    }
 }
 
 /// Parse `hyprctl monitors -j` output without pulling in a JSON crate.
@@ -554,6 +597,16 @@ pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
         let num: String = rest
             .chars()
             .take_while(|c| *c == '-' || c.is_ascii_digit())
+            .collect();
+        num.parse().ok()
+    }
+    fn extract_f64(obj: &str, key: &str) -> Option<f64> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let num: String = rest
+            .chars()
+            .take_while(|c| *c == '-' || *c == '.' || c.is_ascii_digit())
             .collect();
         num.parse().ok()
     }
@@ -612,6 +665,7 @@ pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
                             y: extract_i32(obj, "y").unwrap_or(0),
                             width: w.max(1) as u32,
                             height: h.max(1) as u32,
+                            scale: extract_f64(obj, "scale").unwrap_or(1.0),
                             focused: extract_bool(obj, "focused").unwrap_or(false),
                         });
                     }
@@ -693,7 +747,11 @@ pub fn select_target_output(
         return Some(idx);
     }
 
-    if let Some((px, py)) = stream_pos {
+    // `xdg-desktop-portal-hyprland` often reports bogus `(0, 0)` even when an
+    // offset monitor is shared; only match by `(px, py)` when non-zero or single-output.
+    if let Some((px, py)) = stream_pos
+        && ((px, py) != (0, 0) || outputs.len() == 1)
+    {
         if let Some(idx) = outputs
             .iter()
             .position(|o| o.x == px && o.y == py && ((o.w == sw && o.h == sh) || (o.mode_w == sw && o.mode_h == sh)))
@@ -819,16 +877,16 @@ pub fn map_virtual_pointer_coords(
     stream_w: u32,
     stream_h: u32,
 ) -> (u32, u32, u32, u32) {
-    let sw = stream_w.max(1) as f32;
-    let sh = stream_h.max(1) as f32;
-    let cx = x.clamp(0.0, sw);
-    let cy = y.clamp(0.0, sh);
+    let sw = stream_w.max(1) as f64;
+    let sh = stream_h.max(1) as f64;
+    let u = (f64::from(x) / sw).clamp(0.0, 1.0);
+    let v = (f64::from(y) / sh).clamp(0.0, 1.0);
     match *mapping {
         PointerMapping::MonitorLocal { width, height } => {
             let w = width.max(1);
             let h = height.max(1);
-            let mx = (cx * w as f32 / sw).round().clamp(0.0, w as f32) as u32;
-            let my = (cy * h as f32 / sh).round().clamp(0.0, h as f32) as u32;
+            let mx = (u * f64::from(w)).round().clamp(0.0, f64::from(w)) as u32;
+            let my = (v * f64::from(h)).round().clamp(0.0, f64::from(h)) as u32;
             (mx, my, w, h)
         }
         PointerMapping::GlobalBox {
@@ -839,15 +897,19 @@ pub fn map_virtual_pointer_coords(
             extent_w,
             extent_h,
         } => {
-            let lx = (cx * target_w as f32 / sw).round().clamp(0.0, target_w as f32) as u32;
-            let ly = (cy * target_h as f32 / sh).round().clamp(0.0, target_h as f32) as u32;
-            (off_x.saturating_add(lx), off_y.saturating_add(ly), extent_w.max(1), extent_h.max(1))
+            let gx = (f64::from(off_x) + u * f64::from(target_w))
+                .round()
+                .clamp(0.0, f64::from(extent_w.max(1))) as u32;
+            let gy = (f64::from(off_y) + v * f64::from(target_h))
+                .round()
+                .clamp(0.0, f64::from(extent_h.max(1))) as u32;
+            (gx, gy, extent_w.max(1), extent_h.max(1))
         }
     }
 }
 
-/// Connect to `$WAYLAND_DISPLAY` and create an absolute virtual pointer + keyboard,
-/// scoping the virtual pointer to the captured monitor when supported.
+/// Connect to `$WAYLAND_DISPLAY` and create an unscoped virtual pointer +
+/// keyboard using deterministic global compositor bounding-box mapping.
 fn connect_wayland_input(
     stream_w: u32,
     stream_h: u32,
@@ -856,7 +918,7 @@ fn connect_wayland_input(
     stream_pos: Option<(i32, i32)>,
     monitor_index: Option<u32>,
     monitor_name: Option<&str>,
-) -> Result<(WaylandVirtualInput, Option<String>), String> {
+) -> Result<(WaylandVirtualInput, Vec<String>, Option<String>), String> {
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -870,31 +932,36 @@ fn connect_wayland_input(
         .bind(&qh, 1..=1, ())
         .map_err(|e| format!("bind zwp_virtual_keyboard_manager_v1: {e}"))?;
 
-    let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
-    let mut state = WlInputState { outputs: Vec::new() };
-    let registry = globals.registry();
-
-    for global in globals.contents().clone_list() {
-        if global.interface == "wl_output" {
-            let idx = state.outputs.len();
-            let ver = global.version.min(4);
-            let wl_out: WlOutput = registry.bind(global.name, ver, &qh, idx);
-            if let Some(ref xdg_mgr) = xdg_output_mgr {
-                let _xdg_out = xdg_mgr.get_xdg_output(&wl_out, &qh, idx);
-            }
-            state.outputs.push(WaylandOutputInfo::new(wl_out));
-        }
-    }
-
-    if !state.outputs.is_empty() {
-        // Two roundtrips ensure `wl_output` and `zxdg_output_v1` `name` +
-        // `logical_position` events arrive before `select_target_output()` runs.
-        let _ = event_queue.roundtrip(&mut state);
-        let _ = event_queue.roundtrip(&mut state);
-    }
-
-    let geoms: Vec<OutputGeometry> = state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect();
     let hypr_monitors = query_hyprctl_monitors();
+    let geoms: Vec<OutputGeometry> = if !hypr_monitors.is_empty() {
+        hypr_monitors
+            .iter()
+            .map(HyprMonitor::to_output_geometry)
+            .collect()
+    } else {
+        let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let mut state = WlInputState { outputs: Vec::new() };
+        let registry = globals.registry();
+
+        for global in globals.contents().clone_list() {
+            if global.interface == "wl_output" {
+                let idx = state.outputs.len();
+                let ver = global.version.min(4);
+                let wl_out: WlOutput = registry.bind(global.name, ver, &qh, idx);
+                if let Some(ref xdg_mgr) = xdg_output_mgr {
+                    let _xdg_out = xdg_mgr.get_xdg_output(&wl_out, &qh, idx);
+                }
+                state.outputs.push(WaylandOutputInfo::new(wl_out));
+            }
+        }
+
+        if !state.outputs.is_empty() {
+            let _ = event_queue.roundtrip(&mut state);
+            let _ = event_queue.roundtrip(&mut state);
+        }
+        state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect()
+    };
+
     let target_idx = select_target_output(
         &geoms,
         native_w,
@@ -904,31 +971,16 @@ fn connect_wayland_input(
         monitor_name,
         &hypr_monitors,
     );
+    let monitor_names: Vec<String> = geoms.iter().filter_map(|g| g.name.clone()).collect();
     let active_name = target_idx.and_then(|idx| geoms[idx].name.clone());
 
-    let (pointer, mapping) = if vp_mgr.version() >= 2
-        && let Some(idx) = target_idx
-    {
-        let target_out = &state.outputs[idx].wl_output;
-        log!(
-            "scoping zwlr_virtual_pointer_v1 to output[{}] {:?} ({}x{} at {},{})",
-            idx,
-            geoms[idx].name,
-            geoms[idx].w,
-            geoms[idx].h,
-            geoms[idx].x,
-            geoms[idx].y
-        );
-        (
-            vp_mgr.create_virtual_pointer_with_output(Some(&seat), Some(target_out), &qh, ()),
-            PointerMapping::MonitorLocal { width: stream_w, height: stream_h },
-        )
-    } else {
-        let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
-        log!("using unscoped zwlr_virtual_pointer_v1 fallback mapping: {:?}", mapping);
-        (vp_mgr.create_virtual_pointer(Some(&seat), &qh, ()), mapping)
-    };
-
+    let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
+    log!(
+        "using global bounding-box zwlr_virtual_pointer_v1 target={:?} mapping={:?}",
+        active_name,
+        mapping
+    );
+    let pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
     let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
 
     let (fd, size) = keymap_fd(VIRTUAL_KEYBOARD_KEYMAP)?;
@@ -947,6 +999,7 @@ fn connect_wayland_input(
             mods_depressed: AtomicU32::new(0),
             dead: AtomicBool::new(false),
         },
+        monitor_names,
         active_name,
     ))
 }
@@ -1759,6 +1812,7 @@ fn run_screencast_loop(
     if !has_ei {
         let hypr_monitors = query_hyprctl_monitors();
         let pw_output_name = query_pipewire_node_output(node_id, &hypr_monitors);
+        let saved_monitor = load_pointer_monitor();
         *wayland_meta.lock().unwrap_or_else(|p| p.into_inner()) = Some(WaylandStreamMeta {
             stream_w: u32::from(width),
             stream_h: u32::from(height),
@@ -1768,7 +1822,10 @@ fn run_screencast_loop(
             monitor_index,
             pw_output_name: pw_output_name.clone(),
         });
-        let preferred = monitor_name.as_deref().or(pw_output_name.as_deref());
+        let preferred = monitor_name
+            .as_deref()
+            .or(saved_monitor.as_deref())
+            .or(pw_output_name.as_deref());
         match connect_wayland_input(
             u32::from(width),
             u32::from(height),
@@ -1778,8 +1835,12 @@ fn run_screencast_loop(
             monitor_index,
             preferred,
         ) {
-            Ok((wi, active_name)) => {
+            Ok((wi, monitors, active_name)) => {
                 *lock_wayland_input(wayland_input) = Some(wi);
+                outbox.send(HostMsg::PointerMonitors {
+                    monitors,
+                    active: active_name.clone(),
+                });
                 outbox.send(HostMsg::TargetMonitorChanged { monitor_name: active_name });
                 log!("connected native Wayland virtual pointer + keyboard (wlroots/Hyprland)");
             }

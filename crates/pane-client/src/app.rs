@@ -134,6 +134,8 @@ pub struct PaneApp {
     pointer_monitor_override: Option<String>,
     /// Active target monitor reported by host (`None` = Auto/unknown).
     active_pointer_monitor: Option<String>,
+    /// Available pointer monitor connector names reported by host.
+    pointer_monitors: Vec<String>,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -209,6 +211,7 @@ impl PaneApp {
             desktop_settings_open: false,
             pointer_monitor_override: None,
             active_pointer_monitor: None,
+            pointer_monitors: Vec::new(),
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -785,6 +788,11 @@ impl PaneApp {
                 self.active_pointer_monitor = monitor_name;
                 ctx.request_repaint();
             }
+            HostMsg::PointerMonitors { monitors, active } => {
+                self.pointer_monitors = monitors;
+                self.active_pointer_monitor = active;
+                ctx.request_repaint();
+            }
             HostMsg::TelemetryUpdate { cpu_percent, mem_used_mb, load_avg, per_core, uptime_secs } => {
                 let total_mem = self.host.as_ref().map(|h| h.total_mem_mb).unwrap_or(1).max(1);
                 let mem_pct = (mem_used_mb as f32 / total_mem as f32) * 100.0;
@@ -1006,6 +1014,17 @@ impl PaneApp {
                     .clicked()
                 {
                     self.show_network_stats = !self.show_network_stats;
+                }
+
+                if let Some(label) = self.pointer_monitor_label() {
+                    ui.separator();
+                    if ui
+                        .button(RichText::new(label).monospace().size(11.0).color(theme::ACCENT_CYAN))
+                        .on_hover_text("Click to cycle pointer target monitor")
+                        .clicked()
+                    {
+                        self.cycle_pointer_monitor();
+                    }
                 }
 
                 ui.separator();
@@ -2377,28 +2396,10 @@ impl PaneApp {
                                 ui.separator();
                                 ui.checkbox(&mut self.show_network_stats, "Show Ping & Speed HUD");
                                 ui.checkbox(&mut self.right_alt_as_super, "RightAlt -> Super (KEY_LEFTMETA)");
-                                if !self.monitors.is_empty() {
-                                    let ptr_label = match (&self.pointer_monitor_override, &self.active_pointer_monitor) {
-                                        (None, Some(active)) => format!("Pointer Monitor: Auto ({active})"),
-                                        (None, None) => "Pointer Monitor: Auto".to_owned(),
-                                        (Some(ov), _) => format!("Pointer Monitor: {ov}"),
-                                    };
-                                    if ui.button(ptr_label).clicked() {
-                                        let next = match &self.pointer_monitor_override {
-                                            None => self.monitors.first().map(|m| m.name.clone()),
-                                            Some(cur) => {
-                                                let idx = self.monitors.iter().position(|m| m.name == *cur);
-                                                match idx {
-                                                    Some(i) if i + 1 < self.monitors.len() => {
-                                                        Some(self.monitors[i + 1].name.clone())
-                                                    }
-                                                    _ => None,
-                                                }
-                                            }
-                                        };
-                                        self.pointer_monitor_override = next.clone();
-                                        self.send(ClientMsg::SetTargetMonitor { monitor_name: next });
-                                    }
+                                if let Some(ptr_label) = self.pointer_monitor_label()
+                                    && ui.button(ptr_label).clicked()
+                                {
+                                    self.cycle_pointer_monitor();
                                 }
                                 if self.monitors.len() > 1 {
                                     let cur_name = self
@@ -2416,20 +2417,70 @@ impl PaneApp {
                         });
                 });
         } else {
-            // Subtle unobtrusive settings trigger in top-left corner when not in grab mode.
+            // Subtle unobtrusive settings trigger + 1-click Monitor switcher pill in top-left corner.
+            let mon_label = self.pointer_monitor_label();
             egui::Area::new(egui::Id::unique("pane_live_settings_btn"))
                 .anchor(egui::Align2::LEFT_TOP, Vec2::new(8.0, 8.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    if ui
-                        .small_button(RichText::new("HUD").monospace().size(10.0).color(theme::TEXT_MUTED))
-                        .on_hover_text("Live Desktop settings (Ping/Speed HUD, RightAlt->Super, Monitor)")
-                        .clicked()
-                    {
-                        self.desktop_settings_open = !self.desktop_settings_open;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button(RichText::new("HUD").monospace().size(10.0).color(theme::TEXT_MUTED))
+                            .on_hover_text("Live Desktop settings (Ping/Speed HUD, RightAlt->Super, Monitor)")
+                            .clicked()
+                        {
+                            self.desktop_settings_open = !self.desktop_settings_open;
+                        }
+                        if let Some(label) = mon_label
+                            && ui
+                                .small_button(RichText::new(label).monospace().size(10.0).color(theme::ACCENT_CYAN))
+                                .on_hover_text("Click to switch pointer target monitor")
+                                .clicked()
+                        {
+                            self.cycle_pointer_monitor();
+                        }
+                    });
                 });
         }
+    }
+
+    fn available_pointer_monitors(&self) -> Vec<String> {
+        if !self.pointer_monitors.is_empty() {
+            self.pointer_monitors.clone()
+        } else {
+            self.monitors.iter().map(|m| m.name.clone()).collect()
+        }
+    }
+
+    fn pointer_monitor_label(&self) -> Option<String> {
+        let list = self.available_pointer_monitors();
+        if list.is_empty() {
+            return None;
+        }
+        let cur = self
+            .active_pointer_monitor
+            .as_deref()
+            .or(self.pointer_monitor_override.as_deref())
+            .unwrap_or("Auto");
+        Some(format!("Monitor: {cur}"))
+    }
+
+    fn cycle_pointer_monitor(&mut self) {
+        let list = self.available_pointer_monitors();
+        if list.is_empty() {
+            return;
+        }
+        let cur = self
+            .active_pointer_monitor
+            .as_deref()
+            .or(self.pointer_monitor_override.as_deref());
+        let next = match cur.and_then(|c| list.iter().position(|n| n == c)) {
+            Some(i) => list[(i + 1) % list.len()].clone(),
+            None => list[0].clone(),
+        };
+        self.pointer_monitor_override = Some(next.clone());
+        self.active_pointer_monitor = Some(next.clone());
+        self.send(ClientMsg::SetPointerMonitor(next));
     }
 }
 
