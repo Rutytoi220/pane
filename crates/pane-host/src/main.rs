@@ -197,6 +197,7 @@ fn main() {
             ClientMsg::ResizeDesktopView { win_id, width, height } => gui.resize_desktop_view(win_id, width, height),
             ClientMsg::FrameAck { frame_id } => frame_ack.ack(frame_id),
             ClientMsg::SetTargetMonitor { monitor_name } => gui.set_target_monitor(monitor_name),
+            ClientMsg::SetPointerMonitor(name) => gui.set_pointer_monitor(name),
         }
     }
 
