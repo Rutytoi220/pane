@@ -104,6 +104,9 @@ pub fn show_gui_window(
     ui: &mut egui::Ui,
     win: &mut GuiWindowPane,
     focused: bool,
+    super_held: bool,
+    right_alt_as_super: bool,
+    right_alt_down: bool,
     out: &mut Vec<ClientMsg>,
 ) -> bool {
     let mut clicked = false;
@@ -228,11 +231,13 @@ pub fn show_gui_window(
                     false
                 }
                 Event::Text(s) => {
-                    if !cur_mods.ctrl && !cur_mods.command && !cur_mods.alt {
+                    let alt = cur_mods.alt && !(right_alt_as_super && right_alt_down);
+                    let super_mod = super_held || cur_mods.mac_cmd;
+                    if !cur_mods.ctrl && !alt && !super_mod {
                         for ch in s.chars() {
                             if let Some(ks) = char_to_keysym(ch) {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false });
                             }
                         }
                         false
@@ -241,39 +246,63 @@ pub fn show_gui_window(
                     }
                 }
                 Event::Key { key, pressed, modifiers, .. } => {
-                    // Printable single characters without Ctrl/Alt are handled by Event::Text
-                    // so keyboard layouts & punctuation map accurately; special keys and Ctrl/Alt
-                    // shortcuts go through Event::Key.
-                    let is_ctrl_or_alt = modifiers.ctrl || modifiers.command || modifiers.alt;
+                    if matches!(key, Key::SuperLeft | Key::SuperRight)
+                        || (right_alt_as_super && *key == Key::AltRight)
+                    {
+                        return false;
+                    }
+                    let ctrl = modifiers.ctrl || (modifiers.command && !cfg!(target_os = "macos"));
+                    let alt = modifiers.alt && !(right_alt_as_super && right_alt_down);
+                    let shift = modifiers.shift;
+                    let super_mod = super_held || modifiers.mac_cmd;
+                    let combo = ctrl || alt || super_mod;
                     if let Some(ks) = special_key_to_keysym(*key) {
-                        if is_ctrl_or_alt && *pressed {
-                            if modifiers.ctrl || modifiers.command {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                        if combo && *pressed {
+                            if shift {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
                             }
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
-                            if modifiers.ctrl || modifiers.command {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                            if ctrl {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
                             }
-                        } else {
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed });
+                            if alt {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
+                            }
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            if alt {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                            }
+                            if ctrl {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                            }
+                            if shift {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                            }
+                        } else if !combo {
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false });
                         }
                         false
-                    } else if is_ctrl_or_alt && *pressed {
-                        if let Some(ks) = letter_key_to_keysym(*key, modifiers.shift) {
-                            if modifiers.shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                    } else if combo && *pressed {
+                        if let Some(ks) = key_to_keysym(*key, shift) {
+                            if shift {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
                             }
-                            if modifiers.ctrl || modifiers.command {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                            if ctrl {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
                             }
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
-                            if modifiers.ctrl || modifiers.command {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                            if alt {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
                             }
-                            if modifiers.shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            if alt {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                            }
+                            if ctrl {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                            }
+                            if shift {
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
                             }
                             false
                         } else {
@@ -292,10 +321,10 @@ pub fn show_gui_window(
 }
 
 pub(crate) fn send_combo(win_id: u32, modifier_ks: u32, key_ks: u32, out: &mut Vec<ClientMsg>) {
-    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true });
-    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true });
-    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: false });
-    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true, super_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true, super_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: false, super_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: false, super_mod: false });
 }
 
 pub(crate) fn char_to_keysym(ch: char) -> Option<u32> {
@@ -341,37 +370,66 @@ pub(crate) fn special_key_to_keysym(key: Key) -> Option<u32> {
     })
 }
 
-pub(crate) fn letter_key_to_keysym(key: Key, shift: bool) -> Option<u32> {
-    let base = match key {
-        Key::A => b'a',
-        Key::B => b'b',
-        Key::C => b'c',
-        Key::D => b'd',
-        Key::E => b'e',
-        Key::F => b'f',
-        Key::G => b'g',
-        Key::H => b'h',
-        Key::I => b'i',
-        Key::J => b'j',
-        Key::K => b'k',
-        Key::L => b'l',
-        Key::M => b'm',
-        Key::N => b'n',
-        Key::O => b'o',
-        Key::P => b'p',
-        Key::Q => b'q',
-        Key::R => b'r',
-        Key::S => b's',
-        Key::T => b't',
-        Key::U => b'u',
-        Key::V => b'v',
-        Key::W => b'w',
-        Key::X => b'x',
-        Key::Y => b'y',
-        Key::Z => b'z',
+pub(crate) fn key_to_keysym(key: Key, shift: bool) -> Option<u32> {
+    let ch = match key {
+        Key::A => if shift { 'A' } else { 'a' },
+        Key::B => if shift { 'B' } else { 'b' },
+        Key::C => if shift { 'C' } else { 'c' },
+        Key::D => if shift { 'D' } else { 'd' },
+        Key::E => if shift { 'E' } else { 'e' },
+        Key::F => if shift { 'F' } else { 'f' },
+        Key::G => if shift { 'G' } else { 'g' },
+        Key::H => if shift { 'H' } else { 'h' },
+        Key::I => if shift { 'I' } else { 'i' },
+        Key::J => if shift { 'J' } else { 'j' },
+        Key::K => if shift { 'K' } else { 'k' },
+        Key::L => if shift { 'L' } else { 'l' },
+        Key::M => if shift { 'M' } else { 'm' },
+        Key::N => if shift { 'N' } else { 'n' },
+        Key::O => if shift { 'O' } else { 'o' },
+        Key::P => if shift { 'P' } else { 'p' },
+        Key::Q => if shift { 'Q' } else { 'q' },
+        Key::R => if shift { 'R' } else { 'r' },
+        Key::S => if shift { 'S' } else { 's' },
+        Key::T => if shift { 'T' } else { 't' },
+        Key::U => if shift { 'U' } else { 'u' },
+        Key::V => if shift { 'V' } else { 'v' },
+        Key::W => if shift { 'W' } else { 'w' },
+        Key::X => if shift { 'X' } else { 'x' },
+        Key::Y => if shift { 'Y' } else { 'y' },
+        Key::Z => if shift { 'Z' } else { 'z' },
+        Key::Num0 => if shift { ')' } else { '0' },
+        Key::Num1 => if shift { '!' } else { '1' },
+        Key::Num2 => if shift { '@' } else { '2' },
+        Key::Num3 => if shift { '#' } else { '3' },
+        Key::Num4 => if shift { '$' } else { '4' },
+        Key::Num5 => if shift { '%' } else { '5' },
+        Key::Num6 => if shift { '^' } else { '6' },
+        Key::Num7 => if shift { '&' } else { '7' },
+        Key::Num8 => if shift { '*' } else { '8' },
+        Key::Num9 => if shift { '(' } else { '9' },
+        Key::Space => ' ',
+        Key::Minus => if shift { '_' } else { '-' },
+        Key::Equals => if shift { '+' } else { '=' },
+        Key::OpenBracket => if shift { '{' } else { '[' },
+        Key::CloseBracket => if shift { '}' } else { ']' },
+        Key::Backslash => if shift { '|' } else { '\\' },
+        Key::Semicolon => if shift { ':' } else { ';' },
+        Key::Quote => if shift { '"' } else { '\'' },
+        Key::Backtick => if shift { '~' } else { '`' },
+        Key::Comma => if shift { '<' } else { ',' },
+        Key::Period => if shift { '>' } else { '.' },
+        Key::Slash => if shift { '?' } else { '/' },
+        Key::Colon => ':',
+        Key::Pipe => '|',
+        Key::Questionmark => '?',
+        Key::Exclamationmark => '!',
+        Key::OpenCurlyBracket => '{',
+        Key::CloseCurlyBracket => '}',
+        Key::Plus => '+',
         _ => return None,
     };
-    Some(if shift { base.to_ascii_uppercase() } else { base } as u32)
+    Some(ch as u32)
 }
 
 #[cfg(test)]
@@ -385,7 +443,10 @@ mod tests {
         assert_eq!(special_key_to_keysym(Key::Enter), Some(0xff0d));
         assert_eq!(special_key_to_keysym(Key::Escape), Some(0xff1b));
         assert_eq!(special_key_to_keysym(Key::ArrowLeft), Some(0xff51));
-        assert_eq!(letter_key_to_keysym(Key::C, false), Some(b'c' as u32));
-        assert_eq!(letter_key_to_keysym(Key::C, true), Some(b'C' as u32));
+        assert_eq!(key_to_keysym(Key::C, false), Some(b'c' as u32));
+        assert_eq!(key_to_keysym(Key::C, true), Some(b'C' as u32));
+        assert_eq!(key_to_keysym(Key::Num1, false), Some(b'1' as u32));
+        assert_eq!(key_to_keysym(Key::Space, false), Some(b' ' as u32));
+        assert_eq!(key_to_keysym(Key::Slash, false), Some(b'/' as u32));
     }
 }

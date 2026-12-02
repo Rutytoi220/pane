@@ -20,7 +20,7 @@ use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESK
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
     GuiWindowPane, show_gui_window, char_to_keysym, special_key_to_keysym,
-    letter_key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L, XK_ALT_L,
+    key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L, XK_ALT_L,
 };
 use crate::launcher::{AppLauncher, LauncherAction, spawn_remote_gui_app};
 use crate::metrics::SessionMetrics;
@@ -123,6 +123,12 @@ pub struct PaneApp {
     /// Keyboard input is forwarded by default regardless; this only controls
     /// whether local shortcuts (Alt+N/D/F/T/1..9, Ctrl+Space) are swallowed.
     exclusive_grab: bool,
+    /// When true, holding Right Alt (`AltGr`) sends `Super` (`KEY_LEFTMETA`)
+    /// instead of `Alt`, avoiding ChromeOS `Search+L` screen-lock interception.
+    right_alt_as_super: bool,
+    super_left_down: bool,
+    super_right_down: bool,
+    right_alt_down: bool,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -142,7 +148,14 @@ pub struct PaneApp {
 }
 
 impl PaneApp {
-    pub fn new(ctx: egui::Context, mode: LaunchMode, live_streaming: bool, auto_terminal: bool, trust_new_host: bool) -> Self {
+    pub fn new(
+        ctx: egui::Context,
+        mode: LaunchMode,
+        live_streaming: bool,
+        auto_terminal: bool,
+        trust_new_host: bool,
+        right_alt_as_super: bool,
+    ) -> Self {
         let mut app = Self {
             mode: mode.clone(),
             live_streaming,
@@ -182,6 +195,10 @@ impl PaneApp {
             fullscreen_mode: false,
             pending_fullscreen: false,
             exclusive_grab: false,
+            right_alt_as_super,
+            super_left_down: false,
+            super_right_down: false,
+            right_alt_down: false,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -695,6 +712,14 @@ impl PaneApp {
         self.live_desktop_active && !self.launcher.open && self.monitor_picker_pending == 0
     }
 
+    /// True when `Super` (`Meta` / `KEY_LEFTMETA`) or the `RightAlt -> Super`
+    /// alias is currently held.
+    fn super_held(&self) -> bool {
+        self.super_left_down
+            || self.super_right_down
+            || (self.right_alt_as_super && self.right_alt_down)
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut target_ws: Option<u8> = None;
         let mut toggle_launcher = false;
@@ -704,6 +729,23 @@ impl PaneApp {
         let grab = self.in_desktop_grab();
 
         ctx.input_mut(|i| {
+            if !i.focused {
+                self.super_left_down = false;
+                self.super_right_down = false;
+                self.right_alt_down = false;
+            } else {
+                for ev in &i.events {
+                    if let Event::Key { key, pressed, .. } = ev {
+                        match key {
+                            Key::SuperLeft => self.super_left_down = *pressed,
+                            Key::SuperRight => self.super_right_down = *pressed,
+                            Key::AltRight => self.right_alt_down = *pressed,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
             // F12 toggles exclusive shortcut grab when a Live Desktop is attached.
             // Always handled locally so it never leaks to the host.
             if self.live_desktop_active && i.consume_key(egui::Modifiers::NONE, Key::F12) {
@@ -828,6 +870,25 @@ impl PaneApp {
 
                 // Real-time compressed bandwidth rate.
                 hud_pill(ui, "RATE", &format!("{:.1} KB/s", self.metrics.bandwidth_kb_per_sec()), theme::ACCENT_CYAN);
+
+                ui.separator();
+
+                // RightAlt -> Super alias toggle (Chromebook Crostini friendly).
+                let alias_col = if self.right_alt_as_super {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .selectable_label(
+                        self.right_alt_as_super,
+                        RichText::new("RAlt->Super").monospace().size(11.0).color(alias_col),
+                    )
+                    .on_hover_text("Toggle Right Alt (AltGr) -> Super (KEY_LEFTMETA) alias")
+                    .clicked()
+                {
+                    self.right_alt_as_super = !self.right_alt_as_super;
+                }
             });
         });
     }
@@ -1764,7 +1825,20 @@ impl eframe::App for PaneApp {
                 .min_size(Vec2::new(220.0, 160.0));
             let win = self.apply_tile_if_needed(win, key, &tile_rects);
 
-            let resp = win.show(&ctx, |ui| show_gui_window(ui, &mut self.gui_windows[idx], is_focused, &mut outgoing));
+            let super_held = self.super_held();
+            let right_alt_as_super = self.right_alt_as_super;
+            let right_alt_down = self.right_alt_down;
+            let resp = win.show(&ctx, |ui| {
+                show_gui_window(
+                    ui,
+                    &mut self.gui_windows[idx],
+                    is_focused,
+                    super_held,
+                    right_alt_as_super,
+                    right_alt_down,
+                    &mut outgoing,
+                )
+            });
             if let Some(r) = &resp {
                 self.window_layers.insert(key, r.response.layer_id);
             }
@@ -1964,6 +2038,9 @@ impl PaneApp {
     /// combos through `Event::Key` with synthesized modifier keysyms.
     fn forward_desktop_keys(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
         let win_id = WAYLAND_DESKTOP_WIN_ID;
+        let super_held = self.super_held();
+        let right_alt_as_super = self.right_alt_as_super;
+        let right_alt_down = self.right_alt_down;
         ui.input_mut(|i| {
             let cur_mods = i.modifiers;
             i.events.retain(|ev| match ev {
@@ -1976,11 +2053,13 @@ impl PaneApp {
                     false
                 }
                 Event::Text(s) => {
-                    if !cur_mods.ctrl && !cur_mods.command && !cur_mods.alt {
+                    let alt = cur_mods.alt && !(right_alt_as_super && right_alt_down);
+                    let super_mod = super_held || cur_mods.mac_cmd;
+                    if !cur_mods.ctrl && !alt && !super_mod {
                         for ch in s.chars() {
                             if let Some(ks) = char_to_keysym(ch) {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false });
                             }
                         }
                         false
@@ -1989,66 +2068,69 @@ impl PaneApp {
                     }
                 }
                 Event::Key { key, pressed, modifiers, .. } => {
-                    let ctrl = modifiers.ctrl || modifiers.command;
-                    let alt = modifiers.alt;
+                    if matches!(key, Key::SuperLeft | Key::SuperRight)
+                        || (right_alt_as_super && *key == Key::AltRight)
+                    {
+                        return false;
+                    }
+                    let ctrl = modifiers.ctrl || (modifiers.command && !cfg!(target_os = "macos"));
+                    let alt = modifiers.alt && !(right_alt_as_super && right_alt_down);
                     let shift = modifiers.shift;
-                    let combo = ctrl || alt;
+                    let super_mod = super_held || modifiers.mac_cmd;
+                    let combo = ctrl || alt || super_mod;
                     if let Some(ks) = special_key_to_keysym(*key) {
                         if combo && *pressed {
-                            // Ctrl/Alt + special key: a one-shot tap with modifiers.
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
                             }
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
                             }
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
                             }
                         } else if !combo {
-                            // Plain or Shift+special: real press/release, synthesizing Shift.
                             if *pressed && shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false });
                             if !*pressed && shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
                             }
                         }
-                        // combo release: already tapped on press — consume.
                         false
                     } else if combo && *pressed {
-                        if let Some(ks) = letter_key_to_keysym(*key, shift) {
+                        if let Some(ks) = key_to_keysym(*key, shift) {
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
                             }
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
                             }
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
                             }
                             false
                         } else {
@@ -2066,14 +2148,13 @@ impl PaneApp {
     /// Draw a subtle floating `[GRAB]` pill at the top-center of the canvas while
     /// F12 exclusive shortcut grab is active, so the state is always visible even
     /// though the HUD bar is hidden during Live Desktop.
-    fn show_grab_indicator(&self, ctx: &egui::Context) {
+    fn show_grab_indicator(&mut self, ctx: &egui::Context) {
         if !(self.live_desktop_active && self.exclusive_grab) {
             return;
         }
         egui::Area::new(egui::Id::unique("pane_grab_indicator"))
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
             .order(egui::Order::Foreground)
-            .interactable(false)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(theme::ACCENT_AMBER.gamma_multiply(0.22))
@@ -2081,13 +2162,36 @@ impl PaneApp {
                     .corner_radius(10.0)
                     .inner_margin(Margin::symmetric(10, 3))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("[GRAB]")
-                                .monospace()
-                                .strong()
-                                .size(11.0)
-                                .color(theme::ACCENT_AMBER),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("[GRAB]")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(theme::ACCENT_AMBER),
+                            );
+                            let alias_label = if self.right_alt_as_super {
+                                "RAlt->Super: ON"
+                            } else {
+                                "RAlt->Super: OFF"
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.right_alt_as_super,
+                                    RichText::new(alias_label)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if self.right_alt_as_super {
+                                            theme::ACCENT_AMBER
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        }),
+                                )
+                                .clicked()
+                            {
+                                self.right_alt_as_super = !self.right_alt_as_super;
+                            }
+                        });
                     });
             });
     }

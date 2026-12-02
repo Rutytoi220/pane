@@ -24,6 +24,7 @@ vt100 = "0.18"
 x11rb = { version = "0.13", default-features = false, features = ["damage", "xtest", "composite", "xfixes"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 eframe = { version = "0.37", default-features = false }
