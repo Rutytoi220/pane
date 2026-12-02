@@ -253,6 +253,10 @@ pub fn show_gui_window(
                     send_combo(win_id, XK_CONTROL_L, b'x' as u32, out);
                     false
                 }
+                Event::Paste(_) | Event::PasteImage(_) => {
+                    send_combo(win_id, XK_CONTROL_L, b'v' as u32, out);
+                    false
+                }
                 Event::Text(s) => {
                     let alt = cur_mods.alt
                         && !(right_alt_as_super && right_alt_down)
@@ -338,6 +342,8 @@ pub fn show_gui_window(
                         } else {
                             true
                         }
+                    } else if combo {
+                        false
                     } else {
                         true
                     }

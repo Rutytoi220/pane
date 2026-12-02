@@ -2484,6 +2484,13 @@ impl PaneApp {
                     send_combo(win_id, XK_CONTROL_L, b'x' as u32, outgoing);
                     false
                 }
+                Event::Paste(_) | Event::PasteImage(_) => {
+                    // Never inject local clipboard text or overwrite the host
+                    // clipboard (which may hold image/png screenshots); forward
+                    // raw Ctrl+V so the host pastes from its own clipboard.
+                    send_combo(win_id, XK_CONTROL_L, b'v' as u32, outgoing);
+                    false
+                }
                 Event::Text(s) => {
                     let alt = cur_mods.alt
                         && !(right_alt_as_super && right_alt_down)
@@ -2575,6 +2582,8 @@ impl PaneApp {
                         } else {
                             true
                         }
+                    } else if combo {
+                        false
                     } else {
                         true
                     }

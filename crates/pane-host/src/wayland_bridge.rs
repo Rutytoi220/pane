@@ -669,66 +669,96 @@ impl WaylandVirtualInput {
         self.flush();
     }
 
-    fn update_mod_mask(&self, mask: u32, pressed: bool) {
-        let mut cur = self.mods_depressed.load(Ordering::Relaxed);
-        if pressed {
-            cur |= mask;
-        } else {
-            cur &= !mask;
-        }
-        self.mods_depressed.store(cur, Ordering::Relaxed);
-        self.keyboard.modifiers(cur, 0, 0, 0);
-    }
-
-    fn mod_mask_for_evdev(evdev: u32) -> u32 {
-        match evdev {
-            EVDEV_KEY_LEFTSHIFT | 54 => XKB_MOD_SHIFT,
-            EVDEV_KEY_LEFTCTRL | 97 => XKB_MOD_CTRL,
-            EVDEV_KEY_LEFTALT | 100 => XKB_MOD_ALT,
-            EVDEV_KEY_HYPER => XKB_MOD_HYPER,
-            EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => XKB_MOD_SUPER,
-            _ => 0,
-        }
-    }
-
     pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
-        let Some((evdev, needs_shift)) = keysym_to_evdev(keysym) else { return };
+        let mut mods = self.mods_depressed.load(Ordering::Relaxed);
+        let actions = plan_virtual_key_actions(&mut mods, keysym, pressed, super_mod, hyper_mod);
+        if actions.is_empty() {
+            return;
+        }
         let t = Self::now_ms();
-        let state = if pressed { 1u32 } else { 0u32 };
-
-        if super_mod && pressed {
-            self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 1);
-            self.update_mod_mask(XKB_MOD_SUPER, true);
-        }
-        if hyper_mod && pressed {
-            self.keyboard.key(t, EVDEV_KEY_HYPER, 1);
-            self.update_mod_mask(XKB_MOD_HYPER, true);
-        }
-        if needs_shift && pressed {
-            self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 1);
-            self.update_mod_mask(XKB_MOD_SHIFT, true);
-        }
-
-        self.keyboard.key(t, evdev, state);
-        let direct_mask = Self::mod_mask_for_evdev(evdev);
-        if direct_mask != 0 {
-            self.update_mod_mask(direct_mask, pressed);
-        }
-
-        if needs_shift && !pressed {
-            self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 0);
-            self.update_mod_mask(XKB_MOD_SHIFT, false);
-        }
-        if hyper_mod && !pressed {
-            self.keyboard.key(t, EVDEV_KEY_HYPER, 0);
-            self.update_mod_mask(XKB_MOD_HYPER, false);
-        }
-        if super_mod && !pressed {
-            self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 0);
-            self.update_mod_mask(XKB_MOD_SUPER, false);
+        self.mods_depressed.store(mods, Ordering::Relaxed);
+        for action in actions {
+            match action {
+                VirtualKeyAction::Key { evdev, state } => self.keyboard.key(t, evdev, state),
+                VirtualKeyAction::Modifiers(depressed) => self.keyboard.modifiers(depressed, 0, 0, 0),
+            }
         }
         self.flush();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualKeyAction {
+    Key { evdev: u32, state: u32 },
+    Modifiers(u32),
+}
+
+fn mod_mask_for_evdev(evdev: u32) -> u32 {
+    match evdev {
+        EVDEV_KEY_LEFTSHIFT | 54 => XKB_MOD_SHIFT,
+        EVDEV_KEY_LEFTCTRL | 97 => XKB_MOD_CTRL,
+        EVDEV_KEY_LEFTALT | 100 => XKB_MOD_ALT,
+        EVDEV_KEY_HYPER => XKB_MOD_HYPER,
+        EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => XKB_MOD_SUPER,
+        _ => 0,
+    }
+}
+
+fn plan_virtual_key_actions(
+    mods_depressed: &mut u32,
+    keysym: u32,
+    pressed: bool,
+    super_mod: bool,
+    hyper_mod: bool,
+) -> Vec<VirtualKeyAction> {
+    let Some((evdev, needs_shift)) = keysym_to_evdev(keysym) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::with_capacity(8);
+    fn push_mod(actions: &mut Vec<VirtualKeyAction>, mods: &mut u32, mask: u32, is_down: bool) {
+        if is_down {
+            *mods |= mask;
+        } else {
+            *mods &= !mask;
+        }
+        actions.push(VirtualKeyAction::Modifiers(*mods));
+    }
+
+    let state = if pressed { 1u32 } else { 0u32 };
+
+    if super_mod && pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_LEFTMETA, state: 1 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_SUPER, true);
+    }
+    if hyper_mod && pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_HYPER, state: 1 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_HYPER, true);
+    }
+    if needs_shift && pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_LEFTSHIFT, state: 1 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_SHIFT, true);
+    }
+
+    actions.push(VirtualKeyAction::Key { evdev, state });
+    let direct_mask = mod_mask_for_evdev(evdev);
+    if direct_mask != 0 {
+        push_mod(&mut actions, mods_depressed, direct_mask, pressed);
+    }
+
+    if needs_shift && !pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_LEFTSHIFT, state: 0 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_SHIFT, false);
+    }
+    if hyper_mod && !pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_HYPER, state: 0 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_HYPER, false);
+    }
+    if super_mod && !pressed {
+        actions.push(VirtualKeyAction::Key { evdev: EVDEV_KEY_LEFTMETA, state: 0 });
+        push_mod(&mut actions, mods_depressed, XKB_MOD_SUPER, false);
+    }
+
+    actions
 }
 
 /// Metadata for one monitor from `hyprctl monitors -j`.
@@ -4129,5 +4159,29 @@ mod tests {
             find_hovered_window_in_json(clients, 1200.0, 300.0, Some(2)),
             None
         );
+    }
+
+    #[test]
+    fn ctrl_v_virtual_keyboard_sequencing() {
+        let mut mods = 0u32;
+        let mut seq = Vec::new();
+        // Client sends: Control_L down -> v down -> v up -> Control_L up.
+        seq.extend(plan_virtual_key_actions(&mut mods, 0xffe3, true, false, false));
+        seq.extend(plan_virtual_key_actions(&mut mods, 0x0076, true, false, false));
+        seq.extend(plan_virtual_key_actions(&mut mods, 0x0076, false, false, false));
+        seq.extend(plan_virtual_key_actions(&mut mods, 0xffe3, false, false, false));
+
+        assert_eq!(
+            seq,
+            vec![
+                VirtualKeyAction::Key { evdev: 29, state: 1 }, // KEY_LEFTCTRL down
+                VirtualKeyAction::Modifiers(4),                // XKB Control (1 << 2)
+                VirtualKeyAction::Key { evdev: 47, state: 1 }, // KEY_V down
+                VirtualKeyAction::Key { evdev: 47, state: 0 }, // KEY_V up
+                VirtualKeyAction::Key { evdev: 29, state: 0 }, // KEY_LEFTCTRL up
+                VirtualKeyAction::Modifiers(0),                // modifiers cleared
+            ]
+        );
+        assert_eq!(mods, 0);
     }
 }

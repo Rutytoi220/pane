@@ -155,6 +155,10 @@ fn main() -> Result<()> {
             .with_title(&title)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0]),
+        // Disable egui-winit's local clipboard interception so Ctrl+V/C/X always
+        // arrive as raw Event::Key events (even when the client clipboard is
+        // empty) and never swallow Ctrl+V or clobber host-side image/png data.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 
