@@ -16,6 +16,26 @@ pub(crate) const XK_CONTROL_L: u32 = 0xffe3;
 pub(crate) const XK_SHIFT_L: u32 = 0xffe1;
 pub(crate) const XK_ALT_L: u32 = 0xffe9;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HyperAlias {
+    /// Map CapsLock to Hyper (Mod3 / KEY_HYPER = 194).
+    CapsLock,
+    /// Map Left Alt to Hyper (useful on Chromebooks without a CapsLock key).
+    LeftAlt,
+    /// Disable Hyper key aliasing.
+    None,
+}
+
+impl HyperAlias {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CapsLock => "Caps->Hyper",
+            Self::LeftAlt => "LAlt->Hyper",
+            Self::None => "Hyper: Off",
+        }
+    }
+}
+
 pub struct GuiWindowPane {
     pub id: u32,
     pub workspace: u8,
@@ -105,8 +125,11 @@ pub fn show_gui_window(
     win: &mut GuiWindowPane,
     focused: bool,
     super_held: bool,
+    hyper_held: bool,
     right_alt_as_super: bool,
     right_alt_down: bool,
+    hyper_alias: HyperAlias,
+    left_alt_down: bool,
     out: &mut Vec<ClientMsg>,
 ) -> bool {
     let mut clicked = false;
@@ -231,13 +254,15 @@ pub fn show_gui_window(
                     false
                 }
                 Event::Text(s) => {
-                    let alt = cur_mods.alt && !(right_alt_as_super && right_alt_down);
+                    let alt = cur_mods.alt
+                        && !(right_alt_as_super && right_alt_down)
+                        && !(hyper_alias == HyperAlias::LeftAlt && left_alt_down);
                     let super_mod = super_held || cur_mods.mac_cmd;
-                    if !cur_mods.ctrl && !alt && !super_mod {
+                    if !cur_mods.ctrl && !alt && !super_mod && !hyper_held {
                         for ch in s.chars() {
                             if let Some(ks) = char_to_keysym(ch) {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false });
-                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false, hyper_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         }
                         false
@@ -248,61 +273,66 @@ pub fn show_gui_window(
                 Event::Key { key, pressed, modifiers, .. } => {
                     if matches!(key, Key::SuperLeft | Key::SuperRight)
                         || (right_alt_as_super && *key == Key::AltRight)
+                        || (hyper_alias == HyperAlias::CapsLock && *key == Key::CapsLock)
+                        || (hyper_alias == HyperAlias::LeftAlt && *key == Key::AltLeft)
                     {
                         return false;
                     }
                     let ctrl = modifiers.ctrl || (modifiers.command && !cfg!(target_os = "macos"));
-                    let alt = modifiers.alt && !(right_alt_as_super && right_alt_down);
+                    let alt = modifiers.alt
+                        && !(right_alt_as_super && right_alt_down)
+                        && !(hyper_alias == HyperAlias::LeftAlt && left_alt_down);
                     let shift = modifiers.shift;
                     let super_mod = super_held || modifiers.mac_cmd;
-                    let combo = ctrl || alt || super_mod;
+                    let hyper_mod = hyper_held;
+                    let combo = ctrl || alt || super_mod || hyper_mod;
                     if let Some(ks) = special_key_to_keysym(*key) {
                         if combo && *pressed {
                             if shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if alt {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod, hyper_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod, hyper_mod });
                             if alt {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         } else if !combo {
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false, hyper_mod: false });
                         }
                         false
                     } else if combo && *pressed {
                         if let Some(ks) = key_to_keysym(*key, shift) {
                             if shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if alt {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
-                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod, hyper_mod });
+                            out.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod, hyper_mod });
                             if alt {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if shift {
-                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                                out.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             false
                         } else {
@@ -321,10 +351,10 @@ pub fn show_gui_window(
 }
 
 pub(crate) fn send_combo(win_id: u32, modifier_ks: u32, key_ks: u32, out: &mut Vec<ClientMsg>) {
-    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true, super_mod: false });
-    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true, super_mod: false });
-    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: false, super_mod: false });
-    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: false, super_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true, super_mod: false, hyper_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true, super_mod: false, hyper_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: false, super_mod: false, hyper_mod: false });
+    out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: false, super_mod: false, hyper_mod: false });
 }
 
 pub(crate) fn char_to_keysym(ch: char) -> Option<u32> {

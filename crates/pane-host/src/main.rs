@@ -180,8 +180,8 @@ fn main() {
                 gui.mouse_button(win_id, button, pressed, x, y);
             }
             ClientMsg::GuiScroll { win_id, delta_y, x, y } => gui.scroll(win_id, delta_y, x, y),
-            ClientMsg::GuiKey { win_id, keysym, pressed, super_mod } => {
-                gui.key(win_id, keysym, pressed, super_mod)
+            ClientMsg::GuiKey { win_id, keysym, pressed, super_mod, hyper_mod } => {
+                gui.key(win_id, keysym, pressed, super_mod, hyper_mod)
             }
             ClientMsg::CloseGuiWindow { win_id } => gui.close_window(win_id),
             ClientMsg::SetGuiWindowActive { win_id, active } => gui.set_active(win_id, active),

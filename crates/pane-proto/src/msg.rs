@@ -59,8 +59,8 @@ pub enum ClientMsg {
     GuiMouseButton { win_id: u32, button: u8, pressed: bool, x: i16, y: i16 },
     /// Scroll wheel event (`delta_y > 0` = scroll up / button 4, `< 0` = down / button 5).
     GuiScroll { win_id: u32, delta_y: i16, x: i16, y: i16 },
-    /// Key press or release identified by X11 keysym (`super_mod` = Super/Meta held).
-    GuiKey { win_id: u32, keysym: u32, pressed: bool, super_mod: bool },
+    /// Key press or release identified by X11 keysym (`super_mod` = Super/Meta, `hyper_mod` = Hyper/Mod3).
+    GuiKey { win_id: u32, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool },
     /// Request closing a streamed GUI window (`WM_DELETE_WINDOW` / destroy).
     CloseGuiWindow { win_id: u32 },
     /// Pause or resume XDamage capture (e.g. when switching virtual workspaces).
