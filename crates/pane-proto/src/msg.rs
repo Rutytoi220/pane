@@ -71,6 +71,8 @@ pub enum ClientMsg {
     AttachDesktop { req_id: u64, monitor_index: Option<u32>, monitor_name: Option<String> },
     /// Notify the host of the client's desktop viewport size hint.
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
+    /// Acknowledge receipt of a desktop frame for in-flight credit flow control.
+    FrameAck { frame_id: u64 },
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
@@ -154,9 +156,9 @@ pub enum HostMsg {
     /// A streamed GUI window changed dimensions.
     GuiWindowResized { win_id: u32, width: u16, height: u16 },
     /// LZ4-compressed RGBA pixel patch for a damaged sub-rectangle of a GUI window.
-    GuiWindowDamage { win_id: u32, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
+    GuiWindowDamage { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
     /// JPEG-encoded pixel patch (or full frame) for a streamed desktop / GUI window.
-    GuiFrameJpeg { win_id: u32, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
+    GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
 }

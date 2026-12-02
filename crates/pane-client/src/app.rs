@@ -106,12 +106,7 @@ pub struct PaneApp {
     live_desktop_active: bool,
     /// Last known stream frame size (reported from host).
     stream_size: Option<(u16, u16)>,
-    /// Persistent full-frame RGBA buffer for the live desktop stream. Damage
-    /// patches from the host are blitted into this at their `(x, y)` offset.
-    desktop_frame: Vec<u8>,
-    /// True when `desktop_frame` holds new pixels that need a texture upload.
-    desktop_frame_dirty: bool,
-    /// Cached GPU texture for the live desktop stream (reused across frames).
+    /// Cached GPU texture for the live desktop stream (updated in-place via `set_partial`).
     desktop_tex: Option<egui::TextureHandle>,
     /// Screen-space rect where the stream image was last drawn (aspect-fit).
     /// Used to map local pointer coordinates into stream-pixel coordinates.
@@ -196,8 +191,6 @@ impl PaneApp {
             pending_live_desktop: false,
             live_desktop_active: false,
             stream_size: None,
-            desktop_frame: Vec::new(),
-            desktop_frame_dirty: false,
             desktop_tex: None,
             desktop_image_rect: None,
             fullscreen_mode: false,
@@ -649,13 +642,16 @@ impl PaneApp {
             }
             HostMsg::GuiWindowOpened { win_id, title, width, height } => {
                 if win_id == WAYLAND_DESKTOP_WIN_ID {
-                    // Live Desktop stream: record dimensions and (re)allocate the
-                    // persistent full-frame buffer so damage patches can be blitted.
                     self.stream_size = Some((width, height));
-                    let frame_len = width as usize * height as usize * 4;
-                    self.desktop_frame = vec![0u8; frame_len];
-                    self.desktop_frame_dirty = true;
-                    self.desktop_tex = None;
+                    let init = egui::ColorImage::filled(
+                        [width.max(1) as usize, height.max(1) as usize],
+                        theme::BG_TERM,
+                    );
+                    self.desktop_tex = Some(ctx.load_texture(
+                        "live_desktop_frame",
+                        init,
+                        egui::TextureOptions::LINEAR,
+                    ));
                     self.live_desktop_active = true;
                 } else if let Some(existing) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     existing.title = title;
@@ -674,97 +670,92 @@ impl PaneApp {
                     g.apply_resize(ctx, width, height);
                 }
             }
-            HostMsg::GuiWindowDamage { win_id, x, y, width, height, rgba_lz4 } => {
-                // Desktop stream frame (WAYLAND_DESKTOP_WIN_ID): the host sends the
-                // first frame in full, then only dirty sub-rects. Blit each patch
-                // into the persistent full-frame buffer at its (x, y) offset.
+            HostMsg::GuiWindowDamage { win_id, frame_id, x, y, width, height, rgba_lz4 } => {
                 if win_id == WAYLAND_DESKTOP_WIN_ID {
-                    if let Some((sw, sh)) = self.stream_size {
-                        let (sw, sh) = (sw as usize, sh as usize);
-                        let frame_len = sw * sh * 4;
-                        if self.desktop_frame.len() != frame_len {
-                            self.desktop_frame = vec![0u8; frame_len];
-                            self.desktop_tex = None;
-                        }
-                        let patch = lz4_flex::decompress_size_prepended(&rgba_lz4)
-                            .unwrap_or_else(|_| rgba_lz4.to_vec());
-                        let (px, py, pw, ph) =
-                            (x as usize, y as usize, width as usize, height as usize);
-                        let row_bytes = pw * 4;
-                        for row in 0..ph {
-                            let dst_y = py + row;
-                            if dst_y >= sh {
-                                break;
-                            }
-                            let src_off = row * row_bytes;
-                            if src_off + row_bytes > patch.len() {
-                                break;
-                            }
-                            let dst_off = (dst_y * sw + px) * 4;
-                            if dst_off + row_bytes > self.desktop_frame.len() {
-                                break;
-                            }
-                            self.desktop_frame[dst_off..dst_off + row_bytes]
-                                .copy_from_slice(&patch[src_off..src_off + row_bytes]);
-                        }
-                        self.desktop_frame_dirty = true;
+                    if frame_id > 0 {
+                        out.push(ClientMsg::FrameAck { frame_id });
+                    }
+                    if let Some((sw, sh)) = self.stream_size
+                        && width > 0
+                        && height > 0
+                        && (x as usize) + (width as usize) <= sw as usize
+                        && (y as usize) + (height as usize) <= sh as usize
+                        && let Ok(patch) = lz4_flex::decompress_size_prepended(&rgba_lz4)
+                        && patch.len() == (width as usize) * (height as usize) * 4
+                    {
+                        let tex = self.desktop_tex.get_or_insert_with(|| {
+                            let init = egui::ColorImage::filled(
+                                [sw.max(1) as usize, sh.max(1) as usize],
+                                theme::BG_TERM,
+                            );
+                            ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
+                        });
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(
+                            [width as usize, height as usize],
+                            &patch,
+                        );
+                        tex.set_partial(
+                            [x as usize, y as usize],
+                            ci,
+                            egui::TextureOptions::LINEAR,
+                        );
                         ctx.request_repaint();
                     }
                 } else if let Some(g) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     g.apply_damage(ctx, x, y, width, height, &rgba_lz4);
                 }
             }
-            HostMsg::GuiFrameJpeg { win_id, x, y, width, height, jpeg } => {
-                if win_id == WAYLAND_DESKTOP_WIN_ID
-                    && let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-                {
-                    let rgba = if img.width() == u32::from(width) && img.height() == u32::from(height) {
-                        img.to_rgba8()
-                    } else {
-                        image::imageops::resize(
-                            &img.to_rgba8(),
-                            u32::from(width).max(1),
-                            u32::from(height).max(1),
-                            image::imageops::FilterType::Triangle,
-                        )
-                    };
-                    if let Some((sw, sh)) = self.stream_size {
-                        let (sw, sh) = (sw as usize, sh as usize);
-                        let frame_len = sw * sh * 4;
-                        if self.desktop_frame.len() != frame_len {
-                            self.desktop_frame = vec![0u8; frame_len];
-                            self.desktop_tex = None;
-                        }
-                        let (px, py, pw, ph) =
-                            (x as usize, y as usize, width as usize, height as usize);
-                        let patch = rgba.as_raw();
-                        let row_bytes = pw * 4;
-                        for row in 0..ph {
-                            let dst_y = py + row;
-                            if dst_y >= sh {
-                                break;
-                            }
-                            let src_off = row * row_bytes;
-                            if src_off + row_bytes > patch.len() {
-                                break;
-                            }
-                            let dst_off = (dst_y * sw + px) * 4;
-                            if dst_off + row_bytes > self.desktop_frame.len() {
-                                break;
-                            }
-                            self.desktop_frame[dst_off..dst_off + row_bytes]
-                                .copy_from_slice(&patch[src_off..src_off + row_bytes]);
-                        }
-                    } else {
-                        let dw = (rgba.width() as u16).max(1);
-                        let dh = (rgba.height() as u16).max(1);
-                        self.stream_size = Some((dw, dh));
-                        self.desktop_tex = None;
-                        self.desktop_frame = rgba.into_raw();
+            HostMsg::GuiFrameJpeg { win_id, frame_id, x, y, width, height, jpeg } => {
+                if win_id == WAYLAND_DESKTOP_WIN_ID {
+                    if frame_id > 0 {
+                        out.push(ClientMsg::FrameAck { frame_id });
                     }
-                    self.desktop_frame_dirty = true;
-                    self.live_desktop_active = true;
-                    ctx.request_repaint();
+                    if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
+                        let rgba = if img.width() == u32::from(width) && img.height() == u32::from(height) {
+                            img.to_rgba8()
+                        } else {
+                            image::imageops::resize(
+                                &img.to_rgba8(),
+                                u32::from(width).max(1),
+                                u32::from(height).max(1),
+                                image::imageops::FilterType::Nearest,
+                            )
+                        };
+                        let (sw, sh) = match self.stream_size {
+                            Some(sz) => sz,
+                            None => {
+                                let dw = (rgba.width() as u16).max(1);
+                                let dh = (rgba.height() as u16).max(1);
+                                self.stream_size = Some((dw, dh));
+                                (dw, dh)
+                            }
+                        };
+                        if width > 0
+                            && height > 0
+                            && (x as usize) + (width as usize) <= sw as usize
+                            && (y as usize) + (height as usize) <= sh as usize
+                            && rgba.as_raw().len() == (width as usize) * (height as usize) * 4
+                        {
+                            let tex = self.desktop_tex.get_or_insert_with(|| {
+                                let init = egui::ColorImage::filled(
+                                    [sw.max(1) as usize, sh.max(1) as usize],
+                                    theme::BG_TERM,
+                                );
+                                ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
+                            });
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                [width as usize, height as usize],
+                                rgba.as_raw(),
+                            );
+                            tex.set_partial(
+                                [x as usize, y as usize],
+                                ci,
+                                egui::TextureOptions::LINEAR,
+                            );
+                        }
+                        self.live_desktop_active = true;
+                        ctx.request_repaint();
+                    }
                 }
             }
             HostMsg::GuiWindowClosed { win_id } => {
@@ -773,8 +764,6 @@ impl PaneApp {
                     // don't keep rendering a stale frame or forward input to a dead session.
                     self.live_desktop_active = false;
                     self.stream_size = None;
-                    self.desktop_frame.clear();
-                    self.desktop_frame_dirty = false;
                     self.desktop_tex = None;
                     self.desktop_image_rect = None;
                 }
@@ -1469,8 +1458,11 @@ impl eframe::App for PaneApp {
             self.pending_fullscreen = false;
         }
 
-        // Keep HUD counters (VNC savings & RTT) ticking smoothly every 250 ms even when idle.
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Keep HUD counters (VNC savings & RTT) ticking when not in Live Desktop mode;
+        // Live Desktop is purely event-driven (repaints on network frames or input).
+        if !self.live_desktop_active {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
 
         let mut outgoing = Vec::new();
         let mut preview_requests: Vec<String> = Vec::new();
@@ -2056,28 +2048,18 @@ impl PaneApp {
         }
     }
 
-    /// Upload `desktop_frame` to the cached texture when new pixels arrived.
+    /// Ensure the cached Live Desktop texture exists (patches are uploaded via `set_partial`).
     fn sync_desktop_texture(&mut self, ctx: &egui::Context) {
         let Some((sw, sh)) = self.stream_size else { return };
-        let (sw, sh) = (sw as usize, sh as usize);
-        if sw == 0 || sh == 0 || self.desktop_frame.len() != sw * sh * 4 {
+        if sw == 0 || sh == 0 || self.desktop_tex.is_some() {
             return;
         }
-        if !self.desktop_frame_dirty && self.desktop_tex.is_some() {
-            return;
-        }
-        let ci = egui::ColorImage::from_rgba_unmultiplied([sw, sh], &self.desktop_frame);
-        match self.desktop_tex.as_mut() {
-            Some(tex) => tex.set(ci, egui::TextureOptions::default()),
-            None => {
-                self.desktop_tex = Some(ctx.load_texture(
-                    "live_desktop_frame",
-                    ci,
-                    egui::TextureOptions::default(),
-                ));
-            }
-        }
-        self.desktop_frame_dirty = false;
+        let init = egui::ColorImage::filled([sw as usize, sh as usize], theme::BG_TERM);
+        self.desktop_tex = Some(ctx.load_texture(
+            "live_desktop_frame",
+            init,
+            egui::TextureOptions::LINEAR,
+        ));
     }
 
     /// Render the live desktop stream into the canvas, aspect-fit, and record the

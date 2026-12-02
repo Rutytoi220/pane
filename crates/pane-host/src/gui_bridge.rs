@@ -31,8 +31,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::outbox::Outbox;
 use crate::wayland_bridge::{
-    self, EiInjector, SharedEi, SharedWaylandInput, WAYLAND_DESKTOP_WIN_ID, WaylandDesktopStream,
-    WaylandVirtualInput, lock_ei, lock_wayland_input, new_shared_ei, new_shared_wayland_input,
+    self, EiInjector, SharedEi, SharedFrameAck, SharedWaylandInput, WAYLAND_DESKTOP_WIN_ID,
+    WaylandDesktopStream, WaylandVirtualInput, lock_ei, lock_wayland_input, new_shared_ei,
+    new_shared_wayland_input,
 };
 
 const FALLBACK_DISPLAY: &str = ":99";
@@ -62,11 +63,11 @@ pub struct GuiBridge {
 }
 
 impl GuiBridge {
-    pub fn spawn(outbox: Outbox, max_width: u16, max_height: u16) -> Self {
+    pub fn spawn(outbox: Outbox, max_width: u16, max_height: u16, frame_ack: SharedFrameAck) -> Self {
         let (tx, rx) = unbounded();
         let handle = thread::Builder::new()
             .name("gui-bridge".into())
-            .spawn(move || bridge_loop(rx, outbox, max_width, max_height))
+            .spawn(move || bridge_loop(rx, outbox, max_width, max_height, frame_ack))
             .expect("spawn gui bridge");
         Self { tx, handle: Some(handle) }
     }
@@ -199,7 +200,13 @@ impl Drop for X11State {
     }
 }
 
-fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox, max_width: u16, max_height: u16) {
+fn bridge_loop(
+    rx: Receiver<Cmd>,
+    outbox: Outbox,
+    max_width: u16,
+    max_height: u16,
+    frame_ack: SharedFrameAck,
+) {
     let mut x11: Option<X11State> = None;
     let tick = crossbeam_channel::tick(CAPTURE_TICK);
 
@@ -235,7 +242,7 @@ fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox, max_width: u16, max_height: u1
                         }
                     }
                     if let Some(st) = x11.as_mut()
-                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, monitor_name, max_width, max_height)
+                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, monitor_name, max_width, max_height, &frame_ack)
                     {
                         outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
                     }
@@ -559,6 +566,7 @@ impl X11State {
         monitor_name: Option<String>,
         max_width: u16,
         max_height: u16,
+        frame_ack: &SharedFrameAck,
     ) -> Result<(), String> {
         let root = self.root;
         let geom = self
@@ -595,6 +603,7 @@ impl X11State {
                         monitor_name,
                         max_width,
                         max_height,
+                        frame_ack.clone(),
                     ));
                 if adopted > 0 {
                     log!("adopted {adopted} Xwayland window(s) alongside Wayland desktop stream");
@@ -889,6 +898,7 @@ impl X11State {
 
             let _ = outbox.send_bulk(HostMsg::GuiWindowDamage {
                 win_id,
+                frame_id: 0,
                 x: d.x,
                 y: d.y,
                 width: d.w,

@@ -69,7 +69,8 @@ fn main() {
 
     let outbox = Outbox::spawn(io::stdout());
     let terminals = TerminalManager::spawn(outbox.clone());
-    let gui = gui_bridge::GuiBridge::spawn(outbox.clone(), max_width, max_height);
+    let frame_ack = wayland_bridge::new_frame_ack();
+    let gui = gui_bridge::GuiBridge::spawn(outbox.clone(), max_width, max_height, frame_ack.clone());
     let mut proc_mon = processes::ProcessMonitor::new();
     let mut telemetry_started = false;
 
@@ -194,6 +195,7 @@ fn main() {
                 gui.attach_desktop(req_id, monitor_index, monitor_name)
             }
             ClientMsg::ResizeDesktopView { win_id, width, height } => gui.resize_desktop_view(win_id, width, height),
+            ClientMsg::FrameAck { frame_id } => frame_ack.ack(frame_id),
         }
     }
 

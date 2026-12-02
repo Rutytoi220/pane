@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,6 +88,53 @@ pub type SharedWaylandInput = Arc<Mutex<Option<WaylandVirtualInput>>>;
 /// Fresh empty [`SharedWaylandInput`] slot.
 pub fn new_shared_wayland_input() -> SharedWaylandInput {
     Arc::new(Mutex::new(None))
+}
+
+/// Shared credit-based flow-control tracker for in-flight desktop frames.
+pub type SharedFrameAck = Arc<FrameAckTracker>;
+
+pub struct FrameAckTracker {
+    last_acked: AtomicU64,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl FrameAckTracker {
+    pub fn ack(&self, frame_id: u64) {
+        self.last_acked.fetch_max(frame_id, Ordering::Release);
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    pub fn last_acked(&self) -> u64 {
+        self.last_acked.load(Ordering::Acquire)
+    }
+
+    /// Block until `next_frame_id - last_acked < max_in_flight` or `stop` is set.
+    pub fn wait_for_credit(&self, next_frame_id: u64, max_in_flight: u64, stop: &AtomicBool) -> bool {
+        let Ok(mut guard) = self.lock.lock() else { return false };
+        while next_frame_id.saturating_sub(self.last_acked.load(Ordering::Acquire)) >= max_in_flight {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let res = self.cvar.wait_timeout(guard, std::time::Duration::from_millis(100));
+            guard = match res {
+                Ok((g, _)) => g,
+                Err(_) => return false,
+            };
+        }
+        !stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Fresh [`SharedFrameAck`] tracker.
+pub fn new_frame_ack() -> SharedFrameAck {
+    Arc::new(FrameAckTracker {
+        last_acked: AtomicU64::new(0),
+        lock: Mutex::new(()),
+        cvar: Condvar::new(),
+    })
 }
 
 /// Lock the shared Wayland-input slot without poisoning on panics.
@@ -1479,6 +1526,7 @@ pub fn spawn_desktop_stream(
     monitor_name: Option<String>,
     max_width: u16,
     max_height: u16,
+    frame_ack: SharedFrameAck,
 ) -> WaylandDesktopStream {
     let active = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1499,6 +1547,7 @@ pub fn spawn_desktop_stream(
                 monitor_name,
                 max_width,
                 max_height,
+                &frame_ack,
             ) {
                 log!("wayland desktop stream stopped: {msg}");
                 outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
@@ -1536,6 +1585,7 @@ fn run_screencast_loop(
     monitor_name: Option<String>,
     max_width: u16,
     _max_height: u16,
+    frame_ack: &SharedFrameAck,
 ) -> Result<(), String> {
     // KWin direct EIS (KDE) is connected up-front by `gui_bridge`, so a plain
     // ScreenCast session only provides frames. Otherwise establish ONE combined
@@ -1599,7 +1649,7 @@ fn run_screencast_loop(
         }
     }
 
-    let result = capture_pw_frames(node_id, width, height, max_width, pw_fd, active, stop, outbox);
+    let result = capture_pw_frames(node_id, width, height, max_width, pw_fd, active, stop, outbox, frame_ack);
 
     *lock_wayland_input(wayland_input) = None;
     if installed_ei {
@@ -1609,8 +1659,8 @@ fn run_screencast_loop(
     result
 }
 
-/// Encode an RGBA patch (`rw x rh`) as pure-Rust JPEG (`quality = 60`), scaling
-/// down to `max_jpeg_width` (preserving aspect ratio) when wider.
+/// Encode an RGBA patch (`rw x rh`) as pure-Rust JPEG (`quality = 55`), scaling
+/// down to `max_jpeg_width` (preserving aspect ratio) with `FilterType::Nearest` when wider.
 pub fn encode_rgba_patch_jpeg(
     rgba: &[u8],
     rw: u16,
@@ -1628,7 +1678,7 @@ pub fn encode_rgba_patch_jpeg(
         let target_w = u32::from(max_jpeg_width);
         let target_h = ((u64::from(rh) * u64::from(target_w)) / u64::from(rw.max(1)))
             .max(2) as u32;
-        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Triangle);
+        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Nearest);
         image::DynamicImage::ImageRgba8(resized).to_rgb8()
     } else {
         image::DynamicImage::ImageRgba8(img).to_rgb8()
@@ -1643,8 +1693,11 @@ pub fn encode_rgba_patch_jpeg(
 
 struct LatestFrameState {
     frame: Option<Vec<u8>>,
+    spare: Option<Vec<u8>>,
     closed: bool,
 }
+
+const MAX_IN_FLIGHT_FRAMES: u64 = 2;
 
 fn capture_pw_frames(
     node_id: u32,
@@ -1655,6 +1708,7 @@ fn capture_pw_frames(
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     outbox: &Outbox,
+    frame_ack: &SharedFrameAck,
 ) -> Result<(), String> {
     log!(
         "starting PipeWire Wayland desktop capture: node={node_id} ({width}x{height}, 24fps, zero-idle + adaptive JPEG)"
@@ -1731,9 +1785,14 @@ fn capture_pw_frames(
     });
 
     // Single-slot latest-frame buffer decoupling the GStreamer reader from the
-    // SSH writer: any unsent older frame is overwritten in place.
+    // SSH writer: any unsent older frame is overwritten in place and buffers
+    // are swapped back for reuse without reallocating 8.3 MB per tick.
     let slot = Arc::new((
-        Mutex::new(LatestFrameState { frame: None, closed: false }),
+        Mutex::new(LatestFrameState {
+            frame: None,
+            spare: Some(vec![0u8; (width as usize) * (height as usize) * 4]),
+            closed: false,
+        }),
         Condvar::new(),
     ));
     let slot_reader = Arc::clone(&slot);
@@ -1755,7 +1814,11 @@ fn capture_pw_frames(
                 }
                 let (lock, cvar) = &*slot_reader;
                 if let Ok(mut st) = lock.lock() {
-                    st.frame = Some(cur_frame.clone());
+                    let prev_unread = st.frame.take();
+                    st.frame = Some(cur_frame);
+                    cur_frame = prev_unread
+                        .or_else(|| st.spare.take())
+                        .unwrap_or_else(|| vec![0u8; frame_bytes]);
                     cvar.notify_one();
                 }
             }
@@ -1770,8 +1833,15 @@ fn capture_pw_frames(
     let mut prev_frame = vec![0u8; frame_bytes];
     let mut have_first = false;
     let total_area = (width as usize) * (height as usize);
+    let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
 
     'outer: loop {
+        // Pause sender when >= MAX_IN_FLIGHT_FRAMES are unacknowledged so OS TCP
+        // buffers never bloat on 300ms links; incoming frames coalesce in `slot`.
+        if !frame_ack.wait_for_credit(next_frame_id, MAX_IN_FLIGHT_FRAMES, &stop) {
+            break 'outer;
+        }
+
         let cur_frame = {
             let (lock, cvar) = &*slot;
             let Ok(mut st) = lock.lock() else { break 'outer };
@@ -1792,9 +1862,11 @@ fn capture_pw_frames(
         };
 
         if !have_first {
-            let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, max_width, 60) {
+            let fid = next_frame_id;
+            let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, max_width, 55) {
                 outbox.send_bulk(HostMsg::GuiFrameJpeg {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
+                    frame_id: fid,
                     x: 0,
                     y: 0,
                     width,
@@ -1805,6 +1877,7 @@ fn capture_pw_frames(
                 let rgba_lz4 = lz4_flex::compress_prepend_size(&cur_frame);
                 outbox.send_bulk(HostMsg::GuiWindowDamage {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
+                    frame_id: fid,
                     x: 0,
                     y: 0,
                     width,
@@ -1815,23 +1888,32 @@ fn capture_pw_frames(
             if !sent_ok {
                 break;
             }
+            next_frame_id += 1;
             prev_frame.copy_from_slice(&cur_frame);
             have_first = true;
+            if let Ok(mut st) = slot.0.lock() && st.spare.is_none() {
+                st.spare = Some(cur_frame);
+            }
             continue;
         }
 
         // Zero-idle: if zero pixels changed since `prev_frame`, drop immediately.
         let Some((rx, ry, rw, rh)) = compute_rgba_diff_rect(&prev_frame, &cur_frame, width, height) else {
+            if let Ok(mut st) = slot.0.lock() && st.spare.is_none() {
+                st.spare = Some(cur_frame);
+            }
             continue;
         };
 
         let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
         let dirty_area = (rw as usize) * (rh as usize);
+        let fid = next_frame_id;
         let sent_ok = if dirty_area.saturating_mul(100) > total_area.saturating_mul(35)
-            && let Some(jpeg) = encode_rgba_patch_jpeg(&patch, rw, rh, max_width, 60)
+            && let Some(jpeg) = encode_rgba_patch_jpeg(&patch, rw, rh, max_width, 55)
         {
             outbox.send_bulk(HostMsg::GuiFrameJpeg {
                 win_id: WAYLAND_DESKTOP_WIN_ID,
+                frame_id: fid,
                 x: rx,
                 y: ry,
                 width: rw,
@@ -1842,6 +1924,7 @@ fn capture_pw_frames(
             let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
             outbox.send_bulk(HostMsg::GuiWindowDamage {
                 win_id: WAYLAND_DESKTOP_WIN_ID,
+                frame_id: fid,
                 x: rx,
                 y: ry,
                 width: rw,
@@ -1852,7 +1935,11 @@ fn capture_pw_frames(
         if !sent_ok {
             break;
         }
+        next_frame_id += 1;
         prev_frame.copy_from_slice(&cur_frame);
+        if let Ok(mut st) = slot.0.lock() && st.spare.is_none() {
+            st.spare = Some(cur_frame);
+        }
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -1954,8 +2041,8 @@ async fn open_portal_screencast(monitor_index: Option<u32>) -> Result<ScreenCast
     })
 }
 
-/// Call `ScreenCast.SelectSources` with Embedded cursor (`cursor_mode = 2`) when
-/// supported by `AvailableCursorModes`, falling back cleanly if unsupported.
+/// Call `ScreenCast.SelectSources` with Hidden cursor (`cursor_mode = 1`) so
+/// compositor cursor movement does not dirty full-screen bounding boxes.
 async fn select_screencast_sources(
     conn: &Connection,
     sc: &Proxy<'_>,
@@ -1965,17 +2052,17 @@ async fn select_screencast_sources(
 ) -> Result<(), String> {
     match sc.get_property::<u32>("AvailableCursorModes").await {
         Ok(modes) => {
-            if (modes & 2) != 0 {
-                sel_opts.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
+            if (modes & 1) != 0 {
+                sel_opts.insert("cursor_mode", Variant::from(1u32)); // HIDDEN
             } else {
-                log!("ScreenCast AvailableCursorModes={modes:#x} lacks Embedded (2); omitting cursor_mode");
+                log!("ScreenCast AvailableCursorModes={modes:#x} lacks Hidden (1); omitting cursor_mode");
             }
             portal_call(conn, sc, "SelectSources", handle_token, &(session_path, sel_opts)).await?;
             Ok(())
         }
         Err(_) => {
             let mut fallback_opts = sel_opts.clone();
-            sel_opts.insert("cursor_mode", Variant::from(2u32)); // EMBEDDED
+            sel_opts.insert("cursor_mode", Variant::from(1u32)); // HIDDEN
             if portal_call(conn, sc, "SelectSources", handle_token, &(session_path, sel_opts))
                 .await
                 .is_ok()
