@@ -43,6 +43,7 @@ const CAPTURE_TICK: Duration = Duration::from_millis(33);
 const XK_SHIFT_L: u32 = 0xffe1;
 const XK_SHIFT_R: u32 = 0xffe2;
 const XK_SUPER_L: u32 = 0xffeb;
+const XK_HYPER_L: u32 = 0xffed;
 
 enum Cmd {
     Launch { req_id: u64, command: String },
@@ -53,7 +54,7 @@ enum Cmd {
     MouseMove { win_id: u32, x: i16, y: i16 },
     MouseButton { win_id: u32, button: u8, pressed: bool, x: i16, y: i16 },
     Scroll { win_id: u32, delta_y: i16, x: i16, y: i16 },
-    Key { win_id: u32, keysym: u32, pressed: bool, super_mod: bool },
+    Key { win_id: u32, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool },
     CloseWindow { win_id: u32 },
     SetActive { win_id: u32, active: bool },
     Shutdown,
@@ -106,8 +107,8 @@ impl GuiBridge {
         let _ = self.tx.send(Cmd::Scroll { win_id, delta_y, x, y });
     }
 
-    pub fn key(&self, win_id: u32, keysym: u32, pressed: bool, super_mod: bool) {
-        let _ = self.tx.send(Cmd::Key { win_id, keysym, pressed, super_mod });
+    pub fn key(&self, win_id: u32, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
+        let _ = self.tx.send(Cmd::Key { win_id, keysym, pressed, super_mod, hyper_mod });
     }
 
     pub fn close_window(&self, win_id: u32) {
@@ -317,9 +318,9 @@ fn bridge_loop(
                         st.handle_scroll(win_id, delta_y, x, y);
                     }
                 }
-                Ok(Cmd::Key { win_id, keysym, pressed, super_mod }) => {
+                Ok(Cmd::Key { win_id, keysym, pressed, super_mod, hyper_mod }) => {
                     if let Some(st) = x11.as_mut() {
-                        st.handle_key(win_id, keysym, pressed, super_mod);
+                        st.handle_key(win_id, keysym, pressed, super_mod, hyper_mod);
                     }
                 }
                 Ok(Cmd::CloseWindow { win_id }) => {
@@ -1091,7 +1092,7 @@ impl X11State {
         let _ = self.conn.flush();
     }
 
-    fn handle_key(&mut self, win_id: Window, keysym: u32, pressed: bool, super_mod: bool) {
+    fn handle_key(&mut self, win_id: Window, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
         if win_id != WAYLAND_DESKTOP_WIN_ID && !self.windows.contains_key(&win_id) {
             return;
         }
@@ -1100,11 +1101,11 @@ impl X11State {
         }
         if self.inject(|ei| {
             let _ = self.conn.flush();
-            ei.key(keysym, pressed, super_mod);
+            ei.key(keysym, pressed, super_mod, hyper_mod);
         }) {
             return;
         }
-        if win_id == WAYLAND_DESKTOP_WIN_ID && self.inject_wayland(|wi| wi.key(keysym, pressed, super_mod)) {
+        if win_id == WAYLAND_DESKTOP_WIN_ID && self.inject_wayland(|wi| wi.key(keysym, pressed, super_mod, hyper_mod)) {
             return;
         }
         if keysym == XK_SHIFT_L || keysym == XK_SHIFT_R {
@@ -1118,11 +1119,19 @@ impl X11State {
         } else {
             None
         };
+        let hyper_kc = if hyper_mod {
+            self.keymap.get(&XK_HYPER_L).map(|&(kc, _)| kc)
+        } else {
+            None
+        };
         let synth_shift = needs_shift && !self.shift_held;
         let ev_type = if pressed { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT };
 
         if pressed && let Some(skc) = super_kc {
             let _ = xtest::fake_input(&self.conn, xproto::KEY_PRESS_EVENT, skc, 0, self.root, 0, 0, 0);
+        }
+        if pressed && let Some(hkc) = hyper_kc {
+            let _ = xtest::fake_input(&self.conn, xproto::KEY_PRESS_EVENT, hkc, 0, self.root, 0, 0, 0);
         }
         if synth_shift
             && pressed
@@ -1136,6 +1145,9 @@ impl X11State {
             && let Some(skc) = self.shift_keycode
         {
             let _ = xtest::fake_input(&self.conn, xproto::KEY_RELEASE_EVENT, skc, 0, self.root, 0, 0, 0);
+        }
+        if !pressed && let Some(hkc) = hyper_kc {
+            let _ = xtest::fake_input(&self.conn, xproto::KEY_RELEASE_EVENT, hkc, 0, self.root, 0, 0, 0);
         }
         if !pressed && let Some(skc) = super_kc {
             let _ = xtest::fake_input(&self.conn, xproto::KEY_RELEASE_EVENT, skc, 0, self.root, 0, 0, 0);

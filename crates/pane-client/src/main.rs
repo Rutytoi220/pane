@@ -96,6 +96,14 @@ struct Args {
     /// Preferred remote monitor connector name (e.g. `eDP-1` or `HDMI-A-1`).
     #[arg(long)]
     monitor: Option<String>,
+
+    /// Remap CapsLock to Hyper (`Mod3` / `KEY_HYPER = 194`, default: true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    caps_to_hyper: bool,
+
+    /// Which local key (if any) aliases to remote `Hyper` (`Mod3`).
+    #[arg(long, value_enum)]
+    hyper_alias: Option<gui_window_view::HyperAlias>,
 }
 
 fn main() -> Result<()> {
@@ -136,6 +144,11 @@ fn main() -> Result<()> {
     let super_alias = args.super_alias.unwrap_or_else(SuperAlias::default_for_env);
     let show_stats = args.show_stats;
     let monitor_name = args.monitor.clone();
+    let hyper_alias = args.hyper_alias.unwrap_or(if args.caps_to_hyper {
+        gui_window_view::HyperAlias::CapsLock
+    } else {
+        gui_window_view::HyperAlias::None
+    });
     let title = format!("pane - {}", mode.label());
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -157,6 +170,7 @@ fn main() -> Result<()> {
                 terminal,
                 trust_new_host,
                 super_alias == SuperAlias::RightAlt,
+                hyper_alias,
                 show_stats,
                 monitor_name,
             )))
@@ -286,5 +300,10 @@ mod tests {
         let stats = Args::try_parse_from(["pane", "--show-stats", "--monitor", "eDP-1"]).unwrap();
         assert!(stats.show_stats);
         assert_eq!(stats.monitor.as_deref(), Some("eDP-1"));
+
+        let def_caps = Args::try_parse_from(["pane"]).unwrap();
+        assert!(def_caps.caps_to_hyper);
+        let hyper_alt = Args::try_parse_from(["pane", "--hyper-alias", "left-alt"]).unwrap();
+        assert_eq!(hyper_alt.hyper_alias, Some(gui_window_view::HyperAlias::LeftAlt));
     }
 }

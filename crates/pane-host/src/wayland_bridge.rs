@@ -244,10 +244,17 @@ pub fn lock_wayland_input(wi: &SharedWaylandInput) -> std::sync::MutexGuard<'_, 
 /// Standard XKB keymap. The compositor's libxkbcommon resolves the `include`
 /// directives against the system XKB data, so this stays tiny yet complete.
 const VIRTUAL_KEYBOARD_KEYMAP: &str = "xkb_keymap {\n\
-\txkb_keycodes { include \"evdev+aliases(qwerty)\" };\n\
+\txkb_keycodes {\n\
+\t\tinclude \"evdev+aliases(qwerty)\"\n\
+\t\t<HYPR> = 202;\n\
+\t};\n\
 \txkb_types { include \"complete\" };\n\
 \txkb_compat { include \"complete\" };\n\
-\txkb_symbols { include \"pc+us+inet(evdev)\" };\n\
+\txkb_symbols {\n\
+\t\tinclude \"pc+us+inet(evdev)\"\n\
+\t\tkey <HYPR> { [ Hyper_L ] };\n\
+\t\tmodifier_map Mod3 { <HYPR>, Hyper_L };\n\
+\t};\n\
 };\n";
 
 /// Per-output geometry discovered via `wl_output` and `zxdg_output_v1`.
@@ -411,6 +418,7 @@ wayland_client::delegate_noop!(WlInputState: ignore ZxdgOutputManagerV1);
 const XKB_MOD_SHIFT: u32 = 1 << 0;
 const XKB_MOD_CTRL: u32 = 1 << 2;
 const XKB_MOD_ALT: u32 = 1 << 3;
+const XKB_MOD_HYPER: u32 = 1 << 5;
 const XKB_MOD_SUPER: u32 = 1 << 6;
 
 /// Native wlroots/Hyprland virtual pointer + keyboard.
@@ -506,12 +514,13 @@ impl WaylandVirtualInput {
             EVDEV_KEY_LEFTSHIFT | 54 => XKB_MOD_SHIFT,
             EVDEV_KEY_LEFTCTRL | 97 => XKB_MOD_CTRL,
             EVDEV_KEY_LEFTALT | 100 => XKB_MOD_ALT,
+            EVDEV_KEY_HYPER => XKB_MOD_HYPER,
             EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => XKB_MOD_SUPER,
             _ => 0,
         }
     }
 
-    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool) {
+    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
         let Some((evdev, needs_shift)) = keysym_to_evdev(keysym) else { return };
         let t = Self::now_ms();
         let state = if pressed { 1u32 } else { 0u32 };
@@ -519,6 +528,10 @@ impl WaylandVirtualInput {
         if super_mod && pressed {
             self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 1);
             self.update_mod_mask(XKB_MOD_SUPER, true);
+        }
+        if hyper_mod && pressed {
+            self.keyboard.key(t, EVDEV_KEY_HYPER, 1);
+            self.update_mod_mask(XKB_MOD_HYPER, true);
         }
         if needs_shift && pressed {
             self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 1);
@@ -534,6 +547,10 @@ impl WaylandVirtualInput {
         if needs_shift && !pressed {
             self.keyboard.key(t, EVDEV_KEY_LEFTSHIFT, 0);
             self.update_mod_mask(XKB_MOD_SHIFT, false);
+        }
+        if hyper_mod && !pressed {
+            self.keyboard.key(t, EVDEV_KEY_HYPER, 0);
+            self.update_mod_mask(XKB_MOD_HYPER, false);
         }
         if super_mod && !pressed {
             self.keyboard.key(t, EVDEV_KEY_LEFTMETA, 0);
@@ -1030,6 +1047,7 @@ const EVDEV_KEY_LEFTCTRL: u32 = 29;
 const EVDEV_KEY_LEFTALT: u32 = 56;
 const EVDEV_KEY_LEFTMETA: u32 = 125;
 const EVDEV_KEY_RIGHTMETA: u32 = 126;
+const EVDEV_KEY_HYPER: u32 = 194;
 
 /// Ensure `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` point to the active
 /// desktop user's session bus when launched from a bare SSH session.
@@ -1326,7 +1344,7 @@ impl EiInjector {
         let _ = self.conn.flush();
     }
 
-    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool) {
+    pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
         let Some((evdev_code, needs_shift)) = keysym_to_evdev(keysym) else {
             return;
         };
@@ -1348,12 +1366,18 @@ impl EiInjector {
         if super_mod && pressed {
             kbd.key(EVDEV_KEY_LEFTMETA, ei::keyboard::KeyState::Press);
         }
+        if hyper_mod && pressed {
+            kbd.key(EVDEV_KEY_HYPER, ei::keyboard::KeyState::Press);
+        }
         if needs_shift && pressed {
             kbd.key(EVDEV_KEY_LEFTSHIFT, ei::keyboard::KeyState::Press);
         }
         kbd.key(evdev_code, state);
         if needs_shift && !pressed {
             kbd.key(EVDEV_KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+        }
+        if hyper_mod && !pressed {
+            kbd.key(EVDEV_KEY_HYPER, ei::keyboard::KeyState::Released);
         }
         if super_mod && !pressed {
             kbd.key(EVDEV_KEY_LEFTMETA, ei::keyboard::KeyState::Released);
@@ -2598,6 +2622,8 @@ pub fn keysym_to_evdev(ks: u32) -> Option<(u32, bool)> {
         0xffe8 => (126, false), // Meta_R
         0xffeb => (125, false), // Super_L
         0xffec => (126, false), // Super_R
+        0xffed => (194, false), // Hyper_L
+        0xffee => (194, false), // Hyper_R
         _ => return None,
     };
     Some(pair)
@@ -2753,6 +2779,8 @@ mod tests {
         assert_eq!(keysym_to_evdev(b'A' as u32), Some((30, true)));
         assert_eq!(keysym_to_evdev(0xff0d), Some((28, false)));
         assert_eq!(keysym_to_evdev(0xffe3), Some((29, false)));
+        assert_eq!(keysym_to_evdev(0xffed), Some((194, false)));
+        assert_eq!(keysym_to_evdev(0xffee), Some((194, false)));
     }
 
     #[test]

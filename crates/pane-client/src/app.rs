@@ -19,7 +19,7 @@ use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESK
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
-    GuiWindowPane, show_gui_window, char_to_keysym, special_key_to_keysym,
+    GuiWindowPane, HyperAlias, show_gui_window, char_to_keysym, special_key_to_keysym,
     key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L, XK_ALT_L,
 };
 use crate::launcher::{AppLauncher, LauncherAction, spawn_remote_gui_app};
@@ -124,6 +124,10 @@ pub struct PaneApp {
     super_left_down: bool,
     super_right_down: bool,
     right_alt_down: bool,
+    /// Which local key (CapsLock / LeftAlt / None) maps to remote `Hyper` (`Mod3`).
+    hyper_alias: HyperAlias,
+    caps_lock_down: bool,
+    left_alt_down: bool,
     /// Show live RTT ping & bandwidth HUD (default: false).
     show_network_stats: bool,
     /// Preferred remote monitor connector name (e.g. `eDP-1`).
@@ -162,6 +166,7 @@ impl PaneApp {
         auto_terminal: bool,
         trust_new_host: bool,
         right_alt_as_super: bool,
+        hyper_alias: HyperAlias,
         show_network_stats: bool,
         preferred_monitor: Option<String>,
     ) -> Self {
@@ -206,6 +211,9 @@ impl PaneApp {
             super_left_down: false,
             super_right_down: false,
             right_alt_down: false,
+            hyper_alias,
+            caps_lock_down: false,
+            left_alt_down: false,
             show_network_stats,
             preferred_monitor,
             desktop_settings_open: false,
@@ -839,6 +847,23 @@ impl PaneApp {
             || (self.right_alt_as_super && self.right_alt_down)
     }
 
+    /// True when `Hyper` (`Mod3` / `KEY_HYPER`) alias is currently held.
+    fn hyper_held(&self) -> bool {
+        match self.hyper_alias {
+            HyperAlias::CapsLock => self.caps_lock_down,
+            HyperAlias::LeftAlt => self.left_alt_down,
+            HyperAlias::None => false,
+        }
+    }
+
+    fn cycle_hyper_alias(&mut self) {
+        self.hyper_alias = match self.hyper_alias {
+            HyperAlias::CapsLock => HyperAlias::LeftAlt,
+            HyperAlias::LeftAlt => HyperAlias::None,
+            HyperAlias::None => HyperAlias::CapsLock,
+        };
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut target_ws: Option<u8> = None;
         let mut toggle_launcher = false;
@@ -852,6 +877,8 @@ impl PaneApp {
                 self.super_left_down = false;
                 self.super_right_down = false;
                 self.right_alt_down = false;
+                self.caps_lock_down = false;
+                self.left_alt_down = false;
             } else {
                 for ev in &i.events {
                     if let Event::Key { key, pressed, .. } = ev {
@@ -859,6 +886,8 @@ impl PaneApp {
                             Key::SuperLeft => self.super_left_down = *pressed,
                             Key::SuperRight => self.super_right_down = *pressed,
                             Key::AltRight => self.right_alt_down = *pressed,
+                            Key::CapsLock => self.caps_lock_down = *pressed,
+                            Key::AltLeft => self.left_alt_down = *pressed,
                             _ => {}
                         }
                     }
@@ -1044,6 +1073,24 @@ impl PaneApp {
                     .clicked()
                 {
                     self.right_alt_as_super = !self.right_alt_as_super;
+                }
+
+                // Hyper alias toggle (Caps->Hyper / LAlt->Hyper / Off).
+                let hyper_active = self.hyper_alias != HyperAlias::None;
+                let hyper_col = if hyper_active {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .selectable_label(
+                        hyper_active,
+                        RichText::new(self.hyper_alias.label()).monospace().size(11.0).color(hyper_col),
+                    )
+                    .on_hover_text("Click to cycle Hyper (Mod3) alias: Caps->Hyper / LAlt->Hyper / Off")
+                    .clicked()
+                {
+                    self.cycle_hyper_alias();
                 }
             });
         });
@@ -2003,16 +2050,22 @@ impl eframe::App for PaneApp {
             let win = self.apply_tile_if_needed(win, key, &tile_rects);
 
             let super_held = self.super_held();
+            let hyper_held = self.hyper_held();
             let right_alt_as_super = self.right_alt_as_super;
             let right_alt_down = self.right_alt_down;
+            let hyper_alias = self.hyper_alias;
+            let left_alt_down = self.left_alt_down;
             let resp = win.show(&ctx, |ui| {
                 show_gui_window(
                     ui,
                     &mut self.gui_windows[idx],
                     is_focused,
                     super_held,
+                    hyper_held,
                     right_alt_as_super,
                     right_alt_down,
+                    hyper_alias,
+                    left_alt_down,
                     &mut outgoing,
                 )
             });
@@ -2214,8 +2267,11 @@ impl PaneApp {
     fn forward_desktop_keys(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
         let win_id = WAYLAND_DESKTOP_WIN_ID;
         let super_held = self.super_held();
+        let hyper_held = self.hyper_held();
         let right_alt_as_super = self.right_alt_as_super;
         let right_alt_down = self.right_alt_down;
+        let hyper_alias = self.hyper_alias;
+        let left_alt_down = self.left_alt_down;
         ui.input_mut(|i| {
             let cur_mods = i.modifiers;
             i.events.retain(|ev| match ev {
@@ -2228,13 +2284,15 @@ impl PaneApp {
                     false
                 }
                 Event::Text(s) => {
-                    let alt = cur_mods.alt && !(right_alt_as_super && right_alt_down);
+                    let alt = cur_mods.alt
+                        && !(right_alt_as_super && right_alt_down)
+                        && !(hyper_alias == HyperAlias::LeftAlt && left_alt_down);
                     let super_mod = super_held || cur_mods.mac_cmd;
-                    if !cur_mods.ctrl && !alt && !super_mod {
+                    if !cur_mods.ctrl && !alt && !super_mod && !hyper_held {
                         for ch in s.chars() {
                             if let Some(ks) = char_to_keysym(ch) {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false });
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod: false, hyper_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         }
                         false
@@ -2245,67 +2303,72 @@ impl PaneApp {
                 Event::Key { key, pressed, modifiers, .. } => {
                     if matches!(key, Key::SuperLeft | Key::SuperRight)
                         || (right_alt_as_super && *key == Key::AltRight)
+                        || (hyper_alias == HyperAlias::CapsLock && *key == Key::CapsLock)
+                        || (hyper_alias == HyperAlias::LeftAlt && *key == Key::AltLeft)
                     {
                         return false;
                     }
                     let ctrl = modifiers.ctrl || (modifiers.command && !cfg!(target_os = "macos"));
-                    let alt = modifiers.alt && !(right_alt_as_super && right_alt_down);
+                    let alt = modifiers.alt
+                        && !(right_alt_as_super && right_alt_down)
+                        && !(hyper_alias == HyperAlias::LeftAlt && left_alt_down);
                     let shift = modifiers.shift;
                     let super_mod = super_held || modifiers.mac_cmd;
-                    let combo = ctrl || alt || super_mod;
+                    let hyper_mod = hyper_held;
+                    let combo = ctrl || alt || super_mod || hyper_mod;
                     if let Some(ks) = special_key_to_keysym(*key) {
                         if combo && *pressed {
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod, hyper_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod, hyper_mod });
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         } else if !combo {
                             if *pressed && shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed, super_mod: false, hyper_mod: false });
                             if !*pressed && shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         }
                         false
                     } else if combo && *pressed {
                         if let Some(ks) = key_to_keysym(*key, shift) {
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true, super_mod: false, hyper_mod: false });
                             }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod });
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true, super_mod, hyper_mod });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod, hyper_mod });
                             if alt {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if ctrl {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             if shift {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false, super_mod: false, hyper_mod: false });
                             }
                             false
                         } else {
@@ -2396,6 +2459,12 @@ impl PaneApp {
                                 ui.separator();
                                 ui.checkbox(&mut self.show_network_stats, "Show Ping & Speed HUD");
                                 ui.checkbox(&mut self.right_alt_as_super, "RightAlt -> Super (KEY_LEFTMETA)");
+                                if ui
+                                    .button(format!("Hyper Alias: {}", self.hyper_alias.label()))
+                                    .clicked()
+                                {
+                                    self.cycle_hyper_alias();
+                                }
                                 if let Some(ptr_label) = self.pointer_monitor_label()
                                     && ui.button(ptr_label).clicked()
                                 {
