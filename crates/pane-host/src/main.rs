@@ -190,7 +190,9 @@ fn main() {
                     monitors: wayland_bridge::list_monitors(),
                 });
             }
-            ClientMsg::AttachDesktop { req_id, monitor_index } => gui.attach_desktop(req_id, monitor_index),
+            ClientMsg::AttachDesktop { req_id, monitor_index, monitor_name } => {
+                gui.attach_desktop(req_id, monitor_index, monitor_name)
+            }
             ClientMsg::ResizeDesktopView { win_id, width, height } => gui.resize_desktop_view(win_id, width, height),
         }
     }

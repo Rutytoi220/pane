@@ -45,7 +45,7 @@ const XK_SUPER_L: u32 = 0xffeb;
 
 enum Cmd {
     Launch { req_id: u64, command: String },
-    AttachDesktop { req_id: u64, monitor_index: Option<u32> },
+    AttachDesktop { req_id: u64, monitor_index: Option<u32>, monitor_name: Option<String> },
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
     MouseMove { win_id: u32, x: i16, y: i16 },
     MouseButton { win_id: u32, button: u8, pressed: bool, x: i16, y: i16 },
@@ -75,8 +75,8 @@ impl GuiBridge {
         let _ = self.tx.send(Cmd::Launch { req_id, command });
     }
 
-    pub fn attach_desktop(&self, req_id: u64, monitor_index: Option<u32>) {
-        let _ = self.tx.send(Cmd::AttachDesktop { req_id, monitor_index });
+    pub fn attach_desktop(&self, req_id: u64, monitor_index: Option<u32>, monitor_name: Option<String>) {
+        let _ = self.tx.send(Cmd::AttachDesktop { req_id, monitor_index, monitor_name });
     }
 
     pub fn resize_desktop_view(&self, win_id: u32, width: u16, height: u16) {
@@ -223,7 +223,7 @@ fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox, max_width: u16, max_height: u1
                         outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
                     }
                 }
-                Ok(Cmd::AttachDesktop { req_id, monitor_index }) => {
+                Ok(Cmd::AttachDesktop { req_id, monitor_index, monitor_name }) => {
                     if x11.is_none() {
                         match init_x11() {
                             Ok(st) => x11 = Some(st),
@@ -235,7 +235,7 @@ fn bridge_loop(rx: Receiver<Cmd>, outbox: Outbox, max_width: u16, max_height: u1
                         }
                     }
                     if let Some(st) = x11.as_mut()
-                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, max_width, max_height)
+                        && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, monitor_name, max_width, max_height)
                     {
                         outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
                     }
@@ -556,6 +556,7 @@ impl X11State {
         req_id: u64,
         outbox: &Outbox,
         monitor_index: Option<u32>,
+        monitor_name: Option<String>,
         max_width: u16,
         max_height: u16,
     ) -> Result<(), String> {
@@ -591,6 +592,7 @@ impl X11State {
                         self.ei.clone(),
                         self.wayland_input.clone(),
                         monitor_index,
+                        monitor_name,
                         max_width,
                         max_height,
                     ));

@@ -397,6 +397,119 @@ impl WaylandVirtualInput {
     }
 }
 
+/// Metadata for one monitor from `hyprctl monitors -j`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyprMonitor {
+    pub id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub focused: bool,
+}
+
+/// Parse `hyprctl monitors -j` output without pulling in a JSON crate.
+pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
+    fn extract_str(obj: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_owned())
+    }
+    fn extract_i32(obj: &str, key: &str) -> Option<i32> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        let num: String = rest
+            .chars()
+            .take_while(|c| *c == '-' || c.is_ascii_digit())
+            .collect();
+        num.parse().ok()
+    }
+    fn extract_bool(obj: &str, key: &str) -> Option<bool> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        if rest.starts_with("true") {
+            Some(true)
+        } else if rest.starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in json.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    let obj = &json[start..=idx];
+                    if let (Some(name), Some(w), Some(h)) = (
+                        extract_str(obj, "name"),
+                        extract_i32(obj, "width"),
+                        extract_i32(obj, "height"),
+                    ) {
+                        out.push(HyprMonitor {
+                            id: extract_i32(obj, "id").unwrap_or(out.len() as i32).max(0) as u32,
+                            name,
+                            x: extract_i32(obj, "x").unwrap_or(0),
+                            y: extract_i32(obj, "y").unwrap_or(0),
+                            width: w.max(1) as u32,
+                            height: h.max(1) as u32,
+                            focused: extract_bool(obj, "focused").unwrap_or(false),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn query_hyprctl_monitors() -> Vec<HyprMonitor> {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_hyprctl_monitors_json(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Select the `wl_output` index matching the captured ScreenCast stream.
 pub fn select_target_output(
     outputs: &[OutputGeometry],
@@ -404,12 +517,20 @@ pub fn select_target_output(
     stream_h: u32,
     stream_pos: Option<(i32, i32)>,
     monitor_index: Option<u32>,
+    preferred_name: Option<&str>,
+    hypr_monitors: &[HyprMonitor],
 ) -> Option<usize> {
     if outputs.is_empty() {
         return None;
     }
     let sw = stream_w as i32;
     let sh = stream_h as i32;
+
+    if let Some(name) = preferred_name
+        && let Some(idx) = outputs.iter().position(|o| o.name.as_deref() == Some(name))
+    {
+        return Some(idx);
+    }
 
     if let Some((px, py)) = stream_pos {
         if let Some(idx) = outputs
@@ -420,6 +541,25 @@ pub fn select_target_output(
         }
         if let Some(idx) = outputs.iter().position(|o| o.x == px && o.y == py) {
             return Some(idx);
+        }
+    }
+
+    if !hypr_monitors.is_empty() {
+        let hypr_match = monitor_index
+            .and_then(|mi| hypr_monitors.iter().find(|m| m.id == mi).or_else(|| hypr_monitors.get(mi as usize)))
+            .or_else(|| {
+                hypr_monitors
+                    .iter()
+                    .filter(|m| m.width == stream_w && m.height == stream_h)
+                    .max_by_key(|m| (m.focused, m.name.starts_with("eDP")))
+            });
+        if let Some(hm) = hypr_match {
+            if let Some(idx) = outputs.iter().position(|o| o.name.as_deref() == Some(hm.name.as_str())) {
+                return Some(idx);
+            }
+            if let Some(idx) = outputs.iter().position(|o| o.x == hm.x && o.y == hm.y) {
+                return Some(idx);
+            }
         }
     }
 
@@ -442,6 +582,13 @@ pub fn select_target_output(
             if let Some(&idx) = size_matches.get(mi_usize) {
                 return Some(idx);
             }
+        }
+        // Prefer internal eDP-* panel over external HDMI/DP when dimensions match identically.
+        if let Some(&edp_idx) = size_matches
+            .iter()
+            .find(|&&i| outputs[i].name.as_deref().is_some_and(|n| n.starts_with("eDP")))
+        {
+            return Some(edp_idx);
         }
         return Some(size_matches[0]);
     }
@@ -547,6 +694,7 @@ fn connect_wayland_input(
     native_h: u32,
     stream_pos: Option<(i32, i32)>,
     monitor_index: Option<u32>,
+    monitor_name: Option<&str>,
 ) -> Result<WaylandVirtualInput, String> {
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
@@ -582,7 +730,16 @@ fn connect_wayland_input(
     }
 
     let geoms: Vec<OutputGeometry> = state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect();
-    let target_idx = select_target_output(&geoms, native_w, native_h, stream_pos, monitor_index);
+    let hypr_monitors = query_hyprctl_monitors();
+    let target_idx = select_target_output(
+        &geoms,
+        native_w,
+        native_h,
+        stream_pos,
+        monitor_index,
+        monitor_name,
+        &hypr_monitors,
+    );
 
     let (pointer, mapping) = if vp_mgr.version() >= 2
         && let Some(idx) = target_idx
@@ -1319,6 +1476,7 @@ pub fn spawn_desktop_stream(
     ei: SharedEi,
     wayland_input: SharedWaylandInput,
     monitor_index: Option<u32>,
+    monitor_name: Option<String>,
     max_width: u16,
     max_height: u16,
 ) -> WaylandDesktopStream {
@@ -1338,6 +1496,7 @@ pub fn spawn_desktop_stream(
                 &ei,
                 &wayland_input,
                 monitor_index,
+                monitor_name,
                 max_width,
                 max_height,
             ) {
@@ -1374,8 +1533,9 @@ fn run_screencast_loop(
     ei: &SharedEi,
     wayland_input: &SharedWaylandInput,
     monitor_index: Option<u32>,
+    monitor_name: Option<String>,
     max_width: u16,
-    max_height: u16,
+    _max_height: u16,
 ) -> Result<(), String> {
     // KWin direct EIS (KDE) is connected up-front by `gui_bridge`, so a plain
     // ScreenCast session only provides frames. Otherwise establish ONE combined
@@ -1413,12 +1573,9 @@ fn run_screencast_loop(
         }
     };
 
-    let (stream_w, stream_h) = scaled_dimensions(width, height, max_width, max_height);
-
-    // Frame coordinates reported by the client are stream-frame sized; teach
-    // the injector the downscaled size.
+    // Frame coordinates reported by the client match the captured stream size.
     if let Some(inj) = lock_ei(ei).as_ref() {
-        inj.set_stream_size(u32::from(stream_w), u32::from(stream_h));
+        inj.set_stream_size(u32::from(width), u32::from(height));
     }
 
     // ScreenCast-only (no EIS injector): fall back to native wlroots/Hyprland
@@ -1426,12 +1583,13 @@ fn run_screencast_loop(
     let has_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
     if !has_ei {
         match connect_wayland_input(
-            u32::from(stream_w),
-            u32::from(stream_h),
+            u32::from(width),
+            u32::from(height),
             u32::from(width),
             u32::from(height),
             stream_pos,
             monitor_index,
+            monitor_name.as_deref(),
         ) {
             Ok(wi) => {
                 *lock_wayland_input(wayland_input) = Some(wi);
@@ -1441,7 +1599,7 @@ fn run_screencast_loop(
         }
     }
 
-    let result = capture_pw_frames(node_id, stream_w, stream_h, pw_fd, active, stop, outbox);
+    let result = capture_pw_frames(node_id, width, height, max_width, pw_fd, active, stop, outbox);
 
     *lock_wayland_input(wayland_input) = None;
     if installed_ei {
@@ -1451,55 +1609,40 @@ fn run_screencast_loop(
     result
 }
 
-/// Fit `(native_w, native_h)` inside `(max_w, max_h)` while preserving aspect
-/// ratio and rounding to even pixel dimensions (>= 2).
-pub fn scaled_dimensions(native_w: u16, native_h: u16, max_w: u16, max_h: u16) -> (u16, u16) {
-    let nw = native_w.max(2);
-    let nh = native_h.max(2);
-    let mw = max_w.max(2);
-    let mh = max_h.max(2);
-    if nw <= mw && nh <= mh {
-        return ((nw & !1).max(2), (nh & !1).max(2));
-    }
-    let scale_w = f64::from(mw) / f64::from(nw);
-    let scale_h = f64::from(mh) / f64::from(nh);
-    let scale = scale_w.min(scale_h);
-    let sw = ((f64::from(nw) * scale).round() as u16).clamp(2, mw);
-    let sh = ((f64::from(nh) * scale).round() as u16).clamp(2, mh);
-    ((sw & !1).max(2), (sh & !1).max(2))
-}
+/// Encode an RGBA patch (`rw x rh`) as pure-Rust JPEG (`quality = 60`), scaling
+/// down to `max_jpeg_width` (preserving aspect ratio) when wider.
+pub fn encode_rgba_patch_jpeg(
+    rgba: &[u8],
+    rw: u16,
+    rh: u16,
+    max_jpeg_width: u16,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+    use image::{ImageBuffer, ImageEncoder, Rgba};
 
-fn has_gst_jpegenc() -> bool {
-    Command::new("gst-inspect-1.0")
-        .arg("jpegenc")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-/// Extract the next complete JPEG frame (`0xFF 0xD8` ..= `0xFF 0xD9`) from `buf`,
-/// draining consumed bytes and leaving any trailing partial frame in `buf`.
-pub fn extract_next_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let soi = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
-    if soi > 0 {
-        buf.drain(..soi);
-    }
-    let eoi_rel = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
-    let end = 2 + eoi_rel + 2;
-    let frame = buf[..end].to_vec();
-    buf.drain(..end);
-    Some(frame)
-}
-
-enum LatestPayload {
-    Jpeg(Vec<u8>),
-    Rgba(Vec<u8>),
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(u32::from(rw), u32::from(rh), rgba.to_vec())?;
+    let rgb = if rw > max_jpeg_width && max_jpeg_width >= 2 {
+        let target_w = u32::from(max_jpeg_width);
+        let target_h = ((u64::from(rh) * u64::from(target_w)) / u64::from(rw.max(1)))
+            .max(2) as u32;
+        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Triangle);
+        image::DynamicImage::ImageRgba8(resized).to_rgb8()
+    } else {
+        image::DynamicImage::ImageRgba8(img).to_rgb8()
+    };
+    let mut out = Vec::with_capacity(32 * 1024);
+    let encoder = JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
 }
 
 struct LatestFrameState {
-    frame: Option<LatestPayload>,
+    frame: Option<Vec<u8>>,
     closed: bool,
 }
 
@@ -1507,23 +1650,21 @@ fn capture_pw_frames(
     node_id: u32,
     width: u16,
     height: u16,
+    max_width: u16,
     pw_fd: OwnedFd,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     outbox: &Outbox,
 ) -> Result<(), String> {
-    let use_jpeg = has_gst_jpegenc();
     log!(
-        "starting PipeWire Wayland desktop capture: node={node_id} ({width}x{height}, 30fps, codec={})",
-        if use_jpeg { "jpeg" } else { "rgba-dirty-lz4" }
+        "starting PipeWire Wayland desktop capture: node={node_id} ({width}x{height}, 24fps, zero-idle + adaptive JPEG)"
     );
 
     let raw_pw_fd = pw_fd.as_raw_fd();
     let mut cmd = Command::new("gst-launch-1.0");
-    let caps_fps = "video/x-raw,framerate=30/1";
-    let caps_scale = format!("video/x-raw,width={width},height={height}");
+    let caps_fps = "video/x-raw,framerate=24/1";
     let caps_rgba = format!("video/x-raw,format=RGBA,width={width},height={height}");
-    let mut args = vec![
+    let args = vec![
         "-q".to_owned(),
         "pipewiresrc".to_owned(),
         "fd=3".to_owned(),
@@ -1535,19 +1676,13 @@ fn capture_pw_frames(
         "!".to_owned(),
         caps_fps.to_owned(),
         "!".to_owned(),
-        "videoscale".to_owned(),
-        "!".to_owned(),
-        caps_scale,
-        "!".to_owned(),
         "videoconvert".to_owned(),
         "!".to_owned(),
+        caps_rgba,
+        "!".to_owned(),
+        "fdsink".to_owned(),
+        "fd=1".to_owned(),
     ];
-    if use_jpeg {
-        args.extend(["jpegenc".to_owned(), "quality=75".to_owned(), "!".to_owned()]);
-    } else {
-        args.extend([caps_rgba, "!".to_owned()]);
-    }
-    args.extend(["fdsink".to_owned(), "fd=1".to_owned()]);
 
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -1609,50 +1744,19 @@ fn capture_pw_frames(
     let reader_handle = thread::Builder::new()
         .name("pane-gst-reader".into())
         .spawn(move || {
-            if use_jpeg {
-                let mut stream_buf = Vec::with_capacity(256 * 1024);
-                let mut chunk = [0u8; 64 * 1024];
-                while !stop_reader.load(Ordering::Relaxed) {
-                    match stdout.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            stream_buf.extend_from_slice(&chunk[..n]);
-                            let mut latest = None;
-                            while let Some(jpeg) = extract_next_jpeg(&mut stream_buf) {
-                                latest = Some(jpeg);
-                            }
-                            if let Some(jpeg) = latest
-                                && active_reader.load(Ordering::Relaxed)
-                            {
-                                let (lock, cvar) = &*slot_reader;
-                                if let Ok(mut st) = lock.lock() {
-                                    st.frame = Some(LatestPayload::Jpeg(jpeg));
-                                    cvar.notify_one();
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => {
-                            log!("PipeWire gst JPEG stream ended: {e}");
-                            break;
-                        }
-                    }
+            let mut cur_frame = vec![0u8; frame_bytes];
+            while !stop_reader.load(Ordering::Relaxed) {
+                if let Err(e) = read_exact_or_eof(&mut stdout, &mut cur_frame) {
+                    log!("PipeWire gst stream ended: {e}");
+                    break;
                 }
-            } else {
-                let mut cur_frame = vec![0u8; frame_bytes];
-                while !stop_reader.load(Ordering::Relaxed) {
-                    if let Err(e) = read_exact_or_eof(&mut stdout, &mut cur_frame) {
-                        log!("PipeWire gst stream ended: {e}");
-                        break;
-                    }
-                    if !active_reader.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let (lock, cvar) = &*slot_reader;
-                    if let Ok(mut st) = lock.lock() {
-                        st.frame = Some(LatestPayload::Rgba(cur_frame.clone()));
-                        cvar.notify_one();
-                    }
+                if !active_reader.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let (lock, cvar) = &*slot_reader;
+                if let Ok(mut st) = lock.lock() {
+                    st.frame = Some(cur_frame.clone());
+                    cvar.notify_one();
                 }
             }
             let (lock, cvar) = &*slot_reader;
@@ -1665,9 +1769,10 @@ fn capture_pw_frames(
 
     let mut prev_frame = vec![0u8; frame_bytes];
     let mut have_first = false;
+    let total_area = (width as usize) * (height as usize);
 
     'outer: loop {
-        let payload = {
+        let cur_frame = {
             let (lock, cvar) = &*slot;
             let Ok(mut st) = lock.lock() else { break 'outer };
             while st.frame.is_none() && !st.closed && !stop.load(Ordering::Relaxed) {
@@ -1686,51 +1791,68 @@ fn capture_pw_frames(
             }
         };
 
-        match payload {
-            LatestPayload::Jpeg(jpeg) => {
-                if !outbox.send_latest_desktop(HostMsg::GuiFrameJpeg {
+        if !have_first {
+            let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, max_width, 60) {
+                outbox.send_bulk(HostMsg::GuiFrameJpeg {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
+                    x: 0,
+                    y: 0,
                     width,
                     height,
                     jpeg,
-                }) {
-                    break;
-                }
+                })
+            } else {
+                let rgba_lz4 = lz4_flex::compress_prepend_size(&cur_frame);
+                outbox.send_bulk(HostMsg::GuiWindowDamage {
+                    win_id: WAYLAND_DESKTOP_WIN_ID,
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    rgba_lz4,
+                })
+            };
+            if !sent_ok {
+                break;
             }
-            LatestPayload::Rgba(cur_frame) => {
-                if !have_first {
-                    let rgba_lz4 = lz4_flex::compress_prepend_size(&cur_frame);
-                    if !outbox.send_bulk(HostMsg::GuiWindowDamage {
-                        win_id: WAYLAND_DESKTOP_WIN_ID,
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                        rgba_lz4,
-                    }) {
-                        break;
-                    }
-                    prev_frame.copy_from_slice(&cur_frame);
-                    have_first = true;
-                } else if let Some((rx, ry, rw, rh)) =
-                    compute_rgba_diff_rect(&prev_frame, &cur_frame, width, height)
-                {
-                    let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
-                    let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
-                    if !outbox.send_bulk(HostMsg::GuiWindowDamage {
-                        win_id: WAYLAND_DESKTOP_WIN_ID,
-                        x: rx,
-                        y: ry,
-                        width: rw,
-                        height: rh,
-                        rgba_lz4,
-                    }) {
-                        break;
-                    }
-                    prev_frame.copy_from_slice(&cur_frame);
-                }
-            }
+            prev_frame.copy_from_slice(&cur_frame);
+            have_first = true;
+            continue;
         }
+
+        // Zero-idle: if zero pixels changed since `prev_frame`, drop immediately.
+        let Some((rx, ry, rw, rh)) = compute_rgba_diff_rect(&prev_frame, &cur_frame, width, height) else {
+            continue;
+        };
+
+        let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
+        let dirty_area = (rw as usize) * (rh as usize);
+        let sent_ok = if dirty_area.saturating_mul(100) > total_area.saturating_mul(35)
+            && let Some(jpeg) = encode_rgba_patch_jpeg(&patch, rw, rh, max_width, 60)
+        {
+            outbox.send_bulk(HostMsg::GuiFrameJpeg {
+                win_id: WAYLAND_DESKTOP_WIN_ID,
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+                jpeg,
+            })
+        } else {
+            let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
+            outbox.send_bulk(HostMsg::GuiWindowDamage {
+                win_id: WAYLAND_DESKTOP_WIN_ID,
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+                rgba_lz4,
+            })
+        };
+        if !sent_ok {
+            break;
+        }
+        prev_frame.copy_from_slice(&cur_frame);
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -2077,10 +2199,25 @@ pub fn keysym_to_evdev(ks: u32) -> Option<(u32, bool)> {
     Some(pair)
 }
 
-/// Query available monitors via `xrandr --query`.  Returns connected outputs
-/// sorted left-to-right (then top-to-bottom), each with an index matching its
-/// position in the returned Vec.
+/// Query available monitors via `hyprctl monitors -j` (Hyprland) or `xrandr --query`.
 pub fn list_monitors() -> Vec<pane_proto::msg::MonitorInfo> {
+    let hypr = query_hyprctl_monitors();
+    if !hypr.is_empty() {
+        let mut sorted: Vec<HyprMonitor> = hypr;
+        sorted.sort_by_key(|m| (m.x, m.y));
+        return sorted
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| pane_proto::msg::MonitorInfo {
+                index: i as u32,
+                name: m.name,
+                width: m.width,
+                height: m.height,
+                is_primary: m.focused,
+            })
+            .collect();
+    }
+
     let output = match Command::new("xrandr")
         .args(&["--query"])
         .output()
@@ -2243,11 +2380,11 @@ mod tests {
         ];
 
         // Unique size match selects middle 2560x1440 monitor.
-        let mid_idx = select_target_output(&outputs, 2560, 1440, None, None);
+        let mid_idx = select_target_output(&outputs, 2560, 1440, None, None, None, &[]);
         assert_eq!(mid_idx, Some(1));
 
         // Stream position disambiguates identical 1920x1080 monitors.
-        let right_idx = select_target_output(&outputs, 1920, 1080, Some((2560, 0)), None);
+        let right_idx = select_target_output(&outputs, 1920, 1080, Some((2560, 0)), None, None, &[]);
         assert_eq!(right_idx, Some(2));
 
         // Scoped virtual pointer maps 1:1 to monitor dimensions.
@@ -2268,17 +2405,24 @@ mod tests {
     }
 
     #[test]
-    fn downscales_preserving_aspect_and_extracts_jpegs() {
-        assert_eq!(scaled_dimensions(1920, 1080, 1280, 720), (1280, 720));
-        assert_eq!(scaled_dimensions(2560, 1440, 1280, 720), (1280, 720));
-        assert_eq!(scaled_dimensions(1680, 1050, 1280, 720), (1152, 720));
-        assert_eq!(scaled_dimensions(1024, 600, 1280, 720), (1024, 600));
+    fn prefers_edp_and_matches_hyprctl_when_same_resolution() {
+        let hypr_json = r#"[{"id":0,"name":"eDP-1","width":1920,"height":1080,"x":0,"y":0,"focused":false},{"id":1,"name":"HDMI-A-1","width":1920,"height":1080,"x":1920,"y":0,"focused":true}]"#;
+        let hypr = parse_hyprctl_monitors_json(hypr_json);
+        assert_eq!(hypr.len(), 2);
+        assert_eq!(hypr[0].name, "eDP-1");
+        assert_eq!(hypr[1].name, "HDMI-A-1");
 
-        let mut buf = vec![0x00, 0x11, 0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0xCC];
-        assert_eq!(extract_next_jpeg(&mut buf), Some(vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]));
-        assert_eq!(extract_next_jpeg(&mut buf), None);
-        buf.extend_from_slice(&[0xFF, 0xD9]);
-        assert_eq!(extract_next_jpeg(&mut buf), Some(vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9]));
-        assert!(buf.is_empty());
+        let outputs = vec![
+            OutputGeometry { x: 1920, y: 0, w: 1920, h: 1080, mode_w: 1920, mode_h: 1080, name: Some("HDMI-A-1".into()) },
+            OutputGeometry { x: 0, y: 0, w: 1920, h: 1080, mode_w: 1920, mode_h: 1080, name: Some("eDP-1".into()) },
+        ];
+        // Without position or hyprctl, prefer internal eDP-1 over HDMI-A-1.
+        assert_eq!(select_target_output(&outputs, 1920, 1080, None, None, None, &[]), Some(1));
+        // Explicit preferred_name selects HDMI-A-1.
+        assert_eq!(select_target_output(&outputs, 1920, 1080, None, None, Some("HDMI-A-1"), &[]), Some(0));
+        // Pure-Rust JPEG encoding produces valid JPEG bytes.
+        let rgba = vec![128u8; 64 * 64 * 4];
+        let jpeg = encode_rgba_patch_jpeg(&rgba, 64, 64, 1280, 60).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
     }
 }
