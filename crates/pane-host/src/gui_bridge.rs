@@ -31,7 +31,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::outbox::Outbox;
 use crate::wayland_bridge::{
-    self, EiInjector, SharedEi, WAYLAND_DESKTOP_WIN_ID, WaylandDesktopStream, lock_ei, new_shared_ei,
+    self, EiInjector, SharedEi, SharedWaylandInput, WAYLAND_DESKTOP_WIN_ID, WaylandDesktopStream,
+    WaylandVirtualInput, lock_ei, lock_wayland_input, new_shared_ei, new_shared_wayland_input,
 };
 
 const FALLBACK_DISPLAY: &str = ":99";
@@ -168,6 +169,9 @@ struct X11State {
     /// KDE) or by the screencast thread (combined RemoteDesktop portal on
     /// GNOME) when a Live Desktop stream is established.
     ei: SharedEi,
+    /// Native wlroots/Hyprland virtual pointer + keyboard, filled by the
+    /// screencast thread when no EIS injector is available (ScreenCast-only).
+    wayland_input: SharedWaylandInput,
     wayland_stream: Option<WaylandDesktopStream>,
 }
 
@@ -448,6 +452,7 @@ fn init_x11() -> Result<X11State, String> {
     // combined RemoteDesktop portal connection is established later by the
     // Live Desktop stream thread; XTEST remains the last-resort fallback.
     let ei = new_shared_ei();
+    let wayland_input = new_shared_wayland_input();
     if xvfb.is_none() && wayland_bridge::has_wayland_session() {
         match EiInjector::connect_kwin() {
             Ok(inj) => *lock_ei(&ei) = Some(inj),
@@ -471,6 +476,7 @@ fn init_x11() -> Result<X11State, String> {
         shift_held: false,
         focused_win: None,
         ei,
+        wayland_input,
         wayland_stream: None,
     })
 }
@@ -576,7 +582,7 @@ impl X11State {
                     old.stop();
                 }
                 self.wayland_stream =
-                    Some(wayland_bridge::spawn_desktop_stream(req_id, outbox.clone(), self.ei.clone(), monitor_index));
+                    Some(wayland_bridge::spawn_desktop_stream(req_id, outbox.clone(), self.ei.clone(), self.wayland_input.clone(), monitor_index));
                 if adopted > 0 {
                     log!("adopted {adopted} Xwayland window(s) alongside Wayland desktop stream");
                 }
@@ -934,11 +940,29 @@ impl X11State {
         }
     }
 
+    /// Run `f` against the native Wayland virtual input when connected and alive.
+    /// Returns `true` when the event was consumed (skip XTEST).
+    fn inject_wayland<F: FnOnce(&WaylandVirtualInput)>(&self, f: F) -> bool {
+        let guard = lock_wayland_input(&self.wayland_input);
+        match guard.as_ref() {
+            Some(wi) if wi.is_alive() => {
+                f(wi);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_mouse_move(&mut self, win_id: Window, x: i16, y: i16) {
         let Some((rx, ry)) = self.to_root_coords(win_id, x, y) else {
             return;
         };
         if self.inject(|ei| ei.mouse_move(f32::from(rx), f32::from(ry))) {
+            return;
+        }
+        if win_id == WAYLAND_DESKTOP_WIN_ID
+            && self.inject_wayland(|wi| wi.mouse_move(f32::from(rx), f32::from(ry)))
+        {
             return;
         }
         let _ = xtest::fake_input(&self.conn, xproto::MOTION_NOTIFY_EVENT, 0, 0, self.root, rx, ry, 0);
@@ -958,6 +982,11 @@ impl X11State {
         }) {
             return;
         }
+        if win_id == WAYLAND_DESKTOP_WIN_ID
+            && self.inject_wayland(|wi| wi.mouse_button(button, pressed, f32::from(rx), f32::from(ry)))
+        {
+            return;
+        }
         let _ = xtest::fake_input(&self.conn, xproto::MOTION_NOTIFY_EVENT, 0, 0, self.root, rx, ry, 0);
         let ev_type = if pressed { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT };
         let _ = xtest::fake_input(&self.conn, ev_type, button, 0, self.root, rx, ry, 0);
@@ -972,6 +1001,11 @@ impl X11State {
             return;
         }
         if self.inject(|ei| ei.scroll(delta_y, f32::from(rx), f32::from(ry))) {
+            return;
+        }
+        if win_id == WAYLAND_DESKTOP_WIN_ID
+            && self.inject_wayland(|wi| wi.scroll(delta_y, f32::from(rx), f32::from(ry)))
+        {
             return;
         }
         let button: u8 = if delta_y > 0 { 4 } else { 5 };
@@ -995,6 +1029,9 @@ impl X11State {
             let _ = self.conn.flush();
             ei.key(keysym, pressed);
         }) {
+            return;
+        }
+        if win_id == WAYLAND_DESKTOP_WIN_ID && self.inject_wayland(|wi| wi.key(keysym, pressed)) {
             return;
         }
         if keysym == XK_SHIFT_L || keysym == XK_SHIFT_R {

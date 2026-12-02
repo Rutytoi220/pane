@@ -50,6 +50,7 @@ enum WinKey {
 enum ConnectAction {
     ResetHostKey,
     InstallKey,
+    TailscaleRetry,
     Retry,
 }
 
@@ -906,6 +907,25 @@ impl PaneApp {
                                     action = Some(ConnectAction::InstallKey);
                                 }
                             }
+                            ConnectError::TailscaleAuth { target, url } => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Tailscale SSH for {target} needs browser authentication."
+                                    ))
+                                    .color(theme::ACCENT_AMBER),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(url)
+                                        .monospace()
+                                        .small()
+                                        .color(theme::ACCENT_CYAN),
+                                );
+                                ui.add_space(10.0);
+                                if ui.button("Copy Auth URL & Retry").clicked() {
+                                    action = Some(ConnectAction::TailscaleRetry);
+                                }
+                            }
                             ConnectError::Other(m) => {
                                 ui.label(RichText::new(m).monospace().color(theme::TEXT_PRIMARY));
                                 ui.add_space(10.0);
@@ -938,6 +958,13 @@ impl PaneApp {
                         self.password_input = pw; // keep for retry
                     }
                 }
+            }
+            Some(ConnectAction::TailscaleRetry) => {
+                if let ConnectError::TailscaleAuth { url, .. } = &err {
+                    ctx.copy_text(url.clone());
+                    self.notify("Auth URL copied to clipboard".into(), theme::ACCENT_CYAN);
+                }
+                self.try_connect(ctx);
             }
             Some(ConnectAction::Retry) => self.try_connect(ctx),
             None => {}
