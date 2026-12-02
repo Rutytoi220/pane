@@ -49,8 +49,7 @@ enum Cmd {
     Launch { req_id: u64, command: String },
     AttachDesktop { req_id: u64, monitor_index: Option<u32>, monitor_name: Option<String> },
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
-    SetTargetMonitor { monitor_name: Option<String> },
-    SetPointerMonitor(String),
+    SetActiveMonitor(String),
     MouseMove { win_id: u32, x: i16, y: i16 },
     MouseButton { win_id: u32, button: u8, pressed: bool, x: i16, y: i16 },
     Scroll { win_id: u32, delta_y: i16, x: i16, y: i16 },
@@ -87,12 +86,8 @@ impl GuiBridge {
         let _ = self.tx.send(Cmd::ResizeDesktopView { win_id, width, height });
     }
 
-    pub fn set_target_monitor(&self, monitor_name: Option<String>) {
-        let _ = self.tx.send(Cmd::SetTargetMonitor { monitor_name });
-    }
-
-    pub fn set_pointer_monitor(&self, name: String) {
-        let _ = self.tx.send(Cmd::SetPointerMonitor(name));
+    pub fn set_active_monitor(&self, name: String) {
+        let _ = self.tx.send(Cmd::SetActiveMonitor(name));
     }
 
     pub fn mouse_move(&self, win_id: u32, x: i16, y: i16) {
@@ -266,27 +261,14 @@ fn bridge_loop(
                         log!("desktop view hint for 0x{win_id:x}: {width}x{height} (native {}x{})", tw.width, tw.height);
                     }
                 }
-                Ok(Cmd::SetTargetMonitor { monitor_name }) => {
-                    if let Some(st) = x11.as_ref() {
-                        match wayland_bridge::retarget_wayland_input(
-                            &st.wayland_input,
-                            &st.wayland_meta,
-                            monitor_name.as_deref(),
-                        ) {
-                            Ok((monitors, active_name)) => {
-                                outbox.send(HostMsg::PointerMonitors {
-                                    monitors,
-                                    active: active_name.clone(),
-                                });
-                                outbox.send(HostMsg::TargetMonitorChanged { monitor_name: active_name });
-                            }
-                            Err(e) => log!("retarget virtual pointer failed: {e}"),
-                        }
-                    }
-                }
-                Ok(Cmd::SetPointerMonitor(name)) => {
+                Ok(Cmd::SetActiveMonitor(name)) => {
                     wayland_bridge::save_pointer_monitor(&name);
                     if let Some(st) = x11.as_ref() {
+                        if let Ok(mut guard) = st.wayland_meta.lock()
+                            && let Some(meta) = guard.as_mut()
+                        {
+                            meta.requested_monitor = Some(name.clone());
+                        }
                         match wayland_bridge::retarget_wayland_input(
                             &st.wayland_input,
                             &st.wayland_meta,
@@ -299,7 +281,7 @@ fn bridge_loop(
                                 });
                                 outbox.send(HostMsg::TargetMonitorChanged { monitor_name: active_name });
                             }
-                            Err(e) => log!("set pointer monitor failed: {e}"),
+                            Err(e) => log!("set active monitor failed: {e}"),
                         }
                     }
                 }
