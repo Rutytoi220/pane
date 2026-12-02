@@ -13,7 +13,7 @@
 //! 100% pure-Rust D-Bus (`zbus`) + `libei` (`reis`) with zero C library linkage,
 //! preserving static `x86_64-unknown-linux-musl` builds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use pane_proto::HostMsg;
@@ -90,18 +90,93 @@ pub fn new_shared_wayland_input() -> SharedWaylandInput {
     Arc::new(Mutex::new(None))
 }
 
-/// Shared credit-based flow-control tracker for in-flight desktop frames.
+/// Shared metadata about the active Wayland ScreenCast stream so
+/// `SetTargetMonitor` can re-scope `zwlr_virtual_pointer_v1` at runtime.
+#[derive(Clone)]
+pub struct WaylandStreamMeta {
+    pub stream_w: u32,
+    pub stream_h: u32,
+    pub native_w: u32,
+    pub native_h: u32,
+    pub stream_pos: Option<(i32, i32)>,
+    pub monitor_index: Option<u32>,
+    pub pw_output_name: Option<String>,
+}
+
+pub type SharedWaylandStreamMeta = Arc<Mutex<Option<WaylandStreamMeta>>>;
+
+pub fn new_shared_stream_meta() -> SharedWaylandStreamMeta {
+    Arc::new(Mutex::new(None))
+}
+
+/// Re-bind `WaylandVirtualInput` to a manually selected monitor name (`None` = Auto).
+pub fn retarget_wayland_input(
+    wayland_input: &SharedWaylandInput,
+    meta: &SharedWaylandStreamMeta,
+    monitor_name: Option<&str>,
+) -> Result<Option<String>, String> {
+    let m = meta
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or_else(|| "no active Wayland desktop stream".to_owned())?;
+    let (wi, active_name) = connect_wayland_input(
+        m.stream_w,
+        m.stream_h,
+        m.native_w,
+        m.native_h,
+        m.stream_pos,
+        m.monitor_index,
+        monitor_name.or(m.pw_output_name.as_deref()),
+    )?;
+    *lock_wayland_input(wayland_input) = Some(wi);
+    log!("retargeted Wayland virtual pointer to {:?}", active_name);
+    Ok(active_name)
+}
+
+/// Shared credit-based flow-control & live RTT tracker for desktop frames.
 pub type SharedFrameAck = Arc<FrameAckTracker>;
 
 pub struct FrameAckTracker {
     last_acked: AtomicU64,
+    sent_times: Mutex<VecDeque<(u64, Instant)>>,
+    srtt_ms: Mutex<Option<f64>>,
     lock: Mutex<()>,
     cvar: Condvar,
 }
 
 impl FrameAckTracker {
+    pub fn record_sent(&self, frame_id: u64) {
+        if let Ok(mut q) = self.sent_times.lock() {
+            if q.len() >= 16 {
+                q.pop_front();
+            }
+            q.push_back((frame_id, Instant::now()));
+        }
+    }
+
     pub fn ack(&self, frame_id: u64) {
         self.last_acked.fetch_max(frame_id, Ordering::Release);
+        let sample_ms = self.sent_times.lock().ok().and_then(|mut q| {
+            let pos = q.iter().position(|(id, _)| *id == frame_id)?;
+            let (_, t_sent) = q.remove(pos)?;
+            while let Some((id, _)) = q.front() {
+                if *id < frame_id {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            Some(t_sent.elapsed().as_secs_f64() * 1000.0)
+        });
+        if let Some(sample) = sample_ms
+            && let Ok(mut srtt) = self.srtt_ms.lock()
+        {
+            *srtt = Some(match *srtt {
+                Some(prev) => prev * 0.75 + sample * 0.25,
+                None => sample,
+            });
+        }
         if let Ok(_g) = self.lock.lock() {
             self.cvar.notify_all();
         }
@@ -111,6 +186,10 @@ impl FrameAckTracker {
         self.last_acked.load(Ordering::Acquire)
     }
 
+    pub fn srtt_ms(&self) -> f64 {
+        self.srtt_ms.lock().ok().and_then(|g| *g).unwrap_or(40.0)
+    }
+
     /// Block until `next_frame_id - last_acked < max_in_flight` or `stop` is set.
     pub fn wait_for_credit(&self, next_frame_id: u64, max_in_flight: u64, stop: &AtomicBool) -> bool {
         let Ok(mut guard) = self.lock.lock() else { return false };
@@ -118,7 +197,7 @@ impl FrameAckTracker {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let res = self.cvar.wait_timeout(guard, std::time::Duration::from_millis(100));
+            let res = self.cvar.wait_timeout(guard, Duration::from_millis(100));
             guard = match res {
                 Ok((g, _)) => g,
                 Err(_) => return false,
@@ -132,6 +211,8 @@ impl FrameAckTracker {
 pub fn new_frame_ack() -> SharedFrameAck {
     Arc::new(FrameAckTracker {
         last_acked: AtomicU64::new(0),
+        sent_times: Mutex::new(VecDeque::with_capacity(8)),
+        srtt_ms: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
     })
@@ -542,6 +623,39 @@ pub fn parse_hyprctl_monitors_json(json: &str) -> Vec<HyprMonitor> {
     out
 }
 
+fn query_pipewire_node_output(node_id: u32, hypr_monitors: &[HyprMonitor]) -> Option<String> {
+    let id_str = node_id.to_string();
+    for (bin, args) in [("wpctl", ["inspect", id_str.as_str()]), ("pw-dump", [id_str.as_str(), ""])] {
+        let mut cmd = Command::new(bin);
+        cmd.arg(args[0]);
+        if !args[1].is_empty() {
+            cmd.arg(args[1]);
+        }
+        if let Ok(out) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for hm in hypr_monitors {
+                if text.contains(&hm.name) {
+                    return Some(hm.name.clone());
+                }
+            }
+            for prefix in ["eDP-", "HDMI-A-", "DP-"] {
+                if let Some(pos) = text.find(prefix) {
+                    let token: String = text[pos..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    if !token.is_empty() {
+                        return Some(token);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn query_hyprctl_monitors() -> Vec<HyprMonitor> {
     let Ok(out) = Command::new("hyprctl")
         .args(["monitors", "-j"])
@@ -742,7 +856,7 @@ fn connect_wayland_input(
     stream_pos: Option<(i32, i32)>,
     monitor_index: Option<u32>,
     monitor_name: Option<&str>,
-) -> Result<WaylandVirtualInput, String> {
+) -> Result<(WaylandVirtualInput, Option<String>), String> {
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -773,6 +887,9 @@ fn connect_wayland_input(
     }
 
     if !state.outputs.is_empty() {
+        // Two roundtrips ensure `wl_output` and `zxdg_output_v1` `name` +
+        // `logical_position` events arrive before `select_target_output()` runs.
+        let _ = event_queue.roundtrip(&mut state);
         let _ = event_queue.roundtrip(&mut state);
     }
 
@@ -787,6 +904,7 @@ fn connect_wayland_input(
         monitor_name,
         &hypr_monitors,
     );
+    let active_name = target_idx.and_then(|idx| geoms[idx].name.clone());
 
     let (pointer, mapping) = if vp_mgr.version() >= 2
         && let Some(idx) = target_idx
@@ -818,16 +936,19 @@ fn connect_wayland_input(
     conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
     drop(fd);
 
-    Ok(WaylandVirtualInput {
-        conn,
-        pointer,
-        keyboard,
-        width: stream_w,
-        height: stream_h,
-        mapping,
-        mods_depressed: AtomicU32::new(0),
-        dead: AtomicBool::new(false),
-    })
+    Ok((
+        WaylandVirtualInput {
+            conn,
+            pointer,
+            keyboard,
+            width: stream_w,
+            height: stream_h,
+            mapping,
+            mods_depressed: AtomicU32::new(0),
+            dead: AtomicBool::new(false),
+        },
+        active_name,
+    ))
 }
 
 /// Write the keymap into a memfd and return it (rewound to offset 0) plus its size.
@@ -1522,6 +1643,7 @@ pub fn spawn_desktop_stream(
     outbox: Outbox,
     ei: SharedEi,
     wayland_input: SharedWaylandInput,
+    wayland_meta: SharedWaylandStreamMeta,
     monitor_index: Option<u32>,
     monitor_name: Option<String>,
     max_width: u16,
@@ -1543,6 +1665,7 @@ pub fn spawn_desktop_stream(
                 &outbox,
                 &ei,
                 &wayland_input,
+                &wayland_meta,
                 monitor_index,
                 monitor_name,
                 max_width,
@@ -1552,6 +1675,7 @@ pub fn spawn_desktop_stream(
                 log!("wayland desktop stream stopped: {msg}");
                 outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
             }
+            *wayland_meta.lock().unwrap_or_else(|p| p.into_inner()) = None;
             outbox.send(HostMsg::GuiWindowClosed { win_id: WAYLAND_DESKTOP_WIN_ID });
         })
         .expect("spawn wayland screencast");
@@ -1581,6 +1705,7 @@ fn run_screencast_loop(
     outbox: &Outbox,
     ei: &SharedEi,
     wayland_input: &SharedWaylandInput,
+    wayland_meta: &SharedWaylandStreamMeta,
     monitor_index: Option<u32>,
     monitor_name: Option<String>,
     max_width: u16,
@@ -1632,6 +1757,18 @@ fn run_screencast_loop(
     // virtual pointer + keyboard so input still works without /dev/uinput.
     let has_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
     if !has_ei {
+        let hypr_monitors = query_hyprctl_monitors();
+        let pw_output_name = query_pipewire_node_output(node_id, &hypr_monitors);
+        *wayland_meta.lock().unwrap_or_else(|p| p.into_inner()) = Some(WaylandStreamMeta {
+            stream_w: u32::from(width),
+            stream_h: u32::from(height),
+            native_w: u32::from(width),
+            native_h: u32::from(height),
+            stream_pos,
+            monitor_index,
+            pw_output_name: pw_output_name.clone(),
+        });
+        let preferred = monitor_name.as_deref().or(pw_output_name.as_deref());
         match connect_wayland_input(
             u32::from(width),
             u32::from(height),
@@ -1639,10 +1776,11 @@ fn run_screencast_loop(
             u32::from(height),
             stream_pos,
             monitor_index,
-            monitor_name.as_deref(),
+            preferred,
         ) {
-            Ok(wi) => {
+            Ok((wi, active_name)) => {
                 *lock_wayland_input(wayland_input) = Some(wi);
+                outbox.send(HostMsg::TargetMonitorChanged { monitor_name: active_name });
                 log!("connected native Wayland virtual pointer + keyboard (wlroots/Hyprland)");
             }
             Err(e) => log!("native Wayland virtual input unavailable: {e}"),
@@ -1659,8 +1797,56 @@ fn run_screencast_loop(
     result
 }
 
-/// Encode an RGBA patch (`rw x rh`) as pure-Rust JPEG (`quality = 55`), scaling
-/// down to `max_jpeg_width` (preserving aspect ratio) with `FilterType::Nearest` when wider.
+/// Adaptive encoding choice based on live smoothed RTT (`srtt_ms`) and dirty area %.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptivePatchMode {
+    Lz4,
+    Jpeg { max_jpeg_width: u16, quality: u8, needs_settle: bool },
+}
+
+pub fn adaptive_encoding_params(
+    srtt_ms: f64,
+    dirty_pct: usize,
+    native_w: u16,
+    max_width: u16,
+) -> AdaptivePatchMode {
+    if srtt_ms < 120.0 {
+        if dirty_pct < 25 {
+            AdaptivePatchMode::Lz4
+        } else {
+            AdaptivePatchMode::Jpeg {
+                max_jpeg_width: native_w,
+                quality: 85,
+                needs_settle: false,
+            }
+        }
+    } else if srtt_ms < 220.0 {
+        if dirty_pct < 60 {
+            AdaptivePatchMode::Jpeg {
+                max_jpeg_width: native_w,
+                quality: 75,
+                needs_settle: true,
+            }
+        } else {
+            AdaptivePatchMode::Jpeg {
+                max_jpeg_width: native_w.min(1600),
+                quality: 72,
+                needs_settle: true,
+            }
+        }
+    } else if dirty_pct < 35 {
+        AdaptivePatchMode::Lz4
+    } else {
+        AdaptivePatchMode::Jpeg {
+            max_jpeg_width: native_w.min(max_width.min(1280)),
+            quality: 58,
+            needs_settle: true,
+        }
+    }
+}
+
+/// Encode an RGBA patch (`rw x rh`) as pure-Rust JPEG, scaling down to
+/// `max_jpeg_width` (preserving aspect ratio) with `FilterType::Triangle` when wider.
 pub fn encode_rgba_patch_jpeg(
     rgba: &[u8],
     rw: u16,
@@ -1678,7 +1864,7 @@ pub fn encode_rgba_patch_jpeg(
         let target_w = u32::from(max_jpeg_width);
         let target_h = ((u64::from(rh) * u64::from(target_w)) / u64::from(rw.max(1)))
             .max(2) as u32;
-        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Nearest);
+        let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Triangle);
         image::DynamicImage::ImageRgba8(resized).to_rgb8()
     } else {
         image::DynamicImage::ImageRgba8(img).to_rgb8()
@@ -1834,6 +2020,7 @@ fn capture_pw_frames(
     let mut have_first = false;
     let total_area = (width as usize) * (height as usize);
     let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
+    let mut pending_settle_at: Option<Instant> = None;
 
     'outer: loop {
         // Pause sender when >= MAX_IN_FLIGHT_FRAMES are unacknowledged so OS TCP
@@ -1842,28 +2029,70 @@ fn capture_pw_frames(
             break 'outer;
         }
 
-        let cur_frame = {
+        let mut send_settle = false;
+        let maybe_frame = {
             let (lock, cvar) = &*slot;
             let Ok(mut st) = lock.lock() else { break 'outer };
             while st.frame.is_none() && !st.closed && !stop.load(Ordering::Relaxed) {
-                st = match cvar.wait(st) {
-                    Ok(g) => g,
-                    Err(_) => break 'outer,
-                };
+                if let Some(deadline) = pending_settle_at {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        send_settle = true;
+                        break;
+                    }
+                    st = match cvar.wait_timeout(st, deadline - now) {
+                        Ok((g, _)) => g,
+                        Err(_) => break 'outer,
+                    };
+                } else {
+                    st = match cvar.wait(st) {
+                        Ok(g) => g,
+                        Err(_) => break 'outer,
+                    };
+                }
             }
             if stop.load(Ordering::Relaxed) {
                 break 'outer;
             }
-            match st.frame.take() {
-                Some(p) => p,
-                None if st.closed => break 'outer,
-                None => continue 'outer,
+            if let Some(p) = st.frame.take() {
+                Some(p)
+            } else if send_settle {
+                None
+            } else if st.closed {
+                break 'outer;
+            } else {
+                continue 'outer;
             }
+        };
+
+        let Some(cur_frame) = maybe_frame else {
+            // 180ms post-motion settle: send one crisp full-res JPEG (q=88), then go idle.
+            pending_settle_at = None;
+            if have_first
+                && let Some(jpeg) = encode_rgba_patch_jpeg(&prev_frame, width, height, width, 88)
+            {
+                let fid = next_frame_id;
+                frame_ack.record_sent(fid);
+                if !outbox.send_bulk(HostMsg::GuiFrameJpeg {
+                    win_id: WAYLAND_DESKTOP_WIN_ID,
+                    frame_id: fid,
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    jpeg,
+                }) {
+                    break;
+                }
+                next_frame_id += 1;
+            }
+            continue;
         };
 
         if !have_first {
             let fid = next_frame_id;
-            let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, max_width, 55) {
+            frame_ack.record_sent(fid);
+            let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, width, 85) {
                 outbox.send_bulk(HostMsg::GuiFrameJpeg {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
                     frame_id: fid,
@@ -1891,6 +2120,7 @@ fn capture_pw_frames(
             next_frame_id += 1;
             prev_frame.copy_from_slice(&cur_frame);
             have_first = true;
+            pending_settle_at = None;
             if let Ok(mut st) = slot.0.lock() && st.spare.is_none() {
                 st.spare = Some(cur_frame);
             }
@@ -1907,30 +2137,56 @@ fn capture_pw_frames(
 
         let patch = extract_rgba_subrect(&cur_frame, width, rx, ry, rw, rh);
         let dirty_area = (rw as usize) * (rh as usize);
+        let dirty_pct = (dirty_area.saturating_mul(100)) / total_area.max(1);
+        let srtt = frame_ack.srtt_ms();
+        let mode = adaptive_encoding_params(srtt, dirty_pct, width, max_width);
         let fid = next_frame_id;
-        let sent_ok = if dirty_area.saturating_mul(100) > total_area.saturating_mul(35)
-            && let Some(jpeg) = encode_rgba_patch_jpeg(&patch, rw, rh, max_width, 55)
-        {
-            outbox.send_bulk(HostMsg::GuiFrameJpeg {
-                win_id: WAYLAND_DESKTOP_WIN_ID,
-                frame_id: fid,
-                x: rx,
-                y: ry,
-                width: rw,
-                height: rh,
-                jpeg,
-            })
-        } else {
-            let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
-            outbox.send_bulk(HostMsg::GuiWindowDamage {
-                win_id: WAYLAND_DESKTOP_WIN_ID,
-                frame_id: fid,
-                x: rx,
-                y: ry,
-                width: rw,
-                height: rh,
-                rgba_lz4,
-            })
+        frame_ack.record_sent(fid);
+
+        let sent_ok = match mode {
+            AdaptivePatchMode::Jpeg { max_jpeg_width, quality, needs_settle } => {
+                if let Some(jpeg) = encode_rgba_patch_jpeg(&patch, rw, rh, max_jpeg_width, quality) {
+                    if needs_settle || quality < 82 || rw > max_jpeg_width {
+                        pending_settle_at = Some(Instant::now() + Duration::from_millis(180));
+                    } else {
+                        pending_settle_at = None;
+                    }
+                    outbox.send_bulk(HostMsg::GuiFrameJpeg {
+                        win_id: WAYLAND_DESKTOP_WIN_ID,
+                        frame_id: fid,
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                        jpeg,
+                    })
+                } else {
+                    pending_settle_at = None;
+                    let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
+                    outbox.send_bulk(HostMsg::GuiWindowDamage {
+                        win_id: WAYLAND_DESKTOP_WIN_ID,
+                        frame_id: fid,
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                        rgba_lz4,
+                    })
+                }
+            }
+            AdaptivePatchMode::Lz4 => {
+                pending_settle_at = None;
+                let rgba_lz4 = lz4_flex::compress_prepend_size(&patch);
+                outbox.send_bulk(HostMsg::GuiWindowDamage {
+                    win_id: WAYLAND_DESKTOP_WIN_ID,
+                    frame_id: fid,
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                    rgba_lz4,
+                })
+            }
         };
         if !sent_ok {
             break;
@@ -2511,5 +2767,23 @@ mod tests {
         let rgba = vec![128u8; 64 * 64 * 4];
         let jpeg = encode_rgba_patch_jpeg(&rgba, 64, 64, 1280, 60).unwrap();
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+
+        // RTT-adaptive encoding thresholds.
+        assert_eq!(
+            adaptive_encoding_params(30.0, 10, 1920, 1280),
+            AdaptivePatchMode::Lz4
+        );
+        assert_eq!(
+            adaptive_encoding_params(30.0, 80, 1920, 1280),
+            AdaptivePatchMode::Jpeg { max_jpeg_width: 1920, quality: 85, needs_settle: false }
+        );
+        assert_eq!(
+            adaptive_encoding_params(150.0, 80, 1920, 1280),
+            AdaptivePatchMode::Jpeg { max_jpeg_width: 1600, quality: 72, needs_settle: true }
+        );
+        assert_eq!(
+            adaptive_encoding_params(300.0, 80, 1920, 1280),
+            AdaptivePatchMode::Jpeg { max_jpeg_width: 1280, quality: 58, needs_settle: true }
+        );
     }
 }

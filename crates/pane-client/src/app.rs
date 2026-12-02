@@ -130,6 +130,10 @@ pub struct PaneApp {
     preferred_monitor: Option<String>,
     /// Live Desktop settings overlay open state.
     desktop_settings_open: bool,
+    /// Manual pointer monitor override (`None` = Auto).
+    pointer_monitor_override: Option<String>,
+    /// Active target monitor reported by host (`None` = Auto/unknown).
+    active_pointer_monitor: Option<String>,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -203,6 +207,8 @@ impl PaneApp {
             show_network_stats,
             preferred_monitor,
             desktop_settings_open: false,
+            pointer_monitor_override: None,
+            active_pointer_monitor: None,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -718,7 +724,7 @@ impl PaneApp {
                                 &img.to_rgba8(),
                                 u32::from(width).max(1),
                                 u32::from(height).max(1),
-                                image::imageops::FilterType::Nearest,
+                                image::imageops::FilterType::Triangle,
                             )
                         };
                         let (sw, sh) = match self.stream_size {
@@ -766,6 +772,7 @@ impl PaneApp {
                     self.stream_size = None;
                     self.desktop_tex = None;
                     self.desktop_image_rect = None;
+                    self.active_pointer_monitor = None;
                 }
                 self.gui_windows.retain(|g| g.id != win_id);
                 self.window_layers.remove(&WinKey::GuiApp(win_id));
@@ -773,6 +780,10 @@ impl PaneApp {
                 if self.active_window == Some(WinKey::GuiApp(win_id)) {
                     self.active_window = None;
                 }
+            }
+            HostMsg::TargetMonitorChanged { monitor_name } => {
+                self.active_pointer_monitor = monitor_name;
+                ctx.request_repaint();
             }
             HostMsg::TelemetryUpdate { cpu_percent, mem_used_mb, load_avg, per_core, uptime_secs } => {
                 let total_mem = self.host.as_ref().map(|h| h.total_mem_mb).unwrap_or(1).max(1);
@@ -2366,13 +2377,36 @@ impl PaneApp {
                                 ui.separator();
                                 ui.checkbox(&mut self.show_network_stats, "Show Ping & Speed HUD");
                                 ui.checkbox(&mut self.right_alt_as_super, "RightAlt -> Super (KEY_LEFTMETA)");
+                                if !self.monitors.is_empty() {
+                                    let ptr_label = match (&self.pointer_monitor_override, &self.active_pointer_monitor) {
+                                        (None, Some(active)) => format!("Pointer Monitor: Auto ({active})"),
+                                        (None, None) => "Pointer Monitor: Auto".to_owned(),
+                                        (Some(ov), _) => format!("Pointer Monitor: {ov}"),
+                                    };
+                                    if ui.button(ptr_label).clicked() {
+                                        let next = match &self.pointer_monitor_override {
+                                            None => self.monitors.first().map(|m| m.name.clone()),
+                                            Some(cur) => {
+                                                let idx = self.monitors.iter().position(|m| m.name == *cur);
+                                                match idx {
+                                                    Some(i) if i + 1 < self.monitors.len() => {
+                                                        Some(self.monitors[i + 1].name.clone())
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                        };
+                                        self.pointer_monitor_override = next.clone();
+                                        self.send(ClientMsg::SetTargetMonitor { monitor_name: next });
+                                    }
+                                }
                                 if self.monitors.len() > 1 {
                                     let cur_name = self
                                         .monitors
                                         .get(self.pending_monitor_index)
                                         .map(|m| m.name.as_str())
                                         .unwrap_or("auto");
-                                    if ui.button(format!("Cycle Monitor ({cur_name})")).clicked() {
+                                    if ui.button(format!("Cycle Stream Monitor ({cur_name})")).clicked() {
                                         let next_idx = (self.pending_monitor_index + 1) % self.monitors.len();
                                         let next_m_idx = self.monitors[next_idx].index;
                                         self.send_attach_confirm(next_m_idx);

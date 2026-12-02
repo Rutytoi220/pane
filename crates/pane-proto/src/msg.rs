@@ -73,6 +73,8 @@ pub enum ClientMsg {
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
     /// Acknowledge receipt of a desktop frame for in-flight credit flow control.
     FrameAck { frame_id: u64 },
+    /// Manually override (or reset to Auto with `None`) the target monitor for virtual pointer input.
+    SetTargetMonitor { monitor_name: Option<String> },
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
@@ -161,6 +163,8 @@ pub enum HostMsg {
     GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
+    /// Active target monitor name for Wayland virtual pointer scoping (`None` if unscoped).
+    TargetMonitorChanged { monitor_name: Option<String> },
 }
 
 /// Summary of one remote process from `/proc`.
