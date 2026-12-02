@@ -88,6 +88,14 @@ struct Args {
     /// `right-alt` on `aarch64` / Chromebook Crostini, `none` on x86_64.
     #[arg(long, value_enum)]
     super_alias: Option<SuperAlias>,
+
+    /// Show live network ping (RTT) and bandwidth rate HUD (default: off).
+    #[arg(long)]
+    show_stats: bool,
+
+    /// Preferred remote monitor connector name (e.g. `eDP-1` or `HDMI-A-1`).
+    #[arg(long)]
+    monitor: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -126,6 +134,8 @@ fn main() -> Result<()> {
     let terminal = args.terminal;
     let trust_new_host = args.trust_new_host;
     let super_alias = args.super_alias.unwrap_or_else(SuperAlias::default_for_env);
+    let show_stats = args.show_stats;
+    let monitor_name = args.monitor.clone();
     let title = format!("pane - {}", mode.label());
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -147,6 +157,8 @@ fn main() -> Result<()> {
                 terminal,
                 trust_new_host,
                 super_alias == SuperAlias::RightAlt,
+                show_stats,
+                monitor_name,
             )))
         }),
     )
@@ -270,5 +282,9 @@ mod tests {
         assert_eq!(ra.super_alias, Some(SuperAlias::RightAlt));
         let none = Args::try_parse_from(["pane", "--super-alias", "none"]).unwrap();
         assert_eq!(none.super_alias, Some(SuperAlias::None));
+
+        let stats = Args::try_parse_from(["pane", "--show-stats", "--monitor", "eDP-1"]).unwrap();
+        assert!(stats.show_stats);
+        assert_eq!(stats.monitor.as_deref(), Some("eDP-1"));
     }
 }

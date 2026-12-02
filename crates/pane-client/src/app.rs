@@ -129,6 +129,12 @@ pub struct PaneApp {
     super_left_down: bool,
     super_right_down: bool,
     right_alt_down: bool,
+    /// Show live RTT ping & bandwidth HUD (default: false).
+    show_network_stats: bool,
+    /// Preferred remote monitor connector name (e.g. `eDP-1`).
+    preferred_monitor: Option<String>,
+    /// Live Desktop settings overlay open state.
+    desktop_settings_open: bool,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -155,6 +161,8 @@ impl PaneApp {
         auto_terminal: bool,
         trust_new_host: bool,
         right_alt_as_super: bool,
+        show_network_stats: bool,
+        preferred_monitor: Option<String>,
     ) -> Self {
         let mut app = Self {
             mode: mode.clone(),
@@ -199,6 +207,9 @@ impl PaneApp {
             super_left_down: false,
             super_right_down: false,
             right_alt_down: false,
+            show_network_stats,
+            preferred_monitor,
+            desktop_settings_open: false,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -415,7 +426,11 @@ impl PaneApp {
             LauncherAction::AttachLiveDesktop => {
                 let req_id = self.alloc_aux_req_id();
                 self.notify("Attaching to remote Live Desktop (:0/:1)...".into(), theme::ACCENT_CYAN);
-                out.push(ClientMsg::AttachDesktop { req_id, monitor_index: None });
+                out.push(ClientMsg::AttachDesktop {
+                    req_id,
+                    monitor_index: None,
+                    monitor_name: self.preferred_monitor.clone(),
+                });
             }
             LauncherAction::LaunchEmbeddedGui(cmd) => {
                 let req_id = self.alloc_aux_req_id();
@@ -437,11 +452,14 @@ impl PaneApp {
             .map(|t| t.rx.try_iter().collect())
             .unwrap_or_default();
 
-        let last_desktop_jpeg_idx = events.iter().rposition(|ev| {
+        let last_full_jpeg_idx = events.iter().rposition(|ev| {
             matches!(
                 ev,
-                TransportEvent::Msg { msg: HostMsg::GuiFrameJpeg { win_id, .. }, .. }
-                    if *win_id == WAYLAND_DESKTOP_WIN_ID
+                TransportEvent::Msg {
+                    msg: HostMsg::GuiFrameJpeg { win_id, x: 0, y: 0, width, height, .. },
+                    ..
+                } if *win_id == WAYLAND_DESKTOP_WIN_ID
+                    && self.stream_size == Some((*width, *height))
             )
         });
 
@@ -460,8 +478,8 @@ impl PaneApp {
                 }
                 TransportEvent::Msg { msg, wire_bytes } => {
                     self.metrics.record_rx(wire_bytes);
-                    // Discard stale desktop frames when a newer GuiFrameJpeg is already in this batch.
-                    if let Some(last_idx) = last_desktop_jpeg_idx
+                    // Discard stale desktop frames when a newer full-screen GuiFrameJpeg is in this batch.
+                    if let Some(last_idx) = last_full_jpeg_idx
                         && idx < last_idx
                         && matches!(
                             msg,
@@ -532,11 +550,31 @@ impl PaneApp {
             }
             HostMsg::MonitorList { req_id: _, monitors } => {
                 self.monitors = monitors;
-                // In live-streaming mode: auto-attach if <=1 monitor, else trigger picker.
+                // In live-streaming mode: auto-attach if <=1 monitor or preferred_monitor matches, else trigger picker.
                 if self.live_streaming && !self.monitor_attached {
-                    if self.monitors.len() <= 1 {
+                    if let Some((m_index, m_name)) = self
+                        .preferred_monitor
+                        .as_ref()
+                        .and_then(|pref| self.monitors.iter().find(|m| m.name == *pref))
+                        .map(|m| (m.index, m.name.clone()))
+                    {
                         let attach_req_id = self.alloc_aux_req_id();
-                        out.push(ClientMsg::AttachDesktop { req_id: attach_req_id, monitor_index: Some(0) });
+                        self.pending_monitor_index = m_index as usize;
+                        out.push(ClientMsg::AttachDesktop {
+                            req_id: attach_req_id,
+                            monitor_index: Some(m_index),
+                            monitor_name: Some(m_name),
+                        });
+                        self.monitor_attached = true;
+                        self.live_desktop_active = true;
+                    } else if self.monitors.len() <= 1 {
+                        let attach_req_id = self.alloc_aux_req_id();
+                        let m_name = self.monitors.first().map(|m| m.name.clone());
+                        out.push(ClientMsg::AttachDesktop {
+                            req_id: attach_req_id,
+                            monitor_index: Some(0),
+                            monitor_name: m_name,
+                        });
                         self.monitor_attached = true;
                         // We're in live-desktop mode (stream frames arrive after AttachDesktop).
                         self.live_desktop_active = true;
@@ -676,19 +714,54 @@ impl PaneApp {
                     g.apply_damage(ctx, x, y, width, height, &rgba_lz4);
                 }
             }
-            HostMsg::GuiFrameJpeg { win_id, width, height, jpeg } => {
+            HostMsg::GuiFrameJpeg { win_id, x, y, width, height, jpeg } => {
                 if win_id == WAYLAND_DESKTOP_WIN_ID
                     && let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
                 {
-                    let rgba = img.to_rgba8();
-                    let dw = (rgba.width() as u16).max(1);
-                    let dh = (rgba.height() as u16).max(1);
-                    let _ = (width, height);
-                    if self.stream_size != Some((dw, dh)) {
+                    let rgba = if img.width() == u32::from(width) && img.height() == u32::from(height) {
+                        img.to_rgba8()
+                    } else {
+                        image::imageops::resize(
+                            &img.to_rgba8(),
+                            u32::from(width).max(1),
+                            u32::from(height).max(1),
+                            image::imageops::FilterType::Triangle,
+                        )
+                    };
+                    if let Some((sw, sh)) = self.stream_size {
+                        let (sw, sh) = (sw as usize, sh as usize);
+                        let frame_len = sw * sh * 4;
+                        if self.desktop_frame.len() != frame_len {
+                            self.desktop_frame = vec![0u8; frame_len];
+                            self.desktop_tex = None;
+                        }
+                        let (px, py, pw, ph) =
+                            (x as usize, y as usize, width as usize, height as usize);
+                        let patch = rgba.as_raw();
+                        let row_bytes = pw * 4;
+                        for row in 0..ph {
+                            let dst_y = py + row;
+                            if dst_y >= sh {
+                                break;
+                            }
+                            let src_off = row * row_bytes;
+                            if src_off + row_bytes > patch.len() {
+                                break;
+                            }
+                            let dst_off = (dst_y * sw + px) * 4;
+                            if dst_off + row_bytes > self.desktop_frame.len() {
+                                break;
+                            }
+                            self.desktop_frame[dst_off..dst_off + row_bytes]
+                                .copy_from_slice(&patch[src_off..src_off + row_bytes]);
+                        }
+                    } else {
+                        let dw = (rgba.width() as u16).max(1);
+                        let dh = (rgba.height() as u16).max(1);
                         self.stream_size = Some((dw, dh));
                         self.desktop_tex = None;
+                        self.desktop_frame = rgba.into_raw();
                     }
-                    self.desktop_frame = rgba.into_raw();
                     self.desktop_frame_dirty = true;
                     self.live_desktop_active = true;
                     ctx.request_repaint();
@@ -895,19 +968,45 @@ impl PaneApp {
                     ui.label(RichText::new(self.mode.label()).color(theme::TEXT_MUTED));
                 }
 
+                if self.show_network_stats {
+                    ui.separator();
+
+                    // Live RTT ping.
+                    let (rtt_text, rtt_col) = match self.metrics.rtt_ms {
+                        Some(ms) if ms < 30.0 => (format!("{ms:.1} ms"), theme::ACCENT_GREEN),
+                        Some(ms) if ms < 100.0 => (format!("{ms:.1} ms"), theme::ACCENT_AMBER),
+                        Some(ms) => (format!("{ms:.0} ms"), theme::ACCENT_CORAL),
+                        None => ("-- ms".into(), theme::TEXT_MUTED),
+                    };
+                    hud_pill(ui, "RTT", &rtt_text, rtt_col);
+
+                    // Real-time compressed bandwidth rate.
+                    let kb_s = self.metrics.bandwidth_kb_per_sec();
+                    let rate_text = if kb_s >= 1024.0 {
+                        format!("{:.2} MB/s", kb_s / 1024.0)
+                    } else {
+                        format!("{kb_s:.1} KB/s")
+                    };
+                    hud_pill(ui, "RATE", &rate_text, theme::ACCENT_CYAN);
+                }
+
                 ui.separator();
 
-                // Live RTT ping.
-                let (rtt_text, rtt_col) = match self.metrics.rtt_ms {
-                    Some(ms) if ms < 30.0 => (format!("{ms:.1} ms"), theme::ACCENT_GREEN),
-                    Some(ms) if ms < 100.0 => (format!("{ms:.1} ms"), theme::ACCENT_AMBER),
-                    Some(ms) => (format!("{ms:.0} ms"), theme::ACCENT_CORAL),
-                    None => ("-- ms".into(), theme::TEXT_MUTED),
+                // Show Ping & Speed HUD toggle.
+                let stats_col = if self.show_network_stats {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_MUTED
                 };
-                hud_pill(ui, "RTT", &rtt_text, rtt_col);
-
-                // Real-time compressed bandwidth rate.
-                hud_pill(ui, "RATE", &format!("{:.1} KB/s", self.metrics.bandwidth_kb_per_sec()), theme::ACCENT_CYAN);
+                if ui
+                    .selectable_label(
+                        self.show_network_stats,
+                        RichText::new("Show Ping & Speed HUD").monospace().size(11.0).color(stats_col),
+                    )
+                    .clicked()
+                {
+                    self.show_network_stats = !self.show_network_stats;
+                }
 
                 ui.separator();
 
@@ -1120,7 +1219,11 @@ impl PaneApp {
                 {
                     let req_id = self.alloc_aux_req_id();
                     self.notify("Attaching to remote Live Desktop (:0/:1)...".into(), theme::ACCENT_CYAN);
-                    out.push(ClientMsg::AttachDesktop { req_id, monitor_index: None });
+                    out.push(ClientMsg::AttachDesktop {
+                        req_id,
+                        monitor_index: None,
+                        monitor_name: self.preferred_monitor.clone(),
+                    });
                 }
                 if ui.selectable_label(self.monitor.open, "Monitor").clicked() {
                     self.monitor.open = !self.monitor.open;
@@ -1322,7 +1425,17 @@ impl PaneApp {
     fn send_attach_confirm(&mut self, monitor_index: u32) {
         let req_id = self.alloc_aux_req_id();
         self.pending_monitor_index = monitor_index as usize;
-        self.send(ClientMsg::AttachDesktop { req_id, monitor_index: Some(monitor_index) });
+        let monitor_name = self
+            .monitors
+            .iter()
+            .find(|m| m.index == monitor_index)
+            .map(|m| m.name.clone())
+            .or_else(|| self.preferred_monitor.clone());
+        self.send(ClientMsg::AttachDesktop {
+            req_id,
+            monitor_index: Some(monitor_index),
+            monitor_name,
+        });
         self.monitor_attached = false;
     }
 
@@ -1342,7 +1455,11 @@ impl eframe::App for PaneApp {
         if self.pending_live_desktop {
             let req_id = self.alloc_aux_req_id();
             self.notify("Attaching to remote Live Desktop (:0/:1)...".into(), theme::ACCENT_CYAN);
-            self.send(ClientMsg::AttachDesktop { req_id, monitor_index: None });
+            self.send(ClientMsg::AttachDesktop {
+                req_id,
+                monitor_index: None,
+                monitor_name: self.preferred_monitor.clone(),
+            });
             self.pending_live_desktop = false;
         }
         if self.pending_fullscreen {
@@ -1978,6 +2095,14 @@ impl PaneApp {
             let img = egui::Image::new(&tex).fit_to_exact_size(image_rect.size());
             img.paint_at(ui, image_rect);
         }
+        // Immediate local cursor feedback so mouse movement feels zero-latency even at 300ms RTT.
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+            && image_rect.contains(pos)
+        {
+            let painter = ui.painter_at(image_rect);
+            painter.circle_filled(pos, 4.5, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+            painter.circle_stroke(pos, 4.5, Stroke::new(1.5, Color32::from_rgba_unmultiplied(15, 18, 24, 240)));
+        }
         self.desktop_image_rect = Some(image_rect);
     }
 
@@ -2183,55 +2308,112 @@ impl PaneApp {
         });
     }
 
-    /// Draw a subtle floating `[GRAB]` pill at the top-center of the canvas while
-    /// F12 exclusive shortcut grab is active, so the state is always visible even
-    /// though the HUD bar is hidden during Live Desktop.
+    /// Draw the Live Desktop overlay controls:
+    /// - Optional top-right network telemetry pill (only when `show_network_stats` is true)
+    /// - `[GRAB]` pill when F12 exclusive shortcut grab is active, plus Settings / Monitor Cycle menu
     fn show_grab_indicator(&mut self, ctx: &egui::Context) {
-        if !(self.live_desktop_active && self.exclusive_grab) {
+        if !self.live_desktop_active {
             return;
         }
-        egui::Area::new(egui::Id::unique("pane_grab_indicator"))
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(theme::ACCENT_AMBER.gamma_multiply(0.22))
-                    .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
-                    .corner_radius(10.0)
-                    .inner_margin(Margin::symmetric(10, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+
+        if self.show_network_stats {
+            let rtt_text = match self.metrics.rtt_ms {
+                Some(ms) => format!("RTT {ms:.0}ms"),
+                None => "RTT --".into(),
+            };
+            let kb_s = self.metrics.bandwidth_kb_per_sec();
+            let rate_text = if kb_s >= 1024.0 {
+                format!("RATE {:.2} MB/s", kb_s / 1024.0)
+            } else {
+                format!("RATE {kb_s:.1} KB/s")
+            };
+            egui::Area::new(egui::Id::unique("pane_live_stats_pill"))
+                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 8.0))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 190))
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
                             ui.label(
-                                RichText::new("[GRAB]")
+                                RichText::new(format!("{rtt_text}  |  {rate_text}"))
                                     .monospace()
-                                    .strong()
                                     .size(11.0)
-                                    .color(theme::ACCENT_AMBER),
+                                    .color(theme::ACCENT_CYAN),
                             );
-                            let alias_label = if self.right_alt_as_super {
-                                "RAlt->Super: ON"
-                            } else {
-                                "RAlt->Super: OFF"
-                            };
-                            if ui
-                                .selectable_label(
-                                    self.right_alt_as_super,
-                                    RichText::new(alias_label)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(if self.right_alt_as_super {
-                                            theme::ACCENT_AMBER
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        }),
-                                )
-                                .clicked()
-                            {
-                                self.right_alt_as_super = !self.right_alt_as_super;
+                        });
+                });
+        }
+
+        // Compact top-center `[GRAB]` + Settings toggle / overlay.
+        if self.exclusive_grab || self.desktop_settings_open {
+            egui::Area::new(egui::Id::unique("pane_grab_indicator"))
+                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(theme::BG_PANEL.gamma_multiply(0.92))
+                        .stroke(Stroke::new(1.0, if self.exclusive_grab { theme::ACCENT_AMBER } else { theme::BORDER }))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if self.exclusive_grab {
+                                    ui.label(
+                                        RichText::new("[GRAB]")
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::ACCENT_AMBER),
+                                    );
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.desktop_settings_open,
+                                        RichText::new("Settings").monospace().size(11.0).color(theme::TEXT_PRIMARY),
+                                    )
+                                    .clicked()
+                                {
+                                    self.desktop_settings_open = !self.desktop_settings_open;
+                                }
+                            });
+                            if self.desktop_settings_open {
+                                ui.separator();
+                                ui.checkbox(&mut self.show_network_stats, "Show Ping & Speed HUD");
+                                ui.checkbox(&mut self.right_alt_as_super, "RightAlt -> Super (KEY_LEFTMETA)");
+                                if self.monitors.len() > 1 {
+                                    let cur_name = self
+                                        .monitors
+                                        .get(self.pending_monitor_index)
+                                        .map(|m| m.name.as_str())
+                                        .unwrap_or("auto");
+                                    if ui.button(format!("Cycle Monitor ({cur_name})")).clicked() {
+                                        let next_idx = (self.pending_monitor_index + 1) % self.monitors.len();
+                                        let next_m_idx = self.monitors[next_idx].index;
+                                        self.send_attach_confirm(next_m_idx);
+                                    }
+                                }
                             }
                         });
-                    });
-            });
+                });
+        } else {
+            // Subtle unobtrusive settings trigger in top-left corner when not in grab mode.
+            egui::Area::new(egui::Id::unique("pane_live_settings_btn"))
+                .anchor(egui::Align2::LEFT_TOP, Vec2::new(8.0, 8.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    if ui
+                        .small_button(RichText::new("HUD").monospace().size(10.0).color(theme::TEXT_MUTED))
+                        .on_hover_text("Live Desktop settings (Ping/Speed HUD, RightAlt->Super, Monitor)")
+                        .clicked()
+                    {
+                        self.desktop_settings_open = !self.desktop_settings_open;
+                    }
+                });
+        }
     }
 }
 
