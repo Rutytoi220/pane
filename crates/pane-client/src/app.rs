@@ -20,7 +20,7 @@ use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESK
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
     GuiWindowPane, show_gui_window, char_to_keysym, special_key_to_keysym,
-    letter_key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L,
+    letter_key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L, XK_ALT_L,
 };
 use crate::launcher::{AppLauncher, LauncherAction, spawn_remote_gui_app};
 use crate::metrics::SessionMetrics;
@@ -105,6 +105,11 @@ pub struct PaneApp {
     desktop_image_rect: Option<Rect>,
     fullscreen_mode: bool,
     pending_fullscreen: bool,
+    /// F12 "exclusive shortcut grab": when true, local pane shortcuts are
+    /// suppressed and every keystroke is forwarded to the remote desktop.
+    /// Keyboard input is forwarded by default regardless; this only controls
+    /// whether local shortcuts (Alt+N/D/F/T/1..9, Ctrl+Space) are swallowed.
+    exclusive_grab: bool,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -156,6 +161,7 @@ impl PaneApp {
             desktop_image_rect: None,
             fullscreen_mode: false,
             pending_fullscreen: false,
+            exclusive_grab: false,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -632,24 +638,31 @@ impl PaneApp {
         }
     }
 
-    /// True when the Live Desktop is in focused grab mode (fullscreen streaming):
-    /// keyboard input is forwarded to the remote instead of triggering local shortcuts.
+    /// True when F12 "exclusive shortcut grab" is active on the Live Desktop:
+    /// local pane shortcuts are suppressed so those combos reach the remote.
     fn in_desktop_grab(&self) -> bool {
-        self.live_desktop_active && self.fullscreen_mode
+        self.live_desktop_active && self.exclusive_grab
+    }
+
+    /// True when the Live Desktop should receive keyboard input: it is active and
+    /// no local modal (launcher, monitor picker) currently owns focus.
+    fn desktop_keyboard_focused(&self) -> bool {
+        self.live_desktop_active && !self.launcher.open && self.monitor_picker_pending == 0
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut target_ws: Option<u8> = None;
         let mut toggle_launcher = false;
+        let mut toggle_grab = false;
 
-        // In grab mode, swallow local shortcuts so keystrokes reach the remote desktop.
+        // In exclusive grab mode, swallow local shortcuts so keystrokes reach the remote desktop.
         let grab = self.in_desktop_grab();
 
         ctx.input_mut(|i| {
-            // F12 toggles grab mode (enter/exit fullscreen streaming) when a Live
-            // Desktop is attached. Always handled locally so it never leaks to the host.
+            // F12 toggles exclusive shortcut grab when a Live Desktop is attached.
+            // Always handled locally so it never leaks to the host.
             if self.live_desktop_active && i.consume_key(egui::Modifiers::NONE, Key::F12) {
-                self.pending_fullscreen = true;
+                toggle_grab = true;
             }
             if grab {
                 return;
@@ -680,6 +693,10 @@ impl PaneApp {
             }
         });
 
+        if toggle_grab {
+            self.exclusive_grab = !self.exclusive_grab;
+            ctx.request_repaint();
+        }
         if toggle_launcher {
             self.launcher.toggle();
         }
@@ -1121,14 +1138,21 @@ impl eframe::App for PaneApp {
                     self.render_live_desktop_canvas(ui);
                     // Forward pointer move / button press+release / scroll to remote.
                     self.forward_live_desktop_input(ui);
+                    // Forward keyboard to the remote desktop by default (no F12 needed),
+                    // unless a local modal (launcher / monitor picker) owns focus.
+                    if self.desktop_keyboard_focused() {
+                        self.forward_desktop_keys(ui, &mut outgoing);
+                    }
+                    self.show_grab_indicator(ui.ctx());
 
                 } else if self.fullscreen_mode && self.live_desktop_active {
                     // Full-screen Live Desktop: render the cached stream frame centered with letterbox / pillarbox.
                     self.render_live_desktop_fullscreen(ui);
                     self.forward_live_desktop_input(ui);
-
-                    // Keyboard forwarding for grab mode (local shortcuts suppressed).
-                    self.forward_keys_for_grab_mode(ui, &mut outgoing);
+                    if self.desktop_keyboard_focused() {
+                        self.forward_desktop_keys(ui, &mut outgoing);
+                    }
+                    self.show_grab_indicator(ui.ctx());
 
                 } else {
                     paint_canvas_grid(ui);
@@ -1733,7 +1757,11 @@ impl PaneApp {
     /// Forward keyboard events to the remote desktop while in grab mode, mirroring
     /// the GUI-window key mapping: printable text via `Event::Text`, special keys
     /// and Ctrl/Alt combos via `Event::Key`. F12 is handled locally as the toggle.
-    fn forward_keys_for_grab_mode(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
+    /// Forward keyboard events to the remote desktop. Runs by default whenever the
+    /// Live Desktop has keyboard focus (no F12 required). Printable text goes through
+    /// `Event::Text` (correct layout/punctuation), special keys and Ctrl/Alt/Shift
+    /// combos through `Event::Key` with synthesized modifier keysyms.
+    fn forward_desktop_keys(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
         let win_id = WAYLAND_DESKTOP_WIN_ID;
         ui.input_mut(|i| {
             let cur_mods = i.modifiers;
@@ -1760,35 +1788,65 @@ impl PaneApp {
                     }
                 }
                 Event::Key { key, pressed, modifiers, .. } => {
-                    let is_ctrl_or_alt = modifiers.ctrl || modifiers.command || modifiers.alt;
+                    let ctrl = modifiers.ctrl || modifiers.command;
+                    let alt = modifiers.alt;
+                    let shift = modifiers.shift;
+                    let combo = ctrl || alt;
                     if let Some(ks) = special_key_to_keysym(*key) {
-                        if is_ctrl_or_alt && *pressed {
-                            if modifiers.ctrl || modifiers.command {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
-                            }
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
-                            if modifiers.ctrl || modifiers.command {
-                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
-                            }
-                        } else {
-                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed });
-                        }
-                        false
-                    } else if is_ctrl_or_alt && *pressed {
-                        if let Some(ks) = letter_key_to_keysym(*key, modifiers.shift) {
-                            if modifiers.shift {
+                        if combo && *pressed {
+                            // Ctrl/Alt + special key: a one-shot tap with modifiers.
+                            if shift {
                                 outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
                             }
-                            if modifiers.ctrl || modifiers.command {
+                            if ctrl {
                                 outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                            }
+                            if alt {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true });
                             }
                             outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
                             outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
-                            if modifiers.ctrl || modifiers.command {
+                            if alt {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false });
+                            }
+                            if ctrl {
                                 outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
                             }
-                            if modifiers.shift {
+                            if shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                            }
+                        } else if !combo {
+                            // Plain or Shift+special: real press/release, synthesizing Shift.
+                            if *pressed && shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                            }
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed });
+                            if !*pressed && shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                            }
+                        }
+                        // combo release: already tapped on press — consume.
+                        false
+                    } else if combo && *pressed {
+                        if let Some(ks) = letter_key_to_keysym(*key, shift) {
+                            if shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                            }
+                            if ctrl {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                            }
+                            if alt {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: true });
+                            }
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            if alt {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_ALT_L, pressed: false });
+                            }
+                            if ctrl {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                            }
+                            if shift {
                                 outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
                             }
                             false
@@ -1802,6 +1860,35 @@ impl PaneApp {
                 _ => true,
             });
         });
+    }
+
+    /// Draw a subtle floating `[GRAB]` pill at the top-center of the canvas while
+    /// F12 exclusive shortcut grab is active, so the state is always visible even
+    /// though the HUD bar is hidden during Live Desktop.
+    fn show_grab_indicator(&self, ctx: &egui::Context) {
+        if !(self.live_desktop_active && self.exclusive_grab) {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("pane_grab_indicator"))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::ACCENT_AMBER.gamma_multiply(0.22))
+                    .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("[GRAB]")
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(theme::ACCENT_AMBER),
+                        );
+                    });
+            });
     }
 }
 
