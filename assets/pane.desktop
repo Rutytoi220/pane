@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=pane
+GenericName=Remote Workspace
+Comment=Zero-daemon remote desktop workspace over SSH
+Exec=pane
+Icon=utilities-terminal
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=ssh;remote;desktop;terminal;workspace;
+StartupNotify=true

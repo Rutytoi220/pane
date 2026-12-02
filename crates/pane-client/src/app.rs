@@ -29,7 +29,7 @@ use crate::processes_view::ProcessManager;
 use crate::services_view::ServiceManager;
 use crate::terminal_view::{TerminalPane, show_terminal};
 use crate::theme;
-use crate::transport::{LaunchMode, Transport, TransportEvent};
+use crate::transport::{self, ConnectError, LaunchMode, Transport, TransportEvent};
 use crate::viewer_view::FileViewerPane;
 
 const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -43,6 +43,14 @@ enum WinKey {
     Services,
     Files,
     Monitor,
+}
+
+/// Action chosen from the connection-failure overlay.
+#[derive(Clone, Copy)]
+enum ConnectAction {
+    ResetHostKey,
+    InstallKey,
+    Retry,
 }
 
 pub struct PaneApp {
@@ -120,10 +128,16 @@ pub struct PaneApp {
     status_banner: Option<(String, Color32, Instant)>,
     disconnect_reason: Option<String>,
     stderr_tail: VecDeque<String>,
+    /// Classified initial-connection failure (host key changed / auth needed).
+    connect_error: Option<ConnectError>,
+    /// Password typed into the inline SSH prompt (never persisted to disk).
+    password_input: String,
+    /// Auto-reset changed host keys (`ssh-keygen -R`) instead of prompting.
+    trust_new_host: bool,
 }
 
 impl PaneApp {
-    pub fn new(ctx: egui::Context, mode: LaunchMode, live_streaming: bool) -> Self {
+    pub fn new(ctx: egui::Context, mode: LaunchMode, live_streaming: bool, trust_new_host: bool) -> Self {
         let mut app = Self {
             mode: mode.clone(),
             live_streaming,
@@ -171,20 +185,42 @@ impl PaneApp {
             status_banner: None,
             disconnect_reason: None,
             stderr_tail: VecDeque::with_capacity(12),
+            connect_error: None,
+            password_input: String::new(),
+            trust_new_host,
         };
 
-        match Transport::connect(&mode, ctx) {
-            Ok(t) => {
-                t.send(ClientMsg::Hello { protocol_version: PROTOCOL_VERSION });
-                t.send(ClientMsg::Ping { timestamp_micros: app.metrics.elapsed_micros() });
-                app.metrics.last_ping_sent = Some(Instant::now());
-                app.transport = Some(t);
-            }
-            Err(e) => {
-                app.disconnect_reason = Some(format!("{e:#}"));
-            }
-        }
+        app.try_connect(&ctx);
         app
+    }
+
+    /// Attempt to connect (idempotent). On failure, records a classified
+    /// [`ConnectError`] for the overlay; when `trust_new_host` is set, a changed
+    /// host key is reset automatically and the connection retried once.
+    fn try_connect(&mut self, ctx: &egui::Context) {
+        self.connect_error = None;
+        self.disconnect_reason = None;
+        match self.connect_once(ctx) {
+            Ok(()) => {}
+            Err(ConnectError::HostKeyChanged { target, .. }) if self.trust_new_host => {
+                let _ = transport::reset_host_key(&target);
+                if let Err(e) = self.connect_once(ctx) {
+                    self.connect_error = Some(e);
+                }
+            }
+            Err(e) => self.connect_error = Some(e),
+        }
+    }
+
+    /// One connection attempt: on success installs the transport and sends the
+    /// handshake + first latency probe.
+    fn connect_once(&mut self, ctx: &egui::Context) -> Result<(), ConnectError> {
+        let t = Transport::connect(&self.mode, ctx.clone())?;
+        t.send(ClientMsg::Hello { protocol_version: PROTOCOL_VERSION });
+        t.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
+        self.metrics.last_ping_sent = Some(Instant::now());
+        self.transport = Some(t);
+        Ok(())
     }
 
     fn alloc_aux_req_id(&mut self) -> u64 {
@@ -784,6 +820,119 @@ impl PaneApp {
         });
     }
 
+    /// Render the connection-failure overlay with contextual actions: reset a
+    /// changed host key, or enter a password to install the local public key.
+    fn show_connect_overlay(&mut self, ctx: &egui::Context) {
+        let Some(err) = self.connect_error.clone() else { return };
+        let mut action: Option<ConnectAction> = None;
+
+        egui::Area::new(egui::Id::unique("pane_connect_overlay"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
+                    .corner_radius(8.0)
+                    .inner_margin(20.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.label(
+                            RichText::new("Connection Failed")
+                                .strong()
+                                .size(16.0)
+                                .color(theme::ACCENT_CORAL),
+                        );
+                        ui.add_space(6.0);
+                        match &err {
+                            ConnectError::HostKeyChanged { target, detail } => {
+                                ui.label(
+                                    RichText::new(format!("Host key for {target} has changed."))
+                                        .color(theme::ACCENT_AMBER),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(detail)
+                                        .monospace()
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(10.0);
+                                if ui.button("Reset Host Key & Reconnect").clicked() {
+                                    action = Some(ConnectAction::ResetHostKey);
+                                }
+                            }
+                            ConnectError::PermissionDenied { target, detail } => {
+                                ui.label(
+                                    RichText::new(format!("SSH authentication to {target} failed."))
+                                        .color(theme::ACCENT_AMBER),
+                                );
+                                if !detail.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(detail)
+                                            .monospace()
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Enter the remote password to install your public key, then reconnect:",
+                                    )
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.password_input)
+                                        .password(true)
+                                        .hint_text("password"),
+                                );
+                                ui.add_space(10.0);
+                                if ui.button("Install Key & Connect").clicked() {
+                                    action = Some(ConnectAction::InstallKey);
+                                }
+                            }
+                            ConnectError::Other(m) => {
+                                ui.label(RichText::new(m).monospace().color(theme::TEXT_PRIMARY));
+                                ui.add_space(10.0);
+                                if ui.button("Retry").clicked() {
+                                    action = Some(ConnectAction::Retry);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        match action {
+            Some(ConnectAction::ResetHostKey) => {
+                if let Some(t) = err.target() {
+                    let _ = transport::reset_host_key(t);
+                }
+                self.try_connect(ctx);
+            }
+            Some(ConnectAction::InstallKey) => {
+                let pw = std::mem::take(&mut self.password_input);
+                let ssh_opts: Vec<String> = match &self.mode {
+                    LaunchMode::Ssh { ssh_opts, .. } => ssh_opts.clone(),
+                    LaunchMode::Demo { .. } => Vec::new(),
+                };
+                let target = err.target().unwrap_or_default().to_string();
+                match transport::install_pubkey(&target, &pw, &ssh_opts) {
+                    Ok(()) => self.try_connect(ctx),
+                    Err(e) => {
+                        self.notify(format!("Key install failed: {e}"), theme::ACCENT_CORAL);
+                        self.password_input = pw; // keep for retry
+                    }
+                }
+            }
+            Some(ConnectAction::Retry) => self.try_connect(ctx),
+            None => {}
+        }
+    }
+
     fn show_taskbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, out: &mut Vec<ClientMsg>) {
         let bar_frame = Frame::new()
             .fill(theme::BG_HUD)
@@ -1071,6 +1220,7 @@ impl eframe::App for PaneApp {
 
         let mut outgoing = Vec::new();
         let mut preview_requests: Vec<String> = Vec::new();
+        let mut retry_disconnect = false;
 
         // 1. Top HUD bar & Bottom Taskbar: hidden in live-desktop / fullscreen mode
         //    so the canvas covers the full screen edge-to-edge.
@@ -1176,6 +1326,10 @@ impl eframe::App for PaneApp {
                                             ui.label(RichText::new(line).monospace().small().color(theme::TEXT_MUTED));
                                         }
                                     }
+                                    ui.add_space(10.0);
+                                    if ui.button("Reconnect").clicked() {
+                                        retry_disconnect = true;
+                                    }
                                 });
                         });
                     } else if self.workspace_window_count(self.active_workspace) == 0 && self.host.is_some() {
@@ -1213,6 +1367,15 @@ impl eframe::App for PaneApp {
                 }
             });
         self.workspace_rect = workspace_rect;
+
+        if retry_disconnect {
+            self.try_connect(&ctx);
+        }
+
+        // ── Connection failure overlay (host key changed / password needed / other) ──
+        if self.connect_error.is_some() {
+            self.show_connect_overlay(&ctx);
+        }
 
         // Monitor picker id (IdSalt::new avoids deprecated Id::new in egui 0.37)
         let monitor_picker_id = egui::Id::unique("monitor_picker");
