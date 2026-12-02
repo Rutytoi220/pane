@@ -840,20 +840,26 @@ impl PaneApp {
                     let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
                     ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
                 });
+                let mut missed_tiles = Vec::new();
                 for op in ops {
                     match op {
                         TileOp::CachedRef { tile_x, tile_y, hash } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
+                            let px = tx * 64;
+                            let py = ty * 64;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(64);
+                            let th = (sh - py).min(64);
                             let slot = ty * cols + tx;
                             if let Some(hist) = self.tile_cache.get(slot)
-                                && let Some((_, ci)) = hist.iter().find(|(h, _)| *h == hash)
+                                && let Some((_, ci)) = hist.iter().find(|(h, c)| *h == hash && c.width() == tw && c.height() == th)
                             {
-                                let px = tx * 64;
-                                let py = ty * 64;
-                                if px < sw && py < sh {
-                                    tex.set_partial([px, py], ci.clone(), egui::TextureOptions::LINEAR);
-                                }
+                                tex.set_partial([px, py], ci.clone(), egui::TextureOptions::LINEAR);
+                            } else {
+                                missed_tiles.push((tile_x, tile_y));
                             }
                         }
                         TileOp::Pixels { tile_x, tile_y, hash, rgba_lz4 } => {
@@ -881,6 +887,9 @@ impl PaneApp {
                             }
                         }
                     }
+                }
+                if !missed_tiles.is_empty() {
+                    out.push(ClientMsg::TileCacheMiss { tiles: missed_tiles });
                 }
                 self.live_desktop_active = true;
                 ctx.request_repaint();
@@ -2633,6 +2642,9 @@ impl PaneApp {
         };
         self.pointer_monitor_override = Some(next.clone());
         self.active_pointer_monitor = Some(next.clone());
+        for hist in &mut self.tile_cache {
+            hist.clear();
+        }
         self.send(ClientMsg::SetActiveMonitor(next));
     }
 }
