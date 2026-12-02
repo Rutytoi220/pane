@@ -14,6 +14,7 @@ use crate::theme;
 
 pub(crate) const XK_CONTROL_L: u32 = 0xffe3;
 pub(crate) const XK_SHIFT_L: u32 = 0xffe1;
+pub(crate) const XK_ALT_L: u32 = 0xffe9;
 
 pub struct GuiWindowPane {
     pub id: u32,
