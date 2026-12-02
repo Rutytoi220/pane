@@ -9,9 +9,9 @@ permissions:
   contents: write
 
 jobs:
-  # ── Job 1: Linux — build the static musl pane-host + the gnu pane tarball ──
-  linux:
-    name: Linux (x86_64)
+  # ── Job 1: Linux x86_64 — static musl pane-host + gnu pane tarball ──
+  build-linux-x86_64:
+    name: Linux x86_64
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -22,18 +22,21 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Install system dependencies (eframe/wgpu/winit)
+      - name: Install system dependencies (Wayland/X11/OpenGL/fontconfig)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config \
+            libssl-dev \
+            libfontconfig1-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libx11-dev \
             libxcursor-dev \
             libxrandr-dev \
             libxi-dev \
-            libgl1-mesa-dev
+            libgl1-mesa-dev \
+            libegl1-mesa-dev
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -46,7 +49,7 @@ jobs:
       - name: Build pane-client (gnu)
         run: cargo build --release -p pane-client
 
-      - name: Package Linux archive
+      - name: Package x86_64 archive
         run: |
           set -eu
           TARGET=x86_64-unknown-linux-gnu
@@ -57,7 +60,8 @@ jobs:
           sha256sum "pane-${TARGET}.tar.gz" > "pane-${TARGET}.tar.gz.sha256"
           cat "pane-${TARGET}.tar.gz.sha256"
 
-      # Share the static musl agent with the Windows job (embedded at compile time).
+      # Share the static musl agent with the ARM64 + Windows jobs (embedded at
+      # compile time by crates/pane-client/build.rs).
       - name: Upload musl pane-host artifact
         uses: actions/upload-artifact@v4
         with:
@@ -65,20 +69,84 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release/pane-host
           if-no-files-found: error
 
-      - name: Upload Linux dist artifact
+      - name: Upload x86_64 dist artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux-dist
+          name: linux-x86_64-dist
           path: |
             pane-x86_64-unknown-linux-gnu.tar.gz
             pane-x86_64-unknown-linux-gnu.tar.gz.sha256
           if-no-files-found: error
 
-  # ── Job 2: Windows — build pane.exe, attach both archives to the release ──
+  # ── Job 2: Linux ARM64 — native aarch64 build, embeds the x86_64 musl agent ──
+  build-linux-arm64:
+    name: Linux arm64
+    runs-on: ubuntu-24.04-arm
+    needs: build-linux-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies (Wayland/X11/OpenGL/fontconfig)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # pane-client's build.rs embeds target/x86_64-unknown-linux-musl/release/pane-host
+      # (the remote agent is always x86_64 musl, regardless of client architecture).
+      - name: Download musl pane-host into target path
+        uses: actions/download-artifact@v4
+        with:
+          name: pane-host-musl
+          path: target/x86_64-unknown-linux-musl/release
+
+      - name: Make embedded pane-host executable
+        run: chmod +x target/x86_64-unknown-linux-musl/release/pane-host
+
+      - name: Build pane-client (aarch64)
+        run: cargo build --release -p pane-client
+
+      - name: Package arm64 archive
+        run: |
+          set -eu
+          TARGET=aarch64-unknown-linux-gnu
+          mkdir -p dist
+          cp target/release/pane dist/pane
+          cp assets/pane.desktop dist/pane.desktop
+          tar -czf "pane-${TARGET}.tar.gz" -C dist pane pane.desktop
+          sha256sum "pane-${TARGET}.tar.gz" > "pane-${TARGET}.tar.gz.sha256"
+          cat "pane-${TARGET}.tar.gz.sha256"
+
+      - name: Publish arm64 assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            pane-aarch64-unknown-linux-gnu.tar.gz
+            pane-aarch64-unknown-linux-gnu.tar.gz.sha256
+
+  # ── Job 3: Windows — build pane.exe, attach x86_64 + Windows assets ──
   windows:
-    name: Windows (x86_64)
+    name: Windows x86_64
     runs-on: windows-latest
-    needs: linux
+    needs: [build-linux-x86_64, build-linux-arm64]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,10 +166,10 @@ jobs:
           name: pane-host-musl
           path: target/x86_64-unknown-linux-musl/release
 
-      - name: Download Linux dist artifact
+      - name: Download x86_64 dist artifact
         uses: actions/download-artifact@v4
         with:
-          name: linux-dist
+          name: linux-x86_64-dist
           path: dist-linux
 
       - name: Build pane-client (windows-msvc)
@@ -119,7 +187,7 @@ jobs:
           "$hash  pane-$Target.zip" | Out-File -Encoding ascii "pane-$Target.zip.sha256"
           Get-Content "pane-$Target.zip.sha256"
 
-      - name: Publish GitHub Release
+      - name: Publish x86_64 + Windows assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

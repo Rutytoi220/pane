@@ -3,14 +3,14 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Rutytoi220/pane/main/install.sh | sh
 #
-# Downloads the latest GitHub release archive for x86_64-unknown-linux-gnu and
-# installs `pane` to ~/.local/bin plus the desktop entry to ~/.local/share/applications.
+# Downloads the latest GitHub release archive for the host architecture
+# (x86_64 or aarch64) and installs `pane` to ~/.local/bin plus the desktop entry
+# to ~/.local/share/applications.
 #
 # Pass --from-source to build from a local clone instead of downloading a release.
 set -eu
 
 REPO="Rutytoi220/pane"
-TARGET="x86_64-unknown-linux-gnu"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 FROM_SOURCE=0
@@ -43,6 +43,19 @@ need() {
         echo "install.sh: required command '$1' not found" >&2
         exit 1
     }
+}
+
+# Map the host CPU architecture to a release target triple.
+detect_target() {
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64)   echo "x86_64-unknown-linux-gnu" ;;
+        aarch64|arm64)  echo "aarch64-unknown-linux-gnu" ;;
+        *)
+            echo "install.sh: unsupported architecture: ${arch} (supported: x86_64, aarch64)" >&2
+            exit 1
+            ;;
+    esac
 }
 
 install_desktop_entry() {
@@ -88,6 +101,8 @@ build_from_source() {
 download_release() {
     need curl
     need tar
+    TARGET="$(detect_target)"
+    echo "==> Detected target: ${TARGET}"
     echo "==> Resolving latest release..."
     tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
         "https://github.com/${REPO}/releases/latest" | sed -E 's#.*/tag/##')"
