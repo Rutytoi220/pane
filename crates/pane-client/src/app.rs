@@ -14,11 +14,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use egui::{ CentralPanel, Color32, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
+use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
 use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESKTOP_WIN_ID};
 
 use crate::files_view::FileExplorer;
-use crate::gui_window_view::{GuiWindowPane, show_gui_window};
+use crate::gui_window_view::{
+    GuiWindowPane, show_gui_window, char_to_keysym, special_key_to_keysym,
+    letter_key_to_keysym, send_combo, XK_CONTROL_L, XK_SHIFT_L,
+};
 use crate::launcher::{AppLauncher, LauncherAction, spawn_remote_gui_app};
 use crate::metrics::SessionMetrics;
 use crate::monitor_view::{HostInfo, SystemMonitor, TelemetryState};
@@ -586,6 +589,16 @@ impl PaneApp {
                 }
             }
             HostMsg::GuiWindowClosed { win_id } => {
+                if win_id == WAYLAND_DESKTOP_WIN_ID {
+                    // Live Desktop stream ended: drop all cached stream state so we
+                    // don't keep rendering a stale frame or forward input to a dead session.
+                    self.live_desktop_active = false;
+                    self.stream_size = None;
+                    self.desktop_frame.clear();
+                    self.desktop_frame_dirty = false;
+                    self.desktop_tex = None;
+                    self.desktop_image_rect = None;
+                }
                 self.gui_windows.retain(|g| g.id != win_id);
                 self.window_layers.remove(&WinKey::GuiApp(win_id));
                 self.last_applied_tile_epoch.remove(&WinKey::GuiApp(win_id));
@@ -619,11 +632,28 @@ impl PaneApp {
         }
     }
 
+    /// True when the Live Desktop is in focused grab mode (fullscreen streaming):
+    /// keyboard input is forwarded to the remote instead of triggering local shortcuts.
+    fn in_desktop_grab(&self) -> bool {
+        self.live_desktop_active && self.fullscreen_mode
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut target_ws: Option<u8> = None;
         let mut toggle_launcher = false;
 
+        // In grab mode, swallow local shortcuts so keystrokes reach the remote desktop.
+        let grab = self.in_desktop_grab();
+
         ctx.input_mut(|i| {
+            // F12 toggles grab mode (enter/exit fullscreen streaming) when a Live
+            // Desktop is attached. Always handled locally so it never leaks to the host.
+            if self.live_desktop_active && i.consume_key(egui::Modifiers::NONE, Key::F12) {
+                self.pending_fullscreen = true;
+            }
+            if grab {
+                return;
+            }
             if i.modifiers.ctrl && !i.modifiers.alt && i.consume_key(egui::Modifiers::CTRL, Key::Space) {
                 toggle_launcher = true;
             }
@@ -1097,8 +1127,8 @@ impl eframe::App for PaneApp {
                     self.render_live_desktop_fullscreen(ui);
                     self.forward_live_desktop_input(ui);
 
-                    // Keyboard forwarding for Alt+* + Super keys (local shortcuts intercepted).
-                    self.forward_keys_for_grab_mode(&mut outgoing);
+                    // Keyboard forwarding for grab mode (local shortcuts suppressed).
+                    self.forward_keys_for_grab_mode(ui, &mut outgoing);
 
                 } else {
                     paint_canvas_grid(ui);
@@ -1700,10 +1730,78 @@ impl PaneApp {
         }
     }
 
-    /// Forward Alt+* and Super keys to the remote host when grab mode is active,
-    /// preventing them from triggering local pane shortcuts.
-    fn forward_keys_for_grab_mode(&self, _outgoing: &mut Vec<ClientMsg>) {
-        // Grab mode check is a TODO once egui ViewportBuilder / F12 handling lands.
+    /// Forward keyboard events to the remote desktop while in grab mode, mirroring
+    /// the GUI-window key mapping: printable text via `Event::Text`, special keys
+    /// and Ctrl/Alt combos via `Event::Key`. F12 is handled locally as the toggle.
+    fn forward_keys_for_grab_mode(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
+        let win_id = WAYLAND_DESKTOP_WIN_ID;
+        ui.input_mut(|i| {
+            let cur_mods = i.modifiers;
+            i.events.retain(|ev| match ev {
+                Event::Copy => {
+                    send_combo(win_id, XK_CONTROL_L, b'c' as u32, outgoing);
+                    false
+                }
+                Event::Cut => {
+                    send_combo(win_id, XK_CONTROL_L, b'x' as u32, outgoing);
+                    false
+                }
+                Event::Text(s) => {
+                    if !cur_mods.ctrl && !cur_mods.command && !cur_mods.alt {
+                        for ch in s.chars() {
+                            if let Some(ks) = char_to_keysym(ch) {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            }
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Event::Key { key, pressed, modifiers, .. } => {
+                    let is_ctrl_or_alt = modifiers.ctrl || modifiers.command || modifiers.alt;
+                    if let Some(ks) = special_key_to_keysym(*key) {
+                        if is_ctrl_or_alt && *pressed {
+                            if modifiers.ctrl || modifiers.command {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                            }
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            if modifiers.ctrl || modifiers.command {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                            }
+                        } else {
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: *pressed });
+                        }
+                        false
+                    } else if is_ctrl_or_alt && *pressed {
+                        if let Some(ks) = letter_key_to_keysym(*key, modifiers.shift) {
+                            if modifiers.shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: true });
+                            }
+                            if modifiers.ctrl || modifiers.command {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: true });
+                            }
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: true });
+                            outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false });
+                            if modifiers.ctrl || modifiers.command {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_CONTROL_L, pressed: false });
+                            }
+                            if modifiers.shift {
+                                outgoing.push(ClientMsg::GuiKey { win_id, keysym: XK_SHIFT_L, pressed: false });
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            });
+        });
     }
 }
 
