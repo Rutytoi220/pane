@@ -15,6 +15,7 @@ crossbeam-channel.workspace = true
 futures-core.workspace = true
 libc.workspace = true
 lz4_flex.workspace = true
+twox-hash.workspace = true
 image.workspace = true
 reis.workspace = true
 serde.workspace = true

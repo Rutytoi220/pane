@@ -35,13 +35,16 @@ use zbus::names::InterfaceName;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use wayland_client::{
-    Connection as WlConnection, Dispatch, QueueHandle, WEnum,
+    Connection as WlConnection, Dispatch, Proxy as _, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
+        wl_buffer::WlBuffer,
         wl_output::{self, WlOutput},
         wl_pointer::{Axis, ButtonState},
         wl_registry,
         wl_seat::WlSeat,
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
     },
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
@@ -51,6 +54,10 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::{self, Flags as ScreencopyFlags, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
@@ -101,6 +108,7 @@ pub struct WaylandStreamMeta {
     pub stream_pos: Option<(i32, i32)>,
     pub monitor_index: Option<u32>,
     pub pw_output_name: Option<String>,
+    pub requested_monitor: Option<String>,
 }
 
 pub type SharedWaylandStreamMeta = Arc<Mutex<Option<WaylandStreamMeta>>>;
@@ -1789,6 +1797,37 @@ fn run_screencast_loop(
     _max_height: u16,
     frame_ack: &SharedFrameAck,
 ) -> Result<(), String> {
+    let have_ei = lock_ei(ei).as_ref().is_some_and(EiInjector::is_alive);
+    if !have_ei {
+        let hypr_monitors = query_hyprctl_monitors();
+        let saved_monitor = load_pointer_monitor();
+        let preferred = monitor_name
+            .as_deref()
+            .or(saved_monitor.as_deref());
+        // Try native `zwlr_screencopy_manager_v1` first (Hyprland / wlroots):
+        // gives 1-click multi-monitor video + pointer switching without portal popups.
+        match try_run_screencopy_loop(
+            &active,
+            &stop,
+            outbox,
+            wayland_input,
+            wayland_meta,
+            monitor_index,
+            preferred,
+            max_width,
+            frame_ack,
+            &hypr_monitors,
+        ) {
+            Ok(()) => {
+                *lock_wayland_input(wayland_input) = None;
+                return Ok(());
+            }
+            Err(e) => {
+                log!("zwlr_screencopy unavailable ({e}); falling back to XDG ScreenCast + PipeWire");
+            }
+        }
+    }
+
     // KWin direct EIS (KDE) is connected up-front by `gui_bridge`, so a plain
     // ScreenCast session only provides frames. Otherwise establish ONE combined
     // RemoteDesktop + ScreenCast session: GNOME then shows a single consent
@@ -1845,6 +1884,7 @@ fn run_screencast_loop(
             stream_pos,
             monitor_index,
             pw_output_name: pw_output_name.clone(),
+            requested_monitor: None,
         });
         let preferred = monitor_name
             .as_deref()
@@ -1882,6 +1922,667 @@ fn run_screencast_loop(
     result
 }
 
+/// 64x64 dirty-tile grid with a 24-entry temporal pattern hash ring per tile slot.
+pub const TILE_SIZE: usize = 64;
+pub const TILE_HISTORY_CAP: usize = 24;
+
+pub struct TileGridEncoder {
+    width: u16,
+    height: u16,
+    cols: usize,
+    rows: usize,
+    current_hashes: Vec<u64>,
+    history: Vec<VecDeque<u64>>,
+    have_first: bool,
+    tile_buf: Vec<u8>,
+}
+
+impl TileGridEncoder {
+    pub fn new(width: u16, height: u16) -> Self {
+        let cols = (width as usize).div_ceil(TILE_SIZE).max(1);
+        let rows = (height as usize).div_ceil(TILE_SIZE).max(1);
+        let total = cols * rows;
+        Self {
+            width,
+            height,
+            cols,
+            rows,
+            current_hashes: vec![0; total],
+            history: (0..total).map(|_| VecDeque::with_capacity(TILE_HISTORY_CAP)).collect(),
+            have_first: false,
+            tile_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+        }
+    }
+
+    /// Encode `rgba` (`width x height`) into `Vec<pane_proto::TileOp>`, returning
+    /// `(ops, miss_count, total_tiles)`. Empty `ops` means zero pixels changed.
+    pub fn encode_tiles(&mut self, rgba: &[u8]) -> (Vec<pane_proto::TileOp>, usize, usize) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if rgba.len() < stride * h {
+            return (Vec::new(), 0, self.current_hashes.len());
+        }
+
+        let mut ops = Vec::new();
+        let mut miss_count = 0usize;
+        let total_tiles = self.cols * self.rows;
+
+        for ty in 0..self.rows {
+            let py = ty * TILE_SIZE;
+            let th = (h - py).min(TILE_SIZE);
+            for tx in 0..self.cols {
+                let px = tx * TILE_SIZE;
+                let tw = (w - px).min(TILE_SIZE);
+                let row_bytes = tw * 4;
+
+                self.tile_buf.clear();
+                for dy in 0..th {
+                    let off = (py + dy) * stride + px * 4;
+                    self.tile_buf.extend_from_slice(&rgba[off..off + row_bytes]);
+                }
+
+                let hash = twox_hash::XxHash64::oneshot(0, &self.tile_buf);
+                let slot = ty * self.cols + tx;
+
+                if self.have_first && hash == self.current_hashes[slot] {
+                    continue;
+                }
+
+                if self.have_first && self.history[slot].contains(&hash) {
+                    self.current_hashes[slot] = hash;
+                    ops.push(pane_proto::TileOp::CachedRef {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                    });
+                    continue;
+                }
+
+                let rgba_lz4 = lz4_flex::compress_prepend_size(&self.tile_buf);
+                let hist = &mut self.history[slot];
+                if hist.len() >= TILE_HISTORY_CAP {
+                    hist.pop_front();
+                }
+                hist.push_back(hash);
+                self.current_hashes[slot] = hash;
+                miss_count += 1;
+
+                ops.push(pane_proto::TileOp::Pixels {
+                    tile_x: tx as u16,
+                    tile_y: ty as u16,
+                    hash,
+                    rgba_lz4,
+                });
+            }
+        }
+
+        self.have_first = true;
+        (ops, miss_count, total_tiles)
+    }
+}
+
+fn send_rgba_via_tiles_or_jpeg(
+    tiles: &mut TileGridEncoder,
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    max_width: u16,
+    frame_ack: &SharedFrameAck,
+    next_frame_id: &mut u64,
+    outbox: &Outbox,
+) -> bool {
+    let (ops, miss_count, total_tiles) = tiles.encode_tiles(rgba);
+    if ops.is_empty() {
+        return true;
+    }
+
+    let fid = *next_frame_id;
+    frame_ack.record_sent(fid);
+    let srtt = frame_ack.srtt_ms();
+
+    let sent_ok = if srtt >= 220.0
+        && miss_count.saturating_mul(100) > total_tiles.saturating_mul(60)
+        && let Some(jpeg) = encode_rgba_patch_jpeg(rgba, width, height, max_width.min(1280), 58)
+    {
+        outbox.send_bulk(HostMsg::GuiFrameJpeg {
+            win_id: WAYLAND_DESKTOP_WIN_ID,
+            frame_id: fid,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            jpeg,
+        })
+    } else {
+        outbox.send_bulk(HostMsg::GuiTileFrame {
+            frame_id: fid,
+            screen_w: u32::from(width),
+            screen_h: u32::from(height),
+            ops,
+        })
+    };
+
+    if sent_ok {
+        *next_frame_id += 1;
+    }
+    sent_ok
+}
+
+struct ScreencopyState {
+    outputs: Vec<WaylandOutputInfo>,
+    format: Option<wl_shm::Format>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    buffer_done: bool,
+    y_invert: bool,
+    ready: bool,
+    failed: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ScreencopyState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlOutput, usize> for ScreencopyState {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(*idx) else { return };
+        match event {
+            wl_output::Event::Mode { flags, width, height, .. } => {
+                if let WEnum::Value(f) = flags
+                    && f.contains(wl_output::Mode::Current)
+                {
+                    info.mode_w = width;
+                    info.mode_h = height;
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                info.scale = factor.max(1);
+            }
+            wl_output::Event::Name { name } => {
+                if info.name.is_none() {
+                    info.name = Some(name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for ScreencopyState {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        idx: &usize,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(*idx) else { return };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                info.xdg_x = Some(x);
+                info.xdg_y = Some(y);
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                info.xdg_w = Some(width);
+                info.xdg_h = Some(height);
+            }
+            zxdg_output_v1::Event::Name { name } => {
+                info.name = Some(name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for ScreencopyState {
+    fn event(
+        state: &mut Self,
+        frame: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer { format, width, height, stride } => {
+                if let WEnum::Value(fmt) = format {
+                    state.format = Some(fmt);
+                }
+                state.width = width;
+                state.height = height;
+                state.stride = stride;
+                if frame.version() < 3 {
+                    state.buffer_done = true;
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                state.buffer_done = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                if let WEnum::Value(f) = flags {
+                    state.y_invert = f.contains(ScreencopyFlags::YInvert);
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                state.ready = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                state.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(ScreencopyState: ignore WlShm);
+wayland_client::delegate_noop!(ScreencopyState: ignore WlShmPool);
+wayland_client::delegate_noop!(ScreencopyState: ignore WlBuffer);
+wayland_client::delegate_noop!(ScreencopyState: ignore ZwlrScreencopyManagerV1);
+wayland_client::delegate_noop!(ScreencopyState: ignore ZxdgOutputManagerV1);
+
+struct ShmFrameBuffer {
+    _fd: OwnedFd,
+    ptr: *mut u8,
+    byte_len: usize,
+    format: wl_shm::Format,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+}
+
+impl Drop for ShmFrameBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        if !self.ptr.is_null() && self.byte_len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.byte_len);
+            }
+        }
+    }
+}
+
+impl ShmFrameBuffer {
+    fn new(
+        shm: &WlShm,
+        qh: &QueueHandle<ScreencopyState>,
+        format: wl_shm::Format,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<Self, String> {
+        let byte_len = (stride as usize).saturating_mul(height as usize).max(4);
+        let name = std::ffi::CString::new("pane-screencopy").map_err(|e| e.to_string())?;
+        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+        }
+        let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), byte_len as libc::off_t) } < 0 {
+            return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!("mmap: {}", std::io::Error::last_os_error()));
+        }
+        let pool = shm.create_pool(fd.as_fd(), byte_len as i32, qh, ());
+        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
+        Ok(Self {
+            _fd: fd,
+            ptr: ptr.cast(),
+            byte_len,
+            format,
+            width,
+            height,
+            stride,
+            pool,
+            buffer,
+        })
+    }
+
+    fn copy_to_rgba(&self, y_invert: bool, out_rgba: &mut Vec<u8>) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = self.stride as usize;
+        let needed = w * h * 4;
+        if out_rgba.len() != needed {
+            out_rgba.resize(needed, 255);
+        }
+        let src = unsafe { std::slice::from_raw_parts(self.ptr, self.byte_len) };
+        let bgrx = matches!(self.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
+        let bgra_be = matches!(self.format, wl_shm::Format::Bgra8888 | wl_shm::Format::Bgrx8888);
+
+        for dst_y in 0..h {
+            let src_y = if y_invert { h - 1 - dst_y } else { dst_y };
+            let src_row = &src[src_y * stride..src_y * stride + w * 4];
+            let dst_row = &mut out_rgba[dst_y * w * 4..(dst_y + 1) * w * 4];
+            if bgrx {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else if bgra_be {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[1];
+                    d[1] = s[2];
+                    d[2] = s[3];
+                    d[3] = 255;
+                }
+            } else {
+                // Abgr8888 / Xbgr8888 (little-endian RGBA)
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+        }
+    }
+}
+
+fn try_run_screencopy_loop(
+    active: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    outbox: &Outbox,
+    wayland_input: &SharedWaylandInput,
+    wayland_meta: &SharedWaylandStreamMeta,
+    monitor_index: Option<u32>,
+    preferred_name: Option<&str>,
+    max_width: u16,
+    frame_ack: &SharedFrameAck,
+    hypr_monitors: &[HyprMonitor],
+) -> Result<(), String> {
+    let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+    let (globals, mut event_queue) =
+        registry_queue_init::<ScreencopyState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
+    let qh = event_queue.handle();
+
+    let screencopy_mgr: ZwlrScreencopyManagerV1 = globals
+        .bind(&qh, 1..=3, ())
+        .map_err(|e| format!("bind zwlr_screencopy_manager_v1: {e}"))?;
+    let shm: WlShm = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|e| format!("bind wl_shm: {e}"))?;
+    let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+
+    let mut state = ScreencopyState {
+        outputs: Vec::new(),
+        format: None,
+        width: 0,
+        height: 0,
+        stride: 0,
+        buffer_done: false,
+        y_invert: false,
+        ready: false,
+        failed: false,
+    };
+    let registry = globals.registry();
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let idx = state.outputs.len();
+            let ver = global.version.min(4);
+            let wl_out: WlOutput = registry.bind(global.name, ver, &qh, idx);
+            if let Some(ref xdg_mgr) = xdg_output_mgr {
+                let _ = xdg_mgr.get_xdg_output(&wl_out, &qh, idx);
+            }
+            state.outputs.push(WaylandOutputInfo::new(wl_out));
+        }
+    }
+    if state.outputs.is_empty() {
+        return Err("no wl_output globals".to_owned());
+    }
+    let _ = event_queue.roundtrip(&mut state);
+    let _ = event_queue.roundtrip(&mut state);
+
+    let geoms: Vec<OutputGeometry> = if !hypr_monitors.is_empty() {
+        state
+            .outputs
+            .iter()
+            .map(|o| {
+                let g = o.to_geometry();
+                if let Some(hm) = hypr_monitors.iter().find(|h| g.name.as_deref() == Some(h.name.as_str())) {
+                    hm.to_output_geometry()
+                } else {
+                    g
+                }
+            })
+            .collect()
+    } else {
+        state.outputs.iter().map(WaylandOutputInfo::to_geometry).collect()
+    };
+
+    let mut target_idx = select_target_output(
+        &geoms,
+        geoms.first().map(|g| g.w as u32).unwrap_or(1920),
+        geoms.first().map(|g| g.h as u32).unwrap_or(1080),
+        None,
+        monitor_index,
+        preferred_name,
+        hypr_monitors,
+    )
+    .unwrap_or(0);
+
+    let mut cur_w = geoms[target_idx].mode_w.max(geoms[target_idx].w).max(1) as u16;
+    let mut cur_h = geoms[target_idx].mode_h.max(geoms[target_idx].h).max(1) as u16;
+    *wayland_meta.lock().unwrap_or_else(|p| p.into_inner()) = Some(WaylandStreamMeta {
+        stream_w: u32::from(cur_w),
+        stream_h: u32::from(cur_h),
+        native_w: u32::from(cur_w),
+        native_h: u32::from(cur_h),
+        stream_pos: None,
+        monitor_index,
+        pw_output_name: geoms[target_idx].name.clone(),
+        requested_monitor: None,
+    });
+
+    let (wi, monitors, active_name) = connect_wayland_input(
+        u32::from(cur_w),
+        u32::from(cur_h),
+        u32::from(cur_w),
+        u32::from(cur_h),
+        None,
+        monitor_index,
+        geoms[target_idx].name.as_deref(),
+    )?;
+    *lock_wayland_input(wayland_input) = Some(wi);
+    outbox.send(HostMsg::PointerMonitors {
+        monitors,
+        active: active_name.clone(),
+    });
+    outbox.send(HostMsg::TargetMonitorChanged { monitor_name: active_name });
+    outbox.send(HostMsg::GuiWindowOpened {
+        win_id: WAYLAND_DESKTOP_WIN_ID,
+        title: "Live Desktop (Wayland)".into(),
+        width: cur_w,
+        height: cur_h,
+    });
+
+    log!(
+        "starting native zwlr_screencopy_manager_v1 capture on {:?} ({}x{}, 64x64 tiles)",
+        geoms[target_idx].name,
+        cur_w,
+        cur_h
+    );
+
+    let mut shm_buf: Option<ShmFrameBuffer> = None;
+    let mut rgba_buf = Vec::new();
+    let mut tiles = TileGridEncoder::new(cur_w, cur_h);
+    let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
+
+    while !stop.load(Ordering::Relaxed) {
+        let tick_start = Instant::now();
+        if !active.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        // Handle live 1-click monitor switch (`SetActiveMonitor`) without reconnecting.
+        let req_mon = wayland_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|m| m.requested_monitor.take());
+        if let Some(req_name) = req_mon
+            && let Some(new_idx) = geoms.iter().position(|g| g.name.as_deref() == Some(req_name.as_str()))
+        {
+            target_idx = new_idx;
+            let nw = geoms[target_idx].mode_w.max(geoms[target_idx].w).max(1) as u16;
+            let nh = geoms[target_idx].mode_h.max(geoms[target_idx].h).max(1) as u16;
+            if let Ok(mut meta) = wayland_meta.lock()
+                && let Some(m) = meta.as_mut()
+            {
+                m.stream_w = u32::from(nw);
+                m.stream_h = u32::from(nh);
+                m.native_w = u32::from(nw);
+                m.native_h = u32::from(nh);
+                m.pw_output_name = geoms[target_idx].name.clone();
+            }
+            if (nw, nh) != (cur_w, cur_h) {
+                cur_w = nw;
+                cur_h = nh;
+                tiles = TileGridEncoder::new(cur_w, cur_h);
+                outbox.send(HostMsg::GuiWindowOpened {
+                    win_id: WAYLAND_DESKTOP_WIN_ID,
+                    title: "Live Desktop (Wayland)".into(),
+                    width: cur_w,
+                    height: cur_h,
+                });
+            }
+            if let Ok((wi, mons, act)) = connect_wayland_input(
+                u32::from(cur_w),
+                u32::from(cur_h),
+                u32::from(cur_w),
+                u32::from(cur_h),
+                None,
+                monitor_index,
+                geoms[target_idx].name.as_deref(),
+            ) {
+                *lock_wayland_input(wayland_input) = Some(wi);
+                outbox.send(HostMsg::PointerMonitors { monitors: mons, active: act.clone() });
+                outbox.send(HostMsg::TargetMonitorChanged { monitor_name: act });
+            }
+        }
+
+        if !frame_ack.wait_for_credit(next_frame_id, MAX_IN_FLIGHT_FRAMES, stop) {
+            break;
+        }
+
+        state.format = None;
+        state.buffer_done = false;
+        state.y_invert = false;
+        state.ready = false;
+        state.failed = false;
+
+        let frame = screencopy_mgr.capture_output(0, &state.outputs[target_idx]._wl_output, &qh, ());
+        let _ = conn.flush();
+
+        while !state.buffer_done && !state.failed && !stop.load(Ordering::Relaxed) {
+            if event_queue.blocking_dispatch(&mut state).is_err() {
+                state.failed = true;
+                break;
+            }
+        }
+        if state.failed || stop.load(Ordering::Relaxed) {
+            frame.destroy();
+            if state.failed {
+                return Err("screencopy buffer negotiation failed".to_owned());
+            }
+            break;
+        }
+
+        let fmt = state.format.unwrap_or(wl_shm::Format::Xrgb8888);
+        let fw = state.width.max(1);
+        let fh = state.height.max(1);
+        let stride = state.stride.max(fw * 4);
+
+        let needs_realloc = shm_buf.as_ref().is_none_or(|b| {
+            b.format != fmt || b.width != fw || b.height != fh || b.stride != stride
+        });
+        if needs_realloc {
+            shm_buf = Some(ShmFrameBuffer::new(&shm, &qh, fmt, fw, fh, stride)?);
+        }
+        let buf = shm_buf.as_ref().expect("shm_buf initialized");
+        frame.copy(&buf.buffer);
+        let _ = conn.flush();
+
+        while !state.ready && !state.failed && !stop.load(Ordering::Relaxed) {
+            if event_queue.blocking_dispatch(&mut state).is_err() {
+                state.failed = true;
+                break;
+            }
+        }
+        frame.destroy();
+
+        if state.failed || stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if (fw as u16, fh as u16) != (cur_w, cur_h) {
+            cur_w = fw as u16;
+            cur_h = fh as u16;
+            tiles = TileGridEncoder::new(cur_w, cur_h);
+            outbox.send(HostMsg::GuiWindowOpened {
+                win_id: WAYLAND_DESKTOP_WIN_ID,
+                title: "Live Desktop (Wayland)".into(),
+                width: cur_w,
+                height: cur_h,
+            });
+        }
+
+        buf.copy_to_rgba(state.y_invert, &mut rgba_buf);
+        if !send_rgba_via_tiles_or_jpeg(
+            &mut tiles,
+            &rgba_buf,
+            cur_w,
+            cur_h,
+            max_width,
+            frame_ack,
+            &mut next_frame_id,
+            outbox,
+        ) {
+            break;
+        }
+
+        let elapsed = tick_start.elapsed();
+        if elapsed < Duration::from_millis(33) {
+            thread::sleep(Duration::from_millis(33) - elapsed);
+        }
+    }
+
+    Ok(())
+}
 /// Adaptive encoding choice based on live smoothed RTT (`srtt_ms`) and dirty area %.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaptivePatchMode {
@@ -2874,5 +3575,39 @@ mod tests {
             adaptive_encoding_params(300.0, 80, 1920, 1280),
             AdaptivePatchMode::Jpeg { max_jpeg_width: 1280, quality: 58, needs_settle: true }
         );
+    }
+
+    #[test]
+    fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
+        let mut enc = TileGridEncoder::new(128, 64);
+        let frame_a = vec![10u8; 128 * 64 * 4];
+        let (ops1, misses1, total) = enc.encode_tiles(&frame_a);
+        assert_eq!(total, 2);
+        assert_eq!(misses1, 2);
+        assert_eq!(ops1.len(), 2);
+
+        // Identical frame: 0 ops emitted.
+        let (ops_idle, misses_idle, _) = enc.encode_tiles(&frame_a);
+        assert!(ops_idle.is_empty());
+        assert_eq!(misses_idle, 0);
+
+        // Mutate only tile (1, 0) -> only 1 tile emitted, tile (0, 0) untouched.
+        let mut frame_b = frame_a.clone();
+        for dy in 0..64 {
+            for dx in 64..128 {
+                let off = (dy * 128 + dx) * 4;
+                frame_b[off] = 200;
+            }
+        }
+        let (ops2, misses2, _) = enc.encode_tiles(&frame_b);
+        assert_eq!(misses2, 1);
+        assert_eq!(ops2.len(), 1);
+        assert!(matches!(ops2[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));
+
+        // Revert back to frame_a: tile (1, 0) hits the 24-entry temporal pattern cache!
+        let (ops3, misses3, _) = enc.encode_tiles(&frame_a);
+        assert_eq!(misses3, 0);
+        assert_eq!(ops3.len(), 1);
+        assert!(matches!(ops3[0], pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }));
     }
 }

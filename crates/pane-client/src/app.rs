@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
-use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, WAYLAND_DESKTOP_WIN_ID};
+use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TileOp, WAYLAND_DESKTOP_WIN_ID};
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
@@ -140,6 +140,9 @@ pub struct PaneApp {
     active_pointer_monitor: Option<String>,
     /// Available pointer monitor connector names reported by host.
     pointer_monitors: Vec<String>,
+    /// Per-tile-slot 24-entry temporal pattern hash cache (`(hash, ColorImage)`).
+    tile_cache: Vec<VecDeque<(u64, egui::ColorImage)>>,
+    tile_cache_dims: (usize, usize),
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -220,6 +223,8 @@ impl PaneApp {
             pointer_monitor_override: None,
             active_pointer_monitor: None,
             pointer_monitors: Vec::new(),
+            tile_cache: Vec::new(),
+            tile_cache_dims: (0, 0),
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -659,16 +664,20 @@ impl PaneApp {
             }
             HostMsg::GuiWindowOpened { win_id, title, width, height } => {
                 if win_id == WAYLAND_DESKTOP_WIN_ID {
-                    self.stream_size = Some((width, height));
-                    let init = egui::ColorImage::filled(
-                        [width.max(1) as usize, height.max(1) as usize],
-                        theme::BG_TERM,
-                    );
-                    self.desktop_tex = Some(ctx.load_texture(
-                        "live_desktop_frame",
-                        init,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    if self.stream_size != Some((width, height)) {
+                        self.stream_size = Some((width, height));
+                        let init = egui::ColorImage::filled(
+                            [width.max(1) as usize, height.max(1) as usize],
+                            theme::BG_TERM,
+                        );
+                        self.desktop_tex = Some(ctx.load_texture(
+                            "live_desktop_frame",
+                            init,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                        self.tile_cache.clear();
+                        self.tile_cache_dims = (0, 0);
+                    }
                     self.live_desktop_active = true;
                 } else if let Some(existing) = self.gui_windows.iter_mut().find(|g| g.id == win_id) {
                     existing.title = title;
@@ -799,6 +808,81 @@ impl PaneApp {
             HostMsg::PointerMonitors { monitors, active } => {
                 self.pointer_monitors = monitors;
                 self.active_pointer_monitor = active;
+                ctx.request_repaint();
+            }
+            HostMsg::GuiTileFrame { frame_id, screen_w, screen_h, ops } => {
+                if frame_id > 0 {
+                    out.push(ClientMsg::FrameAck { frame_id });
+                }
+                let sw = (screen_w as usize).max(1);
+                let sh = (screen_h as usize).max(1);
+                let sz = (sw as u16, sh as u16);
+                if self.stream_size != Some(sz) {
+                    self.stream_size = Some(sz);
+                    let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
+                    self.desktop_tex = Some(ctx.load_texture(
+                        "live_desktop_frame",
+                        init,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.tile_cache.clear();
+                    self.tile_cache_dims = (0, 0);
+                }
+                let cols = sw.div_ceil(64);
+                let rows = sh.div_ceil(64);
+                if self.tile_cache_dims != (cols, rows) {
+                    self.tile_cache = (0..cols * rows)
+                        .map(|_| VecDeque::with_capacity(24))
+                        .collect();
+                    self.tile_cache_dims = (cols, rows);
+                }
+                let tex = self.desktop_tex.get_or_insert_with(|| {
+                    let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
+                    ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
+                });
+                for op in ops {
+                    match op {
+                        TileOp::CachedRef { tile_x, tile_y, hash } => {
+                            let tx = tile_x as usize;
+                            let ty = tile_y as usize;
+                            let slot = ty * cols + tx;
+                            if let Some(hist) = self.tile_cache.get(slot)
+                                && let Some((_, ci)) = hist.iter().find(|(h, _)| *h == hash)
+                            {
+                                let px = tx * 64;
+                                let py = ty * 64;
+                                if px < sw && py < sh {
+                                    tex.set_partial([px, py], ci.clone(), egui::TextureOptions::LINEAR);
+                                }
+                            }
+                        }
+                        TileOp::Pixels { tile_x, tile_y, hash, rgba_lz4 } => {
+                            let tx = tile_x as usize;
+                            let ty = tile_y as usize;
+                            let px = tx * 64;
+                            let py = ty * 64;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(64);
+                            let th = (sh - py).min(64);
+                            if let Ok(rgba) = lz4_flex::decompress_size_prepended(&rgba_lz4)
+                                && rgba.len() == tw * th * 4
+                            {
+                                let ci = egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
+                                let slot = ty * cols + tx;
+                                if let Some(hist) = self.tile_cache.get_mut(slot) {
+                                    if hist.len() >= 24 {
+                                        hist.pop_front();
+                                    }
+                                    hist.push_back((hash, ci.clone()));
+                                }
+                                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                            }
+                        }
+                    }
+                }
+                self.live_desktop_active = true;
                 ctx.request_repaint();
             }
             HostMsg::TelemetryUpdate { cpu_percent, mem_used_mb, load_avg, per_core, uptime_secs } => {
@@ -2549,7 +2633,7 @@ impl PaneApp {
         };
         self.pointer_monitor_override = Some(next.clone());
         self.active_pointer_monitor = Some(next.clone());
-        self.send(ClientMsg::SetPointerMonitor(next));
+        self.send(ClientMsg::SetActiveMonitor(next));
     }
 }
 

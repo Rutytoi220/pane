@@ -73,10 +73,8 @@ pub enum ClientMsg {
     ResizeDesktopView { win_id: u32, width: u16, height: u16 },
     /// Acknowledge receipt of a desktop frame for in-flight credit flow control.
     FrameAck { frame_id: u64 },
-    /// Manually override (or reset to Auto with `None`) the target monitor for virtual pointer input.
-    SetTargetMonitor { monitor_name: Option<String> },
-    /// Switch the virtual pointer target monitor by connector name and persist it.
-    SetPointerMonitor(String),
+    /// Switch the active monitor (both video output and pointer target) by connector name.
+    SetActiveMonitor(String),
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
@@ -163,12 +161,23 @@ pub enum HostMsg {
     GuiWindowDamage { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
     /// JPEG-encoded pixel patch (or full frame) for a streamed desktop / GUI window.
     GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
+    /// Batched 64x64 dirty-tile update for Live Desktop.
+    GuiTileFrame { frame_id: u64, screen_w: u32, screen_h: u32, ops: Vec<TileOp> },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
     /// Active target monitor name for Wayland virtual pointer scoping (`None` if unscoped).
     TargetMonitorChanged { monitor_name: Option<String> },
     /// Available monitor names and currently active pointer monitor on Live Desktop attach/switch.
     PointerMonitors { monitors: Vec<String>, active: Option<String> },
+}
+
+/// One 64x64 tile update inside [`HostMsg::GuiTileFrame`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TileOp {
+    /// Reuse a tile from this slot's recent 24-entry temporal hash cache.
+    CachedRef { tile_x: u16, tile_y: u16, hash: u64 },
+    /// New LZ4-compressed RGBA tile pixels (`<= 64x64`).
+    Pixels { tile_x: u16, tile_y: u16, hash: u64, rgba_lz4: Vec<u8> },
 }
 
 /// Summary of one remote process from `/proc`.
