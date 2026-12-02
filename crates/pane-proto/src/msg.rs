@@ -155,6 +155,8 @@ pub enum HostMsg {
     GuiWindowResized { win_id: u32, width: u16, height: u16 },
     /// LZ4-compressed RGBA pixel patch for a damaged sub-rectangle of a GUI window.
     GuiWindowDamage { win_id: u32, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
+    /// Full-frame JPEG-encoded update for a streamed desktop / GUI window.
+    GuiFrameJpeg { win_id: u32, width: u16, height: u16, jpeg: Vec<u8> },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
 }

@@ -33,7 +33,10 @@ use crate::outbox::Outbox;
 use crate::terminal::TerminalManager;
 
 fn main() {
-    if let Some(arg) = std::env::args().nth(1) {
+    let mut max_width: u16 = 1280;
+    let mut max_height: u16 = 720;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => {
                 eprintln!("pane-host {} (protocol v{PROTOCOL_VERSION})", env!("CARGO_PKG_VERSION"));
@@ -42,10 +45,21 @@ fn main() {
             "--help" | "-h" => {
                 eprintln!(
                     "pane-host {}\n\nHeadless pane agent. Speaks the pane binary protocol on stdin/stdout.\n\
-                     It is normally launched by the `pane` client, e.g. `ssh -T user@host pane-host`.",
+                     Options:\n  --max-width <PX>   Max Live Desktop stream width (default: 1280)\n  \
+                     --max-height <PX>  Max Live Desktop stream height (default: 720)",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
+            }
+            "--max-width" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                    max_width = v.max(160);
+                }
+            }
+            "--max-height" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                    max_height = v.max(120);
+                }
             }
             other => log!("ignoring unknown argument {other:?}"),
         }
@@ -55,7 +69,7 @@ fn main() {
 
     let outbox = Outbox::spawn(io::stdout());
     let terminals = TerminalManager::spawn(outbox.clone());
-    let gui = gui_bridge::GuiBridge::spawn(outbox.clone());
+    let gui = gui_bridge::GuiBridge::spawn(outbox.clone(), max_width, max_height);
     let mut proc_mon = processes::ProcessMonitor::new();
     let mut telemetry_started = false;
 

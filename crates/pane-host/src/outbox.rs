@@ -8,6 +8,7 @@
 //! applies natural back-pressure to file readers.
 
 use std::io::{BufWriter, Write};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
@@ -20,18 +21,29 @@ const BULK_QUEUE_DEPTH: usize = 32;
 pub struct Outbox {
     control: Sender<HostMsg>,
     bulk: Sender<HostMsg>,
-    handle: std::sync::Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    desktop_notify: Sender<()>,
+    desktop_slot: Arc<Mutex<Option<HostMsg>>>,
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Outbox {
     pub fn spawn<W: Write + Send + 'static>(sink: W) -> Self {
         let (control, control_rx) = unbounded();
         let (bulk, bulk_rx) = bounded(BULK_QUEUE_DEPTH);
+        let (desktop_notify, desktop_rx) = bounded(1);
+        let desktop_slot = Arc::new(Mutex::new(None));
+        let slot_bg = Arc::clone(&desktop_slot);
         let handle = std::thread::Builder::new()
             .name("stdout-writer".into())
-            .spawn(move || writer_loop(sink, control_rx, bulk_rx))
+            .spawn(move || writer_loop(sink, control_rx, bulk_rx, desktop_rx, slot_bg))
             .expect("spawn writer thread");
-        Self { control, bulk, handle: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))) }
+        Self {
+            control,
+            bulk,
+            desktop_notify,
+            desktop_slot,
+            handle: Arc::new(Mutex::new(Some(handle))),
+        }
     }
 
     /// Queue a latency-sensitive message.
@@ -43,6 +55,21 @@ impl Outbox {
     /// Returns `false` if the writer has gone away (client disconnected).
     pub fn send_bulk(&self, msg: HostMsg) -> bool {
         self.bulk.send(msg).is_ok()
+    }
+
+    /// Replace any unsent desktop keyframe (e.g. `GuiFrameJpeg`) in the
+    /// single-slot buffer so stale frames never pile up when the link is busy.
+    /// Returns `false` if the writer has gone away.
+    pub fn send_latest_desktop(&self, msg: HostMsg) -> bool {
+        if let Ok(mut guard) = self.desktop_slot.lock() {
+            *guard = Some(msg);
+        } else {
+            return false;
+        }
+        match self.desktop_notify.try_send(()) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => true,
+            Err(crossbeam_channel::TrySendError::Disconnected(())) => false,
+        }
     }
 
     /// Flush everything queued so far and stop the writer thread.
@@ -60,20 +87,37 @@ impl Outbox {
     }
 }
 
-fn writer_loop<W: Write>(sink: W, control: Receiver<HostMsg>, bulk: Receiver<HostMsg>) {
+fn writer_loop<W: Write>(
+    sink: W,
+    control: Receiver<HostMsg>,
+    bulk: Receiver<HostMsg>,
+    desktop_rx: Receiver<()>,
+    desktop_slot: Arc<Mutex<Option<HostMsg>>>,
+) {
     let mut out = BufWriter::with_capacity(256 * 1024, sink);
     loop {
         let msg = match control.try_recv() {
             Ok(m) => m,
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {
-                // Nothing urgent pending: flush, then wait on either queue.
-                if out.flush().is_err() {
-                    break;
-                }
-                select! {
-                    recv(control) -> m => match m { Ok(m) => m, Err(_) => break },
-                    recv(bulk) -> m => match m { Ok(m) => m, Err(_) => continue },
+                if let Some(desktop_msg) = desktop_slot.lock().ok().and_then(|mut g| g.take()) {
+                    desktop_msg
+                } else {
+                    // Nothing urgent pending: flush, then wait on any queue.
+                    if out.flush().is_err() {
+                        break;
+                    }
+                    select! {
+                        recv(control) -> m => match m { Ok(m) => m, Err(_) => break },
+                        recv(desktop_rx) -> r => match r {
+                            Ok(()) => match desktop_slot.lock().ok().and_then(|mut g| g.take()) {
+                                Some(m) => m,
+                                None => continue,
+                            },
+                            Err(_) => continue,
+                        },
+                        recv(bulk) -> m => match m { Ok(m) => m, Err(_) => continue },
+                    }
                 }
             }
         };
