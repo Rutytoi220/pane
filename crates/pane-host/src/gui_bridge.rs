@@ -346,6 +346,9 @@ fn bridge_loop(
                 if let Some(st) = x11.as_mut() {
                     st.poll_events(&outbox);
                     st.flush_damage(&outbox);
+                    if let Some(wi) = lock_wayland_input(&st.wayland_input).as_ref() {
+                        wi.expire_idle_pointer();
+                    }
                 }
             }
         }
