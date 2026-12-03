@@ -21,7 +21,10 @@ pub use frame::{
     COMPRESS_THRESHOLD, FLAG_LZ4, FrameDecoder, FrameError, HEADER_LEN, MAX_FRAME_LEN, decode_payload,
     encode_frame, read_frame, write_frame,
 };
-pub use msg::{ClientMsg, ContainerInfo, DirEntry, HostMsg, MonitorInfo, PROTOCOL_VERSION, ProcessInfo, ServiceAction, ServiceInfo, TileOp};
+pub use msg::{
+    ClientMsg, ContainerInfo, DirEntry, HostMsg, MonitorInfo, PROTOCOL_VERSION, ProcessInfo,
+    ServiceAction, ServiceInfo, TILE_CACHE_CAP, TILE_SIZE, TileOp,
+};
 
 /// Reserved window ID for the full Wayland desktop stream. Both client and host
 /// use this sentinel to route input to `WaylandDesktop` (EIS inject) or the

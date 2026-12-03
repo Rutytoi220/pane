@@ -163,7 +163,7 @@ pub enum HostMsg {
     GuiWindowDamage { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
     /// JPEG-encoded pixel patch (or full frame) for a streamed desktop / GUI window.
     GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
-    /// Batched 64x64 dirty-tile update for Live Desktop.
+    /// Batched 32x32 dirty-tile update for Live Desktop.
     GuiTileFrame { frame_id: u64, screen_w: u32, screen_h: u32, ops: Vec<TileOp> },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
@@ -173,13 +173,18 @@ pub enum HostMsg {
     PointerMonitors { monitors: Vec<String>, active: Option<String> },
 }
 
-/// One 64x64 tile update inside [`HostMsg::GuiTileFrame`].
+/// Spatial tile edge length (`32x32` pixels) for [`HostMsg::GuiTileFrame`].
+pub const TILE_SIZE: usize = 32;
+/// Per-tile temporal pattern ring capacity (`128` entries = >4s at 30 FPS).
+pub const TILE_CACHE_CAP: usize = 128;
+
+/// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TileOp {
-    /// Reuse a tile from this slot's recent 24-entry temporal hash cache.
+    /// Reuse a tile from this slot's recent 128-entry temporal quantized hash cache.
     CachedRef { tile_x: u16, tile_y: u16, hash: u64 },
-    /// New LZ4-compressed RGBA tile pixels (`<= 64x64`).
-    Pixels { tile_x: u16, tile_y: u16, hash: u64, rgba_lz4: Vec<u8> },
+    /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
+    Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
 }
 
 /// Summary of one remote process from `/proc`.
