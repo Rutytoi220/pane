@@ -7,6 +7,7 @@ mod launcher;
 mod metrics;
 mod monitor_view;
 mod processes_view;
+mod recent_hosts;
 mod services_view;
 mod terminal_view;
 mod theme;
@@ -20,7 +21,6 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 use clap::Parser;
 
-const DEFAULT_TARGET: &str = "rutytoi@100.100.33.5";
 const DETACH_ENV: &str = "PANE_DETACHED";
 
 /// Which local key (if any) aliases to remote `Super` (`KEY_LEFTMETA`).
@@ -50,9 +50,8 @@ impl SuperAlias {
 #[command(name = "pane", version, about)]
 struct Args {
     /// SSH destination (e.g. `user@host` or an `~/.ssh/config` host alias).
-    /// Defaults to `rutytoi@100.100.33.5` unless `--demo` is passed.
-    #[arg(default_value = DEFAULT_TARGET)]
-    target: String,
+    /// When omitted (and `--demo` is not passed), opens the Recent Hosts launcher.
+    target: Option<String>,
 
     /// Path to `pane-host` on the remote machine.
     #[arg(long, default_value = "pane-host")]
@@ -110,15 +109,15 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     let mode = if args.demo {
-        transport::LaunchMode::Demo {
+        Some(transport::LaunchMode::Demo {
             host_bin_override: (args.host_bin != "pane-host").then(|| args.host_bin.clone()),
-        }
+        })
     } else {
-        transport::LaunchMode::Ssh {
-            target: args.target.clone(),
+        args.target.clone().map(|target| transport::LaunchMode::Ssh {
+            target,
             host_bin: args.host_bin.clone(),
             ssh_opts: args.ssh_opts.clone(),
-        }
+        })
     };
 
     let gui = !args.shell;
@@ -129,7 +128,9 @@ fn main() -> Result<()> {
         // terminal is available) prompt for a password to install the key. Runs
         // before the GUI starts so the terminal prompt works in both `--foreground`
         // and default (detached) modes.
-        transport::preflight(&mode, args.trust_new_host);
+        if let Some(ref launch_mode) = mode {
+            transport::preflight(launch_mode, args.trust_new_host);
+        }
         if !args.foreground {
             // Detach the GUI into its own session so the shell prompt returns
             // immediately (no tiling alongside the GUI on Hyprland).
@@ -144,12 +145,17 @@ fn main() -> Result<()> {
     let super_alias = args.super_alias.unwrap_or_else(SuperAlias::default_for_env);
     let show_stats = args.show_stats;
     let monitor_name = args.monitor.clone();
+    let ssh_host_bin = args.host_bin.clone();
+    let ssh_opts = args.ssh_opts.clone();
     let hyper_alias = args.hyper_alias.unwrap_or(if args.caps_to_hyper {
         gui_window_view::HyperAlias::CapsLock
     } else {
         gui_window_view::HyperAlias::None
     });
-    let title = format!("pane - {}", mode.label());
+    let title = match &mode {
+        Some(m) => format!("pane - {}", m.label()),
+        None => "pane - Recent Hosts".to_owned(),
+    };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&title)
@@ -170,6 +176,8 @@ fn main() -> Result<()> {
             Ok(Box::new(app::PaneApp::new(
                 cc.egui_ctx.clone(),
                 mode,
+                ssh_host_bin,
+                ssh_opts,
                 !shell,
                 terminal,
                 trust_new_host,
@@ -265,13 +273,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_defaults_to_default_target() {
+    fn cli_defaults_to_none_target_for_recent_hosts_picker() {
         let a = Args::try_parse_from(["pane"]).unwrap();
         assert!(!a.demo);
         assert!(!a.foreground);
         assert!(!a.terminal);
         assert!(!a.trust_new_host);
-        assert_eq!(a.target, DEFAULT_TARGET);
+        assert_eq!(a.target, None);
         assert_eq!(a.host_bin, "pane-host");
     }
 
@@ -283,7 +291,7 @@ mod tests {
 
         let custom = Args::try_parse_from(["pane", "otheruser@otherhost", "--host-bin", "/opt/pane-host"]).unwrap();
         assert!(!custom.demo);
-        assert_eq!(custom.target, "otheruser@otherhost");
+        assert_eq!(custom.target.as_deref(), Some("otheruser@otherhost"));
         assert_eq!(custom.host_bin, "/opt/pane-host");
     }
 

@@ -29,6 +29,10 @@ use crate::launcher::{AppLauncher, LauncherAction, spawn_remote_gui_app};
 use crate::metrics::SessionMetrics;
 use crate::monitor_view::{HostInfo, SystemMonitor, TelemetryState};
 use crate::processes_view::ProcessManager;
+use crate::recent_hosts::{
+    RecentHost, format_relative_time, load_recent_hosts, now_epoch_secs, record_recent_host,
+    remove_recent_host, save_recent_hosts,
+};
 use crate::services_view::ServiceManager;
 use crate::terminal_view::{TerminalPane, show_terminal};
 use crate::theme;
@@ -58,7 +62,15 @@ enum ConnectAction {
 }
 
 pub struct PaneApp {
-    mode: LaunchMode,
+    mode: Option<LaunchMode>,
+    ssh_host_bin: String,
+    ssh_opts: Vec<String>,
+    recent_hosts_open: bool,
+    recent_hosts: Vec<RecentHost>,
+    recent_hosts_sel: usize,
+    recent_hosts_input: String,
+    recent_hosts_focus_input: bool,
+    recent_hosts_input_id: egui::Id,
     live_streaming: bool,
     /// Auto-open a `[TERM]` tab on connect (only when `--terminal` is passed, or
     /// in `--shell` mode). In GUI desktop mode this stays false so the Live
@@ -169,7 +181,9 @@ pub struct PaneApp {
 impl PaneApp {
     pub fn new(
         ctx: egui::Context,
-        mode: LaunchMode,
+        mode: Option<LaunchMode>,
+        ssh_host_bin: String,
+        ssh_opts: Vec<String>,
         live_streaming: bool,
         auto_terminal: bool,
         trust_new_host: bool,
@@ -178,8 +192,18 @@ impl PaneApp {
         show_network_stats: bool,
         preferred_monitor: Option<String>,
     ) -> Self {
+        let recent_hosts_open = mode.is_none();
+        let recent_hosts = load_recent_hosts();
         let mut app = Self {
-            mode: mode.clone(),
+            mode,
+            ssh_host_bin,
+            ssh_opts,
+            recent_hosts_open,
+            recent_hosts,
+            recent_hosts_sel: 0,
+            recent_hosts_input: String::new(),
+            recent_hosts_focus_input: false,
+            recent_hosts_input_id: egui::Id::unique("recent_hosts_new_input"),
             live_streaming,
             auto_terminal,
             transport: None,
@@ -245,8 +269,55 @@ impl PaneApp {
             trust_new_host,
         };
 
-        app.try_connect(&ctx);
+        if app.mode.is_some() {
+            app.try_connect(&ctx);
+        }
         app
+    }
+
+    /// Switch to or connect to a new SSH `target` from the Recent Hosts launcher.
+    fn connect_to_target(&mut self, ctx: &egui::Context, target: String, saved_monitor: Option<String>) {
+        let target = target.trim().to_owned();
+        if target.is_empty() {
+            return;
+        }
+        self.transport = None;
+        self.host = None;
+        self.terminals.clear();
+        self.viewers.clear();
+        self.gui_windows.clear();
+        self.window_layers.clear();
+        self.active_window = None;
+        self.live_desktop_active = false;
+        self.desktop_tex = None;
+        self.stream_size = None;
+        self.desktop_image_rect = None;
+        self.monitor_attached = false;
+        self.monitors.clear();
+        self.monitor_picker_pending = 0;
+        self.pending_monitor_selection = None;
+        self.tile_cache.clear();
+        self.tile_cache_dims = (0, 0);
+        self.pointer_monitors.clear();
+        self.active_pointer_monitor = None;
+        self.last_pointer_uv = None;
+        self.connect_error = None;
+        self.disconnect_reason = None;
+        if let Some(mon) = saved_monitor {
+            self.preferred_monitor = Some(mon);
+        }
+        let launch_mode = LaunchMode::Ssh {
+            target,
+            host_bin: self.ssh_host_bin.clone(),
+            ssh_opts: self.ssh_opts.clone(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "pane - {}",
+            launch_mode.label()
+        )));
+        self.mode = Some(launch_mode);
+        self.recent_hosts_open = false;
+        self.try_connect(ctx);
     }
 
     /// Attempt to connect (idempotent). On failure, records a classified
@@ -270,7 +341,10 @@ impl PaneApp {
     /// One connection attempt: on success installs the transport and sends the
     /// handshake + first latency probe.
     fn connect_once(&mut self, ctx: &egui::Context) -> Result<(), ConnectError> {
-        let t = Transport::connect(&self.mode, ctx.clone())?;
+        let Some(ref mode) = self.mode else {
+            return Ok(());
+        };
+        let t = Transport::connect(mode, ctx.clone())?;
         t.send(ClientMsg::Hello { protocol_version: PROTOCOL_VERSION });
         t.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
         self.metrics.last_ping_sent = Some(Instant::now());
@@ -459,8 +533,10 @@ impl PaneApp {
                 out.push(ClientMsg::LaunchGuiApp { req_id, command: cmd });
             }
             LauncherAction::RunExternalGui(cmd) => {
-                let notice = spawn_remote_gui_app(&self.mode, cmd);
-                self.notify(notice, theme::ACCENT_GREEN);
+                if let Some(ref mode) = self.mode {
+                    let notice = spawn_remote_gui_app(mode, cmd);
+                    self.notify(notice, theme::ACCENT_GREEN);
+                }
             }
         }
     }
@@ -546,6 +622,15 @@ impl PaneApp {
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
             HostMsg::Welcome { hostname, os_info, cpu_cores, total_mem_mb, home_dir, .. } => {
+                if let Some(LaunchMode::Ssh { target, .. }) = &self.mode {
+                    record_recent_host(
+                        &mut self.recent_hosts,
+                        target,
+                        self.preferred_monitor.clone(),
+                        now_epoch_secs(),
+                    );
+                    save_recent_hosts(&self.recent_hosts);
+                }
                 self.host = Some(HostInfo { hostname, os_info, cpu_cores, total_mem_mb });
                 self.files.request_dir(home_dir, out);
 
@@ -944,9 +1029,12 @@ impl PaneApp {
     }
 
     /// True when the Live Desktop should receive keyboard input: it is active and
-    /// no local modal (launcher, monitor picker) currently owns focus.
+    /// no local modal (launcher, monitor picker, recent hosts) currently owns focus.
     fn desktop_keyboard_focused(&self) -> bool {
-        self.live_desktop_active && !self.launcher.open && self.monitor_picker_pending == 0
+        self.live_desktop_active
+            && !self.launcher.open
+            && self.monitor_picker_pending == 0
+            && !self.recent_hosts_open
     }
 
     /// True when `Super` (`Meta` / `KEY_LEFTMETA`) or the `RightAlt -> Super`
@@ -1004,8 +1092,8 @@ impl PaneApp {
                 }
             }
 
-            // When the monitor-selection modal is open, let it consume keyboard events first.
-            if self.monitor_picker_pending > 0 {
+            // When a modal (monitor-selection or recent hosts) is open, let it consume keyboard events first.
+            if self.monitor_picker_pending > 0 || self.recent_hosts_open {
                 return;
             }
             // F12 toggles exclusive shortcut grab when a Live Desktop is attached.
@@ -1067,10 +1155,10 @@ impl PaneApp {
             ui.horizontal(|ui| {
                 // Brand & transport mode badge.
                 ui.label(RichText::new("PANE").monospace().strong().size(14.0).color(theme::ACCENT_CYAN));
-                let (badge, badge_col) = if self.mode.is_demo() {
-                    ("DEMO", theme::ACCENT_AMBER)
-                } else {
-                    ("SSH", theme::ACCENT_GREEN)
+                let (badge, badge_col) = match &self.mode {
+                    Some(m) if m.is_demo() => ("DEMO", theme::ACCENT_AMBER),
+                    Some(_) => ("SSH", theme::ACCENT_GREEN),
+                    None => ("HOSTS", theme::ACCENT_CYAN),
                 };
                 ui.label(RichText::new(format!("[{badge}]")).monospace().size(11.0).color(badge_col));
 
@@ -1116,7 +1204,31 @@ impl PaneApp {
                     ui.label(RichText::new(&h.hostname).strong().color(theme::TEXT_PRIMARY))
                         .on_hover_text(&h.os_info);
                 } else {
-                    ui.label(RichText::new(self.mode.label()).color(theme::TEXT_MUTED));
+                    let label = self
+                        .mode
+                        .as_ref()
+                        .map(|m| m.label())
+                        .unwrap_or_else(|| "Select a host".to_owned());
+                    ui.label(RichText::new(label).color(theme::TEXT_MUTED));
+                }
+
+                let hosts_col = if self.recent_hosts_open {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                if ui
+                    .selectable_label(
+                        self.recent_hosts_open,
+                        RichText::new("Hosts").monospace().size(11.0).color(hosts_col),
+                    )
+                    .on_hover_text("Open Recent Hosts launcher / switch server")
+                    .clicked()
+                {
+                    self.recent_hosts_open = !self.recent_hosts_open;
+                    if self.recent_hosts_open {
+                        self.recent_hosts = load_recent_hosts();
+                    }
                 }
 
                 if self.show_network_stats {
@@ -1208,6 +1320,238 @@ impl PaneApp {
                 }
             });
         });
+    }
+
+    /// Render the Recent Hosts launcher modal (zero-arg startup & HUD `Hosts` switcher).
+    fn show_recent_hosts_overlay(&mut self, ctx: &egui::Context) {
+        let count = self.recent_hosts.len();
+        if count > 0 && self.recent_hosts_sel >= count {
+            self.recent_hosts_sel = count - 1;
+        }
+        let input_focused = ctx.memory(|m| m.has_focus(self.recent_hosts_input_id));
+        let can_close = self.mode.is_some();
+
+        let mut connect_idx: Option<usize> = None;
+        let mut connect_new = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut close_modal = false;
+
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                if input_focused {
+                    ctx.memory_mut(|m| m.surrender_focus(self.recent_hosts_input_id));
+                } else if can_close {
+                    close_modal = true;
+                }
+                return;
+            }
+            if input_focused {
+                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                    connect_new = true;
+                }
+                return;
+            }
+
+            if count > 0 {
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                    || i.consume_key(egui::Modifiers::NONE, Key::K)
+                {
+                    self.recent_hosts_sel = (self.recent_hosts_sel + count - 1) % count;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                    || i.consume_key(egui::Modifiers::NONE, Key::J)
+                {
+                    self.recent_hosts_sel = (self.recent_hosts_sel + 1) % count;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Delete)
+                    || i.consume_key(egui::Modifiers::NONE, Key::Backspace)
+                    || i.consume_key(egui::Modifiers::NONE, Key::X)
+                {
+                    remove_idx = Some(self.recent_hosts_sel);
+                }
+                let quick_keys = [
+                    (Key::Num1, 0usize),
+                    (Key::Num2, 1),
+                    (Key::Num3, 2),
+                    (Key::Num4, 3),
+                    (Key::Num5, 4),
+                    (Key::Num6, 5),
+                    (Key::Num7, 6),
+                    (Key::Num8, 7),
+                    (Key::Num9, 8),
+                ];
+                for (key, idx) in quick_keys {
+                    if idx < count && i.consume_key(egui::Modifiers::NONE, key) {
+                        connect_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::N)
+                || i.consume_key(egui::Modifiers::NONE, Key::Slash)
+            {
+                self.recent_hosts_focus_input = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                if count > 0 {
+                    connect_idx = Some(self.recent_hosts_sel);
+                } else if !self.recent_hosts_input.trim().is_empty() {
+                    connect_new = true;
+                } else {
+                    self.recent_hosts_focus_input = true;
+                }
+            }
+        });
+
+        let full_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("recent_hosts_scrim"))
+            .fixed_pos(full_rect.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (_id, rect) = ui.allocate_space(full_rect.size());
+                ui.interact(rect, ui.scope_id().with("recent_scrim"), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(165));
+            });
+
+        let now_secs = now_epoch_secs();
+        egui::Area::new(egui::Id::unique("pane_recent_hosts_modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_min_width(480.0);
+                        ui.set_max_width(540.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PANE  —  Recent Hosts")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(theme::ACCENT_CYAN),
+                            );
+                            if can_close {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Esc").clicked() {
+                                        close_modal = true;
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("1-9 or Enter to connect  •  Up/Down or j/k  •  n or / for new host  •  Del/x to remove")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(12.0);
+
+                        if self.recent_hosts.is_empty() {
+                            ui.label(
+                                RichText::new("No recent SSH hosts yet. Enter user@host below to connect.")
+                                    .monospace()
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        } else {
+                            for (idx, host) in self.recent_hosts.iter().enumerate() {
+                                let selected = idx == self.recent_hosts_sel;
+                                let num_tag = if idx < 9 {
+                                    format!("[{}]", idx + 1)
+                                } else {
+                                    "   ".to_owned()
+                                };
+                                let rel = format_relative_time(host.last_used_epoch, now_secs);
+                                let mon_hint = host
+                                    .monitor
+                                    .as_deref()
+                                    .map(|m| format!(" ({m})"))
+                                    .unwrap_or_default();
+
+                                ui.horizontal(|ui| {
+                                    let row_text = format!("{num_tag}  {}{mon_hint}", host.target);
+                                    let resp = ui.selectable_label(
+                                        selected,
+                                        RichText::new(row_text).monospace().size(12.5).color(if selected {
+                                            theme::ACCENT_CYAN
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        }),
+                                    );
+                                    if resp.clicked() {
+                                        self.recent_hosts_sel = idx;
+                                        connect_idx = Some(idx);
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .small_button(RichText::new("x").monospace().color(theme::TEXT_MUTED))
+                                            .on_hover_text("Remove from Recent Hosts")
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                        ui.label(RichText::new(rel).monospace().small().color(theme::TEXT_MUTED));
+                                    });
+                                });
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("+ Connect to new host...")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.recent_hosts_input)
+                                    .id(self.recent_hosts_input_id)
+                                    .hint_text("user@host (e.g. rutytoi@100.100.33.5)")
+                                    .desired_width(360.0),
+                            );
+                            if self.recent_hosts_focus_input {
+                                te.request_focus();
+                                self.recent_hosts_focus_input = false;
+                            }
+                            if ui
+                                .button(RichText::new("Connect").color(theme::ACCENT_GREEN))
+                                .clicked()
+                            {
+                                connect_new = true;
+                            }
+                        });
+                    });
+            });
+
+        if close_modal {
+            self.recent_hosts_open = false;
+            ctx.request_repaint();
+        } else if let Some(idx) = remove_idx {
+            remove_recent_host(&mut self.recent_hosts, idx);
+            save_recent_hosts(&self.recent_hosts);
+            if !self.recent_hosts.is_empty() {
+                self.recent_hosts_sel = self.recent_hosts_sel.min(self.recent_hosts.len() - 1);
+            } else {
+                self.recent_hosts_sel = 0;
+            }
+            ctx.request_repaint();
+        } else if let Some(idx) = connect_idx
+            && let Some(entry) = self.recent_hosts.get(idx).cloned()
+        {
+            self.connect_to_target(ctx, entry.target, entry.monitor);
+        } else if connect_new {
+            let typed = std::mem::take(&mut self.recent_hosts_input);
+            if !typed.trim().is_empty() {
+                self.connect_to_target(ctx, typed, None);
+            }
+        }
     }
 
     /// Render the connection-failure overlay with contextual actions: reset a
@@ -1325,8 +1669,8 @@ impl PaneApp {
             Some(ConnectAction::InstallKey) => {
                 let pw = std::mem::take(&mut self.password_input);
                 let ssh_opts: Vec<String> = match &self.mode {
-                    LaunchMode::Ssh { ssh_opts, .. } => ssh_opts.clone(),
-                    LaunchMode::Demo { .. } => Vec::new(),
+                    Some(LaunchMode::Ssh { ssh_opts, .. }) => ssh_opts.clone(),
+                    _ => Vec::new(),
                 };
                 let target = err.target().unwrap_or_default().to_string();
                 match transport::install_pubkey(&target, &pw, &ssh_opts) {
@@ -1849,6 +2193,7 @@ impl eframe::App for PaneApp {
                         && self.host.is_some()
                         && !self.live_desktop_active
                         && self.monitor_picker_pending == 0
+                        && !self.recent_hosts_open
                     {
                         ui.centered_and_justified(|ui| {
                             ui.label(
@@ -1889,8 +2234,13 @@ impl eframe::App for PaneApp {
             self.try_connect(&ctx);
         }
 
+        // ── Recent Hosts launcher modal (zero-arg startup or HUD Hosts button) ──
+        if self.recent_hosts_open {
+            self.show_recent_hosts_overlay(&ctx);
+        }
+
         // ── Connection failure overlay (host key changed / password needed / other) ──
-        if self.connect_error.is_some() {
+        if self.connect_error.is_some() && !self.recent_hosts_open {
             self.show_connect_overlay(&ctx);
         }
 
