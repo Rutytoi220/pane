@@ -245,6 +245,7 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::AttachDesktop { req_id, monitor_index, monitor_name }) => {
+                    frame_ack.record_input();
                     if x11.is_none() {
                         match init_x11() {
                             Ok(st) => x11 = Some(st),
@@ -269,6 +270,7 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::SetActiveMonitor(name)) => {
+                    frame_ack.record_input();
                     wayland_bridge::save_pointer_monitor(&name);
                     if let Some(st) = x11.as_ref() {
                         if let Ok(mut guard) = st.wayland_meta.lock()
@@ -301,21 +303,25 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::MouseMove { win_id, x, y }) => {
+                    frame_ack.record_input();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_move(win_id, x, y);
                     }
                 }
                 Ok(Cmd::MouseButton { win_id, button, pressed, x, y }) => {
+                    frame_ack.record_input();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_button(win_id, button, pressed, x, y);
                     }
                 }
                 Ok(Cmd::Scroll { win_id, delta_y, x, y }) => {
+                    frame_ack.record_input();
                     if let Some(st) = x11.as_mut() {
                         st.handle_scroll(win_id, delta_y, x, y);
                     }
                 }
                 Ok(Cmd::Key { win_id, keysym, pressed, super_mod, hyper_mod }) => {
+                    frame_ack.record_input();
                     if let Some(st) = x11.as_mut() {
                         st.handle_key(win_id, keysym, pressed, super_mod, hyper_mod);
                     }

@@ -168,6 +168,7 @@ pub struct FrameAckTracker {
     last_acked: AtomicU64,
     sent_times: Mutex<VecDeque<(u64, Instant)>>,
     srtt_ms: Mutex<Option<f64>>,
+    last_input_at: Mutex<Option<Instant>>,
     lock: Mutex<()>,
     cvar: Condvar,
 }
@@ -217,6 +218,49 @@ impl FrameAckTracker {
         self.srtt_ms.lock().ok().and_then(|g| *g).unwrap_or(40.0)
     }
 
+    /// Record remote pointer/keyboard/scroll activity and wake any passive capture sleep
+    /// so `zwlr_screencopy` immediately snaps back to 30 FPS (`33 ms` pacing).
+    pub fn record_input(&self) {
+        if let Ok(mut guard) = self.last_input_at.lock() {
+            *guard = Some(Instant::now());
+        }
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`);
+    /// passive viewing (`>= 300 ms`) throttles to 14 FPS (`72 ms`).
+    pub fn capture_interval(&self) -> Duration {
+        let active = self
+            .last_input_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        capture_interval_for_input(active)
+    }
+
+    /// Sleep until the adaptive capture interval elapses since `tick_start`, waking
+    /// early if new user input arrives (switching from `72 ms` down to `33 ms`) or `stop` is set.
+    pub fn sleep_until_next_capture(&self, tick_start: Instant, stop: &AtomicBool) {
+        let Ok(mut guard) = self.lock.lock() else { return };
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let target = self.capture_interval();
+            let elapsed = tick_start.elapsed();
+            if elapsed >= target {
+                return;
+            }
+            match self.cvar.wait_timeout(guard, target - elapsed) {
+                Ok((g, _)) => guard = g,
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Block until `next_frame_id - last_acked < max_in_flight` or `stop` is set.
     pub fn wait_for_credit(&self, next_frame_id: u64, max_in_flight: u64, stop: &AtomicBool) -> bool {
         let Ok(mut guard) = self.lock.lock() else { return false };
@@ -234,12 +278,21 @@ impl FrameAckTracker {
     }
 }
 
+pub fn capture_interval_for_input(recently_active: bool) -> Duration {
+    if recently_active {
+        Duration::from_millis(33)
+    } else {
+        Duration::from_millis(72)
+    }
+}
+
 /// Fresh [`SharedFrameAck`] tracker.
 pub fn new_frame_ack() -> SharedFrameAck {
     Arc::new(FrameAckTracker {
         last_acked: AtomicU64::new(0),
         sent_times: Mutex::new(VecDeque::with_capacity(8)),
         srtt_ms: Mutex::new(None),
+        last_input_at: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
     })
@@ -2404,9 +2457,33 @@ fn run_screencast_loop(
     result
 }
 
-/// 64x64 dirty-tile grid with a 24-entry temporal pattern hash ring per tile slot.
-pub const TILE_SIZE: usize = 64;
-pub const TILE_HISTORY_CAP: usize = 24;
+/// 32x32 dirty-tile grid with a 128-entry 5-bit quantized RGB pattern hash ring per tile slot.
+pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
+pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
+
+/// Adaptive JPEG quality for 32x32 dirty tiles (`80` on `<120ms` RTT, scaling down to `62` on `>=220ms` RTT).
+pub fn adaptive_tile_jpeg_quality(srtt_ms: f64) -> u8 {
+    if srtt_ms < 120.0 {
+        80
+    } else if srtt_ms >= 220.0 {
+        62
+    } else {
+        let t = ((srtt_ms - 120.0) / 100.0).clamp(0.0, 1.0);
+        (80.0 - t * 18.0).round() as u8
+    }
+}
+
+fn encode_rgb_tile_jpeg(rgb: &[u8], tw: u32, th: u32, quality: u8) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    use image::codecs::jpeg::JpegEncoder;
+
+    let mut out = Vec::with_capacity(768);
+    let encoder = JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .write_image(rgb, tw, th, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
 
 pub struct TileGridEncoder {
     width: u16,
@@ -2417,7 +2494,8 @@ pub struct TileGridEncoder {
     history: Vec<VecDeque<u64>>,
     force_miss: Vec<bool>,
     have_first: bool,
-    tile_buf: Vec<u8>,
+    rgb_buf: Vec<u8>,
+    quant_buf: Vec<u8>,
 }
 
 impl TileGridEncoder {
@@ -2434,7 +2512,8 @@ impl TileGridEncoder {
             history: (0..total).map(|_| VecDeque::with_capacity(TILE_HISTORY_CAP)).collect(),
             force_miss: vec![false; total],
             have_first: false,
-            tile_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+            rgb_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
+            quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
         }
     }
 
@@ -2459,8 +2538,12 @@ impl TileGridEncoder {
     }
 
     /// Encode `rgba` (`width x height`) into `Vec<pane_proto::TileOp>`, returning
-    /// `(ops, miss_count, total_tiles)`. Empty `ops` means zero pixels changed.
-    pub fn encode_tiles(&mut self, rgba: &[u8]) -> (Vec<pane_proto::TileOp>, usize, usize) {
+    /// `(ops, miss_count, total_tiles)`. Empty `ops` means zero quantized pixels changed.
+    pub fn encode_tiles(
+        &mut self,
+        rgba: &[u8],
+        jpeg_quality: u8,
+    ) -> (Vec<pane_proto::TileOp>, usize, usize) {
         let w = self.width as usize;
         let h = self.height as usize;
         let stride = w * 4;
@@ -2480,13 +2563,20 @@ impl TileGridEncoder {
                 let tw = (w - px).min(TILE_SIZE);
                 let row_bytes = tw * 4;
 
-                self.tile_buf.clear();
+                self.rgb_buf.clear();
+                self.quant_buf.clear();
                 for dy in 0..th {
                     let off = (py + dy) * stride + px * 4;
-                    self.tile_buf.extend_from_slice(&rgba[off..off + row_bytes]);
+                    for px_rgba in rgba[off..off + row_bytes].chunks_exact(4) {
+                        let r = px_rgba[0];
+                        let g = px_rgba[1];
+                        let b = px_rgba[2];
+                        self.rgb_buf.extend_from_slice(&[r, g, b]);
+                        self.quant_buf.extend_from_slice(&[r & 0xF8, g & 0xF8, b & 0xF8]);
+                    }
                 }
 
-                let hash = twox_hash::XxHash64::oneshot(0, &self.tile_buf);
+                let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
                 let slot = ty * self.cols + tx;
                 let forced = std::mem::take(&mut self.force_miss[slot]);
 
@@ -2494,7 +2584,12 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                if self.have_first && !forced && self.history[slot].contains(&hash) {
+                if self.have_first
+                    && !forced
+                    && let Some(pos) = self.history[slot].iter().position(|&h_entry| h_entry == hash)
+                {
+                    self.history[slot].remove(pos);
+                    self.history[slot].push_back(hash);
                     self.current_hashes[slot] = hash;
                     ops.push(pane_proto::TileOp::CachedRef {
                         tile_x: tx as u16,
@@ -2504,9 +2599,13 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                let rgba_lz4 = lz4_flex::compress_prepend_size(&self.tile_buf);
+                let Some(jpeg) = encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality) else {
+                    continue;
+                };
                 let hist = &mut self.history[slot];
-                if hist.len() >= TILE_HISTORY_CAP {
+                if let Some(pos) = hist.iter().position(|&h_entry| h_entry == hash) {
+                    hist.remove(pos);
+                } else if hist.len() >= TILE_HISTORY_CAP {
                     hist.pop_front();
                 }
                 hist.push_back(hash);
@@ -2517,7 +2616,7 @@ impl TileGridEncoder {
                     tile_x: tx as u16,
                     tile_y: ty as u16,
                     hash,
-                    rgba_lz4,
+                    jpeg,
                 });
             }
         }
@@ -2532,46 +2631,26 @@ fn send_rgba_via_tiles_or_jpeg(
     rgba: &[u8],
     width: u16,
     height: u16,
-    max_width: u16,
+    _max_width: u16,
     frame_ack: &SharedFrameAck,
     next_frame_id: &mut u64,
     outbox: &Outbox,
 ) -> bool {
-    let (ops, miss_count, total_tiles) = tiles.encode_tiles(rgba);
+    let srtt = frame_ack.srtt_ms();
+    let quality = adaptive_tile_jpeg_quality(srtt);
+    let (ops, _miss_count, _total_tiles) = tiles.encode_tiles(rgba, quality);
     if ops.is_empty() {
         return true;
     }
 
     let fid = *next_frame_id;
     frame_ack.record_sent(fid);
-    let srtt = frame_ack.srtt_ms();
-
-    let sent_ok = if srtt >= 220.0
-        && miss_count.saturating_mul(100) > total_tiles.saturating_mul(60)
-        && let Some(jpeg) = encode_rgba_patch_jpeg(rgba, width, height, max_width.min(1280), 58)
-    {
-        // Strict cache invariant: client did not receive `TileOp::Pixels` for this
-        // JPEG frame, so clear tile histories while keeping `current_hashes` intact.
-        for h in &mut tiles.history {
-            h.clear();
-        }
-        outbox.send_bulk(HostMsg::GuiFrameJpeg {
-            win_id: WAYLAND_DESKTOP_WIN_ID,
-            frame_id: fid,
-            x: 0,
-            y: 0,
-            width,
-            height,
-            jpeg,
-        })
-    } else {
-        outbox.send_bulk(HostMsg::GuiTileFrame {
-            frame_id: fid,
-            screen_w: u32::from(width),
-            screen_h: u32::from(height),
-            ops,
-        })
-    };
+    let sent_ok = outbox.send_bulk(HostMsg::GuiTileFrame {
+        frame_id: fid,
+        screen_w: u32::from(width),
+        screen_h: u32::from(height),
+        ops,
+    });
 
     if sent_ok {
         *next_frame_id += 1;
@@ -3094,10 +3173,7 @@ fn try_run_screencopy_loop(
             break;
         }
 
-        let elapsed = tick_start.elapsed();
-        if elapsed < Duration::from_millis(33) {
-            thread::sleep(Duration::from_millis(33) - elapsed);
-        }
+        frame_ack.sleep_until_next_capture(tick_start, stop);
     }
 
     Ok(())
@@ -4098,40 +4174,59 @@ mod tests {
 
     #[test]
     fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
-        let mut enc = TileGridEncoder::new(128, 64);
-        let frame_a = vec![10u8; 128 * 64 * 4];
-        let (ops1, misses1, total) = enc.encode_tiles(&frame_a);
+        assert_eq!(TILE_SIZE, 32);
+        assert_eq!(TILE_HISTORY_CAP, 128);
+        assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
+        assert_eq!(adaptive_tile_jpeg_quality(170.0), 71);
+        assert_eq!(adaptive_tile_jpeg_quality(300.0), 62);
+        assert_eq!(capture_interval_for_input(true), Duration::from_millis(33));
+        assert_eq!(capture_interval_for_input(false), Duration::from_millis(72));
+
+        let mut enc = TileGridEncoder::new(64, 32);
+        let frame_a = vec![16u8; 64 * 32 * 4];
+        let (ops1, misses1, total) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(total, 2);
         assert_eq!(misses1, 2);
         assert_eq!(ops1.len(), 2);
 
-        // Identical frame: 0 ops emitted.
-        let (ops_idle, misses_idle, _) = enc.encode_tiles(&frame_a);
+        // Identical frame (or ±1..2 gradient rounding jitter within the same 5-bit bucket): 0 ops emitted.
+        let mut frame_a_jitter = frame_a.clone();
+        frame_a_jitter[0] = 18; // 18 & 0xF8 == 16 & 0xF8
+        frame_a_jitter[1] = 17;
+        frame_a_jitter[2] = 19;
+        let (ops_idle, misses_idle, _) = enc.encode_tiles(&frame_a_jitter, 80);
         assert!(ops_idle.is_empty());
         assert_eq!(misses_idle, 0);
 
-        // Mutate only tile (1, 0) -> only 1 tile emitted, tile (0, 0) untouched.
+        // Mutate only tile (1, 0) -> only 1 JPEG tile emitted, tile (0, 0) untouched.
         let mut frame_b = frame_a.clone();
-        for dy in 0..64 {
-            for dx in 64..128 {
-                let off = (dy * 128 + dx) * 4;
+        for dy in 0..32 {
+            for dx in 32..64 {
+                let off = (dy * 64 + dx) * 4;
                 frame_b[off] = 200;
             }
         }
-        let (ops2, misses2, _) = enc.encode_tiles(&frame_b);
+        let (ops2, misses2, _) = enc.encode_tiles(&frame_b, 80);
         assert_eq!(misses2, 1);
         assert_eq!(ops2.len(), 1);
-        assert!(matches!(ops2[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));
+        match &ops2[0] {
+            pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, jpeg, .. } => {
+                let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+                    .expect("valid tile JPEG");
+                assert_eq!((decoded.width(), decoded.height()), (32, 32));
+            }
+            other => panic!("expected TileOp::Pixels, got {other:?}"),
+        }
 
-        // Revert back to frame_a: tile (1, 0) hits the 24-entry temporal pattern cache!
-        let (ops3, misses3, _) = enc.encode_tiles(&frame_a);
+        // Revert back to frame_a (with ±2 float jitter): tile (1, 0) hits the 128-entry quantized pattern cache!
+        let (ops3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
         assert_eq!(misses3, 0);
         assert_eq!(ops3.len(), 1);
         assert!(matches!(ops3[0], pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }));
 
-        // Invalidate tile (1, 0): next encode must emit Pixels (self-healing miss recovery).
+        // Invalidate tile (1, 0): next encode must emit JPEG Pixels (self-healing miss recovery).
         enc.invalidate(1, 0);
-        let (ops4, misses4, _) = enc.encode_tiles(&frame_a);
+        let (ops4, misses4, _) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(misses4, 1);
         assert_eq!(ops4.len(), 1);
         assert!(matches!(ops4[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));

@@ -15,7 +15,10 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
-use pane_proto::{ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TileOp, WAYLAND_DESKTOP_WIN_ID};
+use pane_proto::{
+    ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TILE_CACHE_CAP, TILE_SIZE, TileOp,
+    WAYLAND_DESKTOP_WIN_ID,
+};
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
@@ -832,11 +835,11 @@ impl PaneApp {
                     self.tile_cache.clear();
                     self.tile_cache_dims = (0, 0);
                 }
-                let cols = sw.div_ceil(64);
-                let rows = sh.div_ceil(64);
+                let cols = sw.div_ceil(TILE_SIZE);
+                let rows = sh.div_ceil(TILE_SIZE);
                 if self.tile_cache_dims != (cols, rows) {
                     self.tile_cache = (0..cols * rows)
-                        .map(|_| VecDeque::with_capacity(24))
+                        .map(|_| VecDeque::with_capacity(TILE_CACHE_CAP))
                         .collect();
                     self.tile_cache_dims = (cols, rows);
                 }
@@ -850,44 +853,54 @@ impl PaneApp {
                         TileOp::CachedRef { tile_x, tile_y, hash } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
-                            let px = tx * 64;
-                            let py = ty * 64;
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
                             if px >= sw || py >= sh {
                                 continue;
                             }
-                            let tw = (sw - px).min(64);
-                            let th = (sh - py).min(64);
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
                             let slot = ty * cols + tx;
-                            if let Some(hist) = self.tile_cache.get(slot)
-                                && let Some((_, ci)) = hist.iter().find(|(h, c)| *h == hash && c.width() == tw && c.height() == th)
+                            if let Some(hist) = self.tile_cache.get_mut(slot)
+                                && let Some(pos) = hist.iter().position(|(h, c)| *h == hash && c.width() == tw && c.height() == th)
                             {
-                                tex.set_partial([px, py], ci.clone(), egui::TextureOptions::LINEAR);
+                                let entry = hist.remove(pos).expect("pos in bounds");
+                                let ci = entry.1.clone();
+                                hist.push_back(entry);
+                                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                             } else {
                                 missed_tiles.push((tile_x, tile_y));
                             }
                         }
-                        TileOp::Pixels { tile_x, tile_y, hash, rgba_lz4 } => {
+                        TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
-                            let px = tx * 64;
-                            let py = ty * 64;
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
                             if px >= sw || py >= sh {
                                 continue;
                             }
-                            let tw = (sw - px).min(64);
-                            let th = (sh - py).min(64);
-                            if let Ok(rgba) = lz4_flex::decompress_size_prepended(&rgba_lz4)
-                                && rgba.len() == tw * th * 4
-                            {
-                                let ci = egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
-                                let slot = ty * cols + tx;
-                                if let Some(hist) = self.tile_cache.get_mut(slot) {
-                                    if hist.len() >= 24 {
-                                        hist.pop_front();
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
+                            if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
+                                let rgb = img.to_rgb8();
+                                if rgb.width() as usize == tw && rgb.height() as usize == th {
+                                    let ci = egui::ColorImage::from_rgb([tw, th], rgb.as_raw());
+                                    let slot = ty * cols + tx;
+                                    if let Some(hist) = self.tile_cache.get_mut(slot) {
+                                        if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                            hist.remove(pos);
+                                        } else if hist.len() >= TILE_CACHE_CAP {
+                                            hist.pop_front();
+                                        }
+                                        hist.push_back((hash, ci.clone()));
                                     }
-                                    hist.push_back((hash, ci.clone()));
+                                    tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                                } else {
+                                    missed_tiles.push((tile_x, tile_y));
                                 }
-                                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                            } else {
+                                missed_tiles.push((tile_x, tile_y));
                             }
                         }
                     }
