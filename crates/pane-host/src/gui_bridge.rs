@@ -310,18 +310,21 @@ fn bridge_loop(
                 }
                 Ok(Cmd::MouseButton { win_id, button, pressed, x, y }) => {
                     frame_ack.record_input();
+                    frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_button(win_id, button, pressed, x, y);
                     }
                 }
                 Ok(Cmd::Scroll { win_id, delta_y, x, y }) => {
                     frame_ack.record_input();
+                    frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_scroll(win_id, delta_y, x, y);
                     }
                 }
                 Ok(Cmd::Key { win_id, keysym, pressed, super_mod, hyper_mod }) => {
                     frame_ack.record_input();
+                    frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_key(win_id, keysym, pressed, super_mod, hyper_mod);
                     }
