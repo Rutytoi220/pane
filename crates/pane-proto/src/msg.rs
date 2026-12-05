@@ -19,7 +19,14 @@ pub const CAP_FRAME_ACK: u64 = 1 << 0;
 pub const CAP_HYPER_MOD: u64 = 1 << 1;
 pub const CAP_TILE_SOLID: u64 = 1 << 2;
 pub const CAP_TILE_ATLAS_JPEG: u64 = 1 << 3;
-pub const CAP_ALL: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD | CAP_TILE_SOLID | CAP_TILE_ATLAS_JPEG;
+pub const CAP_TILE_COMPACT_REF: u64 = 1 << 4;
+pub const CAP_TILE_COPY_RECT: u64 = 1 << 5;
+pub const CAP_ALL: u64 = CAP_FRAME_ACK
+    | CAP_HYPER_MOD
+    | CAP_TILE_SOLID
+    | CAP_TILE_ATLAS_JPEG
+    | CAP_TILE_COMPACT_REF
+    | CAP_TILE_COPY_RECT;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -222,6 +229,8 @@ pub const TILE_CACHE_CAP: usize = 128;
 const TILE_OP_CACHED_REF: u8 = 0;
 const TILE_OP_SOLID: u8 = 1;
 const TILE_OP_PIXELS: u8 = 2;
+const TILE_OP_CACHED_SLOT: u8 = 3;
+const TILE_OP_COPY_RECT: u8 = 4;
 
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
@@ -232,10 +241,14 @@ const TILE_OP_PIXELS: u8 = 2;
 pub enum TileOp {
     /// Reuse a tile from this slot's recent 128-entry temporal quantized hash cache.
     CachedRef { tile_x: u16, tile_y: u16, hash: u64 },
+    /// Compact cache hit: reuse ring entry `slot` for tile `tile_idx` (3-byte payload).
+    CachedSlot { tile_idx: u16, slot: u8 },
     /// Uniform-color tile (all pixels within `±2` of `rgb` per channel).
     Solid { tile_x: u16, tile_y: u16, hash: u64, rgb: [u8; 3] },
     /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
+    /// Vertical scroll blit: copy an already-rendered region on the client.
+    CopyRect { src_x: u16, src_y: u16, dst_x: u16, dst_y: u16, w: u16, h: u16 },
     /// Forward-compatibility sentinel for a tag this build does not understand.
     Unknown { tag: u8 },
 }
@@ -250,6 +263,11 @@ impl TileOp {
                 payload.extend_from_slice(&hash.to_le_bytes());
                 TILE_OP_CACHED_REF
             }
+            Self::CachedSlot { tile_idx, slot } => {
+                payload.extend_from_slice(&tile_idx.to_le_bytes());
+                payload.push(*slot);
+                TILE_OP_CACHED_SLOT
+            }
             Self::Solid { tile_x, tile_y, hash, rgb } => {
                 payload.extend_from_slice(&tile_x.to_le_bytes());
                 payload.extend_from_slice(&tile_y.to_le_bytes());
@@ -263,6 +281,12 @@ impl TileOp {
                 payload.extend_from_slice(&hash.to_le_bytes());
                 payload.extend_from_slice(jpeg);
                 TILE_OP_PIXELS
+            }
+            Self::CopyRect { src_x, src_y, dst_x, dst_y, w, h } => {
+                for v in [src_x, src_y, dst_x, dst_y, w, h] {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                TILE_OP_COPY_RECT
             }
             Self::Unknown { tag } => {
                 let tag = *tag;
@@ -309,6 +333,9 @@ impl<'de> Deserialize<'de> for TileOp {
                 tile_y: u16_at(2),
                 hash: u64_at(4),
             }),
+            TILE_OP_CACHED_SLOT if len == 3 => {
+                Ok(Self::CachedSlot { tile_idx: u16_at(0), slot: p[2] })
+            }
             TILE_OP_SOLID if len == 15 => Ok(Self::Solid {
                 tile_x: u16_at(0),
                 tile_y: u16_at(2),
@@ -321,7 +348,16 @@ impl<'de> Deserialize<'de> for TileOp {
                 hash: u64_at(4),
                 jpeg: p[12..].to_vec(),
             }),
-            TILE_OP_CACHED_REF | TILE_OP_SOLID | TILE_OP_PIXELS => {
+            TILE_OP_COPY_RECT if len == 12 => Ok(Self::CopyRect {
+                src_x: u16_at(0),
+                src_y: u16_at(2),
+                dst_x: u16_at(4),
+                dst_y: u16_at(6),
+                w: u16_at(8),
+                h: u16_at(10),
+            }),
+            TILE_OP_CACHED_REF | TILE_OP_CACHED_SLOT | TILE_OP_SOLID | TILE_OP_PIXELS
+            | TILE_OP_COPY_RECT => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -449,6 +485,10 @@ mod tests {
         let no_atlas = negotiate_caps(CAP_TILE_SOLID);
         assert!(has_cap(no_atlas, CAP_TILE_SOLID));
         assert!(!has_cap(no_atlas, CAP_TILE_ATLAS_JPEG));
+        assert!(has_cap(CAP_ALL, CAP_TILE_COMPACT_REF));
+        assert!(has_cap(CAP_ALL, CAP_TILE_COPY_RECT));
+        assert!(!has_cap(legacy, CAP_TILE_COMPACT_REF));
+        assert!(!has_cap(legacy, CAP_TILE_COPY_RECT));
     }
 
     #[test]
@@ -475,8 +515,10 @@ mod tests {
     fn tile_ops_round_trip_through_postcard() {
         let ops = vec![
             TileOp::CachedRef { tile_x: 1, tile_y: 2, hash: 3 },
+            TileOp::CachedSlot { tile_idx: 17, slot: 42 },
             TileOp::Solid { tile_x: 4, tile_y: 5, hash: 6, rgb: [7, 8, 9] },
             TileOp::Pixels { tile_x: 10, tile_y: 11, hash: 12, jpeg: vec![1, 2, 3, 4] },
+            TileOp::CopyRect { src_x: 0, src_y: 32, dst_x: 0, dst_y: 0, w: 1280, h: 720 },
         ];
         let wire = postcard::to_allocvec(&ops).unwrap();
         assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);

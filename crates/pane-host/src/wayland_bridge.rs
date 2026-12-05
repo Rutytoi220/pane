@@ -242,7 +242,7 @@ impl FrameAckTracker {
 
     /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`),
     /// recent interaction (`300..1500 ms`) at 14 FPS (`72 ms`), and passive
-    /// viewing (`>= 1500 ms`) at 6 FPS (`166 ms`).
+    /// viewing (`>= 1500 ms`) at 4 FPS (`250 ms`).
     pub fn capture_interval(&self) -> Duration {
         capture_interval_for_stage(self.capture_stage())
     }
@@ -304,7 +304,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
         CaptureStage::Recent => Duration::from_millis(72),
-        CaptureStage::Passive => Duration::from_millis(166),
+        CaptureStage::Passive => Duration::from_millis(250),
     }
 }
 
@@ -2507,7 +2507,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
-        CaptureStage::Passive => 55,
+        CaptureStage::Passive => 50,
     }
 }
 
@@ -2534,6 +2534,8 @@ pub struct TileGridEncoder {
     have_first: bool,
     rgb_buf: Vec<u8>,
     quant_buf: Vec<u8>,
+    /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
+    prev_rgba: Vec<u8>,
 }
 
 impl TileGridEncoder {
@@ -2552,6 +2554,7 @@ impl TileGridEncoder {
             have_first: false,
             rgb_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
+            prev_rgba: Vec::new(),
         }
     }
 
@@ -2562,6 +2565,96 @@ impl TileGridEncoder {
         }
         self.force_miss.fill(false);
         self.have_first = false;
+        self.prev_rgba.clear();
+    }
+
+    /// Detect a full-width vertical scroll against the previous frame.
+    /// Returns a `CopyRect` when >=95% of sampled pixels match a `|dy| <= 64` shift.
+    fn detect_scroll_copy(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
+            return None;
+        }
+
+        // Cheap dirtiness estimate; only try scroll detection on largely changed frames.
+        let mut changed = 0usize;
+        let mut total = 0usize;
+        for y in (0..h).step_by(4) {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            let prev = &self.prev_rgba[y * stride..(y + 1) * stride];
+            for x in (0..w).step_by(8) {
+                let o = x * 4;
+                total += 1;
+                if row[o] != prev[o] || row[o + 1] != prev[o + 1] || row[o + 2] != prev[o + 2] {
+                    changed += 1;
+                }
+            }
+        }
+        if total == 0 || changed * 4 <= total {
+            return None;
+        }
+
+        // Baseline (unshifted) agreement; a scroll must clearly beat it.
+        let mut baseline_hits = 0usize;
+        let mut baseline_total = 0usize;
+        for y in (0..h).step_by(4) {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            let prev = &self.prev_rgba[y * stride..(y + 1) * stride];
+            for x in (0..w).step_by(8) {
+                let o = x * 4;
+                baseline_total += 1;
+                if row[o] == prev[o] && row[o + 1] == prev[o + 1] && row[o + 2] == prev[o + 2] {
+                    baseline_hits += 1;
+                }
+            }
+        }
+        let baseline = baseline_hits as f64 / baseline_total.max(1) as f64;
+
+        let mut best: Option<(f64, usize, i32)> = None;
+        for dy in -64i32..=64 {
+            if dy == 0 {
+                continue;
+            }
+            let (dst_y, src_y, copy_h) = if dy > 0 {
+                (dy as usize, 0, h.saturating_sub(dy as usize))
+            } else {
+                (0, (-dy) as usize, h.saturating_sub((-dy) as usize))
+            };
+            // Require a large overlap: a copy that only covers half the screen
+            // would re-encode more edge pixels than it saves.
+            if copy_h < 16 || copy_h * 5 < h * 3 {
+                continue;
+            }
+            let mut matches = 0usize;
+            let mut samples = 0usize;
+            for y in (0..copy_h).step_by(4) {
+                let cur = &rgba[(dst_y + y) * stride..];
+                let prev = &self.prev_rgba[(src_y + y) * stride..];
+                for x in (0..w).step_by(8) {
+                    let o = x * 4;
+                    samples += 1;
+                    if cur[o] == prev[o] && cur[o + 1] == prev[o + 1] && cur[o + 2] == prev[o + 2] {
+                        matches += 1;
+                    }
+                }
+            }
+            let ratio = matches as f64 / samples.max(1) as f64;
+            if ratio >= 0.95 && ratio >= baseline + 0.10 {
+                let better = best.is_none_or(|(br, bh, _)| {
+                    ratio > br + 1e-9 || ((ratio - br).abs() < 1e-9 && copy_h > bh)
+                });
+                if better {
+                    best = Some((ratio, copy_h, dy));
+                }
+            }
+        }
+
+        best.map(|(_, copy_h, dy)| {
+            let (dst_y, src_y) = if dy > 0 { (dy as u16, 0) } else { (0, (-dy) as u16) };
+            (0, src_y, 0, dst_y, w as u16, copy_h as u16)
+        })
     }
 
     pub fn invalidate(&mut self, tile_x: u16, tile_y: u16) {
@@ -2598,6 +2691,41 @@ impl TileGridEncoder {
         let mut miss_count = 0usize;
         let total_tiles = self.cols * self.rows;
 
+        // Vertical scroll shortcut: emit one CopyRect and mark the copied tiles
+        // as unchanged so only the uncovered edge strip enters the atlas.
+        if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
+            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_scroll_copy(rgba)
+        {
+            ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
+            let copy_top = dst_y as usize;
+            let copy_bottom = copy_top + ch as usize;
+            for ty in 0..self.rows {
+                let top = ty * TILE_SIZE;
+                let bottom = (top + TILE_SIZE).min(h);
+                if top < copy_top || bottom > copy_bottom {
+                    continue;
+                }
+                for tx in 0..self.cols {
+                    let left = tx * TILE_SIZE;
+                    let tw = (w - left).min(TILE_SIZE);
+                    let mut quant = Vec::with_capacity(tw * (bottom - top) * 3);
+                    for yy in top..bottom {
+                        let off = yy * stride + left * 4;
+                        for px_rgba in rgba[off..off + tw * 4].chunks_exact(4) {
+                            quant.extend_from_slice(&[
+                                px_rgba[0] & 0xE0,
+                                px_rgba[1] & 0xE0,
+                                px_rgba[2] & 0xE0,
+                            ]);
+                        }
+                    }
+                    let slot = ty * self.cols + tx;
+                    self.current_hashes[slot] = twox_hash::XxHash64::oneshot(0, &quant);
+                    self.history[slot].clear();
+                }
+            }
+        }
+
         for ty in 0..self.rows {
             let py = ty * TILE_SIZE;
             let th = (h - py).min(TILE_SIZE);
@@ -2615,7 +2743,7 @@ impl TileGridEncoder {
                         let g = px_rgba[1];
                         let b = px_rgba[2];
                         self.rgb_buf.extend_from_slice(&[r, g, b]);
-                        self.quant_buf.extend_from_slice(&[r & 0xF0, g & 0xF0, b & 0xF0]);
+                        self.quant_buf.extend_from_slice(&[r & 0xE0, g & 0xE0, b & 0xE0]);
                     }
                 }
 
@@ -2634,11 +2762,18 @@ impl TileGridEncoder {
                     self.history[slot].remove(pos);
                     self.history[slot].push_back(hash);
                     self.current_hashes[slot] = hash;
-                    ops.push(pane_proto::TileOp::CachedRef {
-                        tile_x: tx as u16,
-                        tile_y: ty as u16,
-                        hash,
-                    });
+                    if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COMPACT_REF) {
+                        ops.push(pane_proto::TileOp::CachedSlot {
+                            tile_idx: slot as u16,
+                            slot: pos as u8,
+                        });
+                    } else {
+                        ops.push(pane_proto::TileOp::CachedRef {
+                            tile_x: tx as u16,
+                            tile_y: ty as u16,
+                            hash,
+                        });
+                    }
                     continue;
                 }
 
@@ -2726,6 +2861,10 @@ impl TileGridEncoder {
         };
 
         self.have_first = true;
+        if self.prev_rgba.len() != rgba.len() {
+            self.prev_rgba.resize(rgba.len(), 0);
+        }
+        self.prev_rgba.copy_from_slice(rgba);
         (ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)
     }
 }
@@ -4292,10 +4431,10 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 55);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
-        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(166));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
         assert_eq!(capture_stage_for_idle(None), CaptureStage::Passive);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(100))), CaptureStage::Active);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(800))), CaptureStage::Recent);
@@ -4340,7 +4479,7 @@ mod tests {
         }
         let (ops2, atlas2, jpeg2, misses2, _) = enc.encode_tiles(&frame_b, 80);
         assert_eq!(misses2, 1);
-        assert!(ops2.is_empty());
+        assert!(ops2.is_empty(), "ops2={ops2:?}");
         assert_eq!(atlas2.len(), 1);
         assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
         let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
@@ -4354,7 +4493,11 @@ mod tests {
         assert_eq!(ops3.len(), 1);
         assert!(atlas3.is_empty());
         assert!(jpeg3.is_empty());
-        assert!(matches!(ops3[0], pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }));
+        assert!(matches!(
+            ops3[0],
+            pane_proto::TileOp::CachedSlot { tile_idx: 1, .. }
+                | pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }
+        ));
 
         // Invalidate tile (1, 0): next encode must re-emit it as Solid (self-healing miss recovery).
         enc.invalidate(1, 0);
@@ -4443,6 +4586,93 @@ mod tests {
             .expect("valid atlas JPEG");
         // 10 tiles -> 320 px wide, not a padded 1024 px strip.
         assert_eq!((decoded.width(), decoded.height()), (320, 32));
+
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn compact_cached_slot_reuses_ring_entry() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+
+        let mut enc = TileGridEncoder::new(32, 32);
+        let mut a = vec![255u8; 32 * 32 * 4];
+        for y in 0..16 {
+            for x in 0..32 {
+                let off = (y * 32 + x) * 4;
+                a[off] = 200;
+                a[off + 1] = 10;
+                a[off + 2] = 10;
+            }
+        }
+        let (ops1, atlas1, ..) = enc.encode_tiles(&a, 80);
+        assert!(ops1.is_empty() && atlas1.len() == 1);
+
+        let mut b = a.clone();
+        for y in 0..16 {
+            for x in 0..32 {
+                let off = (y * 32 + x) * 4;
+                b[off] = 240;
+            }
+        }
+        let _ = enc.encode_tiles(&b, 80);
+
+        // Returning to `a` hits ring slot 0 -> 3-byte CachedSlot.
+        let (ops3, _, _, misses3, _) = enc.encode_tiles(&a, 80);
+        assert_eq!(misses3, 0);
+        assert_eq!(
+            ops3,
+            vec![pane_proto::TileOp::CachedSlot { tile_idx: 0, slot: 0 }]
+        );
+
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn vertical_scroll_emits_copy_rect_and_only_edge_strip() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+
+        let (w, h) = (32usize, 128usize);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let bands = [
+            [200u8, 0, 0],
+            [0, 200, 0],
+            [0, 0, 200],
+            [200, 200, 0],
+        ];
+        let mut prev = vec![255u8; w * h * 4];
+        for (band, color) in bands.iter().enumerate() {
+            for y in band * 32..(band + 1) * 32 {
+                for x in 0..32 {
+                    let off = (y * w + x) * 4;
+                    prev[off..off + 3].copy_from_slice(color);
+                }
+            }
+        }
+        let _ = enc.encode_tiles(&prev, 80);
+
+        // Shift content up by one 32 px tile; a new magenta strip appears at the bottom.
+        let mut cur = vec![255u8; w * h * 4];
+        for y in 0..96 {
+            for x in 0..32 {
+                let src = ((y + 32) * w + x) * 4;
+                let dst = (y * w + x) * 4;
+                cur[dst..dst + 3].copy_from_slice(&prev[src..src + 3]);
+            }
+        }
+        for y in 96..128 {
+            for x in 0..32 {
+                let off = (y * w + x) * 4;
+                cur[off..off + 3].copy_from_slice(&[200, 0, 200]);
+            }
+        }
+
+        let (ops, _atlas, _jpeg, _misses, _) = enc.encode_tiles(&cur, 80);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            pane_proto::TileOp::CopyRect { src_x: 0, src_y: 32, dst_x: 0, dst_y: 0, w: 32, h: 96 }
+        )));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
