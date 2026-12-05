@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2, Window };
+use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextWrapMode, Vec2, Window };
 use pane_proto::{
     ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TILE_CACHE_CAP, TILE_SIZE, TileOp,
     WAYLAND_DESKTOP_WIN_ID,
@@ -40,18 +40,19 @@ use crate::transport::{self, ConnectError, LaunchMode, Transport, TransportEvent
 use crate::viewer_view::FileViewerPane;
 
 const PING_INTERVAL: Duration = Duration::from_secs(1);
-/// Tiles per row in the host's 2D JPEG atlas (`1024 px` wide).
-const ATLAS_COLS: usize = 32;
 
 /// Crop tile `idx` from the 2D atlas grid, copying rows `0..h` / cols `0..w`.
+/// The column count is inferred from the decoded JPEG width (atlas may be
+/// shrink-wrapped to as few as one 32 px column).
 fn crop_atlas_tile(
     atlas: &image::RgbImage,
     idx: usize,
     w: usize,
     h: usize,
 ) -> Option<egui::ColorImage> {
-    let ox = (idx % ATLAS_COLS) * TILE_SIZE;
-    let oy = (idx / ATLAS_COLS) * TILE_SIZE;
+    let atlas_cols = (atlas.width() as usize / TILE_SIZE).max(1);
+    let ox = (idx % atlas_cols) * TILE_SIZE;
+    let oy = (idx / atlas_cols) * TILE_SIZE;
     let atlas_w = atlas.width() as usize;
     let atlas_h = atlas.height() as usize;
     if ox + w > atlas_w || oy + h > atlas_h {
@@ -3299,8 +3300,18 @@ fn panel_frame() -> Frame {
 fn hud_pill(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
-        ui.label(RichText::new(value).monospace().strong().size(11.5).color(value_color));
+        // Keep `RTT | RATE` (e.g. `102.5 KB/s`) on one unclipped line.
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+        ui.add(
+            egui::Label::new(RichText::new(label).size(10.5).color(theme::TEXT_MUTED))
+                .wrap_mode(TextWrapMode::Extend),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(value).monospace().strong().size(11.5).color(value_color),
+            )
+            .wrap_mode(TextWrapMode::Extend),
+        );
     });
 }
 
@@ -3369,10 +3380,10 @@ mod tests {
         assert!(solid.pixels.iter().all(|p| *p == Color32::from_rgb(10, 20, 30)));
 
         // Mirrors the host's 2D atlas: 32 columns wide, wrapping into a second row.
-        let mut atlas = image::RgbImage::new((ATLAS_COLS * 32) as u32, 64);
+        let mut atlas = image::RgbImage::new(32 * 32, 64);
         for idx in 0..40usize {
-            let ox = ((idx % ATLAS_COLS) * 32) as u32;
-            let oy = ((idx / ATLAS_COLS) * 32) as u32;
+            let ox = ((idx % 32) * 32) as u32;
+            let oy = ((idx / 32) * 32) as u32;
             let color = image::Rgb([(idx * 4) as u8, 7, 9]);
             for y in 0..32 {
                 for x in 0..32 {
@@ -3392,5 +3403,19 @@ mod tests {
         assert_eq!(ci.size, [7, 3]);
         assert_eq!(ci.pixels[0], Color32::from_rgb(132, 7, 9));
         assert!(crop_atlas_tile(&atlas, 64, 32, 32).is_none(), "third row is absent");
+
+        // Shrink-wrapped atlas: 10 tiles -> 10 columns, no wasted black padding.
+        let mut small = image::RgbImage::new(10 * 32, 32);
+        for idx in 0..10usize {
+            let ox = (idx * 32) as u32;
+            let color = image::Rgb([(idx as u8) * 9, 1, 2]);
+            for y in 0..32 {
+                for x in 0..32 {
+                    small.put_pixel(ox + x, y, color);
+                }
+            }
+        }
+        let ci = crop_atlas_tile(&small, 9, 32, 32).expect("small atlas cell");
+        assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
     }
 }
