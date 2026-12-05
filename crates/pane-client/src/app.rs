@@ -80,6 +80,9 @@ pub struct PaneApp {
     host: Option<HostInfo>,
     telemetry: TelemetryState,
     metrics: SessionMetrics,
+    /// Remote `pane-host` protocol version and capability mask from its `Hello`.
+    host_proto: Option<u16>,
+    host_caps: u64,
 
     /// Active virtual desktop workspace (`1`, `2`, or `3`).
     active_workspace: u8,
@@ -210,6 +213,8 @@ impl PaneApp {
             host: None,
             telemetry: TelemetryState::default(),
             metrics: SessionMetrics::new(),
+            host_proto: None,
+            host_caps: 0,
             active_workspace: 1,
             tile_epoch: 1,
             last_applied_tile_epoch: HashMap::new(),
@@ -345,7 +350,11 @@ impl PaneApp {
             return Ok(());
         };
         let t = Transport::connect(mode, ctx.clone())?;
-        t.send(ClientMsg::Hello { protocol_version: PROTOCOL_VERSION });
+        t.send(ClientMsg::Hello {
+            proto_version: PROTOCOL_VERSION,
+            caps: pane_proto::msg::CAP_ALL,
+            client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        });
         t.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
         self.metrics.last_ping_sent = Some(Instant::now());
         self.transport = Some(t);
@@ -621,6 +630,19 @@ impl PaneApp {
 
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
+            HostMsg::Hello { proto_version, caps, host_version } => {
+                self.host_proto = Some(proto_version);
+                self.host_caps = caps;
+                if proto_version != PROTOCOL_VERSION {
+                    self.notify(
+                        format!(
+                            "pane-host v{host_version} speaks protocol v{proto_version} \
+                             (client v{PROTOCOL_VERSION}); using negotiated capabilities"
+                        ),
+                        theme::ACCENT_AMBER,
+                    );
+                }
+            }
             HostMsg::Welcome { hostname, os_info, cpu_cores, total_mem_mb, home_dir, .. } => {
                 if let Some(LaunchMode::Ssh { target, .. }) = &self.mode {
                     record_recent_host(
@@ -982,6 +1004,7 @@ impl PaneApp {
                             }
                             tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                         }
+                        TileOp::Unknown { .. } => {}
                         TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;

@@ -2461,6 +2461,18 @@ fn run_screencast_loop(
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
 
+/// Negotiated capabilities shared by every tile encoder in this process.
+/// Defaults to legacy capabilities until a `ClientMsg::Hello` arrives.
+static EFFECTIVE_CAPS: AtomicU64 = AtomicU64::new(pane_proto::msg::CAP_LEGACY);
+
+pub fn set_effective_caps(caps: pane_proto::msg::Caps) {
+    EFFECTIVE_CAPS.store(caps, Ordering::Relaxed);
+}
+
+pub fn effective_caps() -> pane_proto::msg::Caps {
+    EFFECTIVE_CAPS.load(Ordering::Relaxed)
+}
+
 /// Adaptive JPEG quality for 32x32 dirty tiles (`80` on `<120ms` RTT, scaling down to `62` on `>=220ms` RTT).
 pub fn adaptive_tile_jpeg_quality(srtt_ms: f64) -> u8 {
     if srtt_ms < 120.0 {
@@ -2552,6 +2564,7 @@ impl TileGridEncoder {
             return (Vec::new(), Vec::new(), Vec::new(), 0, self.current_hashes.len());
         }
 
+        let caps = effective_caps();
         let mut ops = Vec::new();
         let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
         let mut atlas_rgb: Vec<u8> = Vec::new();
@@ -2605,9 +2618,10 @@ impl TileGridEncoder {
                 // A tile whose pixels all stay within ±2 per channel of its
                 // top-left pixel is a flat fill: send 3 bytes instead of JPEG data.
                 let [r0, g0, b0] = [self.rgb_buf[0], self.rgb_buf[1], self.rgb_buf[2]];
-                let solid = self.rgb_buf.chunks_exact(3).all(|p| {
-                    p[0].abs_diff(r0) <= 2 && p[1].abs_diff(g0) <= 2 && p[2].abs_diff(b0) <= 2
-                });
+                let solid = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_SOLID)
+                    && self.rgb_buf.chunks_exact(3).all(|p| {
+                        p[0].abs_diff(r0) <= 2 && p[1].abs_diff(g0) <= 2 && p[2].abs_diff(b0) <= 2
+                    });
 
                 let hist = &mut self.history[slot];
                 if let Some(pos) = hist.iter().position(|&h_entry| h_entry == hash) {
@@ -2629,17 +2643,28 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                // Blit this tile into a shared 32x32-cell RGB strip, zero-padding
-                // partial tiles at the right/bottom screen edges.
-                let base = atlas_rgb.len();
-                atlas_rgb.resize(base + TILE_SIZE * TILE_SIZE * 3, 0);
-                for dy in 0..th {
-                    let src = dy * tw * 3;
-                    let dst = base + dy * TILE_SIZE * 3;
-                    atlas_rgb[dst..dst + tw * 3]
-                        .copy_from_slice(&self.rgb_buf[src..src + tw * 3]);
+                if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG) {
+                    // Blit this tile into a shared 32x32-cell RGB strip, zero-padding
+                    // partial tiles at the right/bottom screen edges.
+                    let base = atlas_rgb.len();
+                    atlas_rgb.resize(base + TILE_SIZE * TILE_SIZE * 3, 0);
+                    for dy in 0..th {
+                        let src = dy * tw * 3;
+                        let dst = base + dy * TILE_SIZE * 3;
+                        atlas_rgb[dst..dst + tw * 3]
+                            .copy_from_slice(&self.rgb_buf[src..src + tw * 3]);
+                    }
+                    atlas_tiles.push((tx as u16, ty as u16, hash));
+                } else if let Some(jpeg) =
+                    encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality)
+                {
+                    ops.push(pane_proto::TileOp::Pixels {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                        jpeg,
+                    });
                 }
-                atlas_tiles.push((tx as u16, ty as u16, hash));
             }
         }
 
@@ -4090,6 +4115,9 @@ fn parse_xrandr_size(s: &str) -> Option<(i32, i32, i32)> {
 mod tests {
     use super::*;
 
+    /// Serialises tests that mutate the process-wide negotiated capability set.
+    static CAPS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn diff_rect_finds_changed_region_and_skips_identical() {
         let a = vec![10u8; 4 * 4 * 4];
@@ -4219,6 +4247,8 @@ mod tests {
         assert_eq!(capture_interval_for_input(true), Duration::from_millis(33));
         assert_eq!(capture_interval_for_input(false), Duration::from_millis(72));
 
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
         let mut enc = TileGridEncoder::new(64, 32);
         let frame_a = vec![16u8; 64 * 32 * 4];
         let (ops1, atlas1, jpeg1, misses1, total) = enc.encode_tiles(&frame_a, 80);
@@ -4279,6 +4309,29 @@ mod tests {
         assert!(atlas4.is_empty());
         assert!(jpeg4.is_empty());
         assert!(matches!(ops4[0], pane_proto::TileOp::Solid { tile_x: 1, tile_y: 0, .. }));
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn legacy_caps_fall_back_to_per_tile_jpeg() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+        let mut enc = TileGridEncoder::new(64, 32);
+        let mut frame = vec![16u8; 64 * 32 * 4];
+        // Non-solid tile: half red, half base green.
+        for dy in 0..32 {
+            for dx in 32..64 {
+                if dy < 16 {
+                    let off = (dy * 64 + dx) * 4;
+                    frame[off] = 200;
+                }
+            }
+        }
+        let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&frame, 80);
+        assert_eq!(misses, 2);
+        assert!(atlas.is_empty() && jpeg.is_empty());
+        assert!(ops.iter().all(|op| matches!(op, pane_proto::TileOp::Pixels { .. })));
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 
     #[test]

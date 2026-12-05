@@ -4,18 +4,42 @@
 //! `HostMsg` flows host → client (over stdout). Both are serialized with
 //! `postcard` and wrapped in a [`crate::frame`] envelope.
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::diff::DirtyRow;
 
-/// Bumped whenever the wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped whenever the wire format changes.
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Capability bitmask negotiated during the `Hello` handshake.
+pub type Caps = u64;
+
+pub const CAP_FRAME_ACK: u64 = 1 << 0;
+pub const CAP_HYPER_MOD: u64 = 1 << 1;
+pub const CAP_TILE_SOLID: u64 = 1 << 2;
+pub const CAP_TILE_ATLAS_JPEG: u64 = 1 << 3;
+pub const CAP_ALL: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD | CAP_TILE_SOLID | CAP_TILE_ATLAS_JPEG;
+
+/// Capabilities understood by clients predating the `Hello` capability handshake.
+pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
+
+/// Intersection of what both peers support (`CAP_ALL` masked by the peer's caps).
+pub const fn negotiate_caps(peer_caps: Caps) -> Caps {
+    CAP_ALL & peer_caps
+}
+
+/// True when the negotiated capability set enables `flag`.
+pub const fn has_cap(caps: Caps, flag: u64) -> bool {
+    caps & flag != 0
+}
 
 /// Messages sent from the local GPU client to the remote headless host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// First message on the wire. The host replies with [`HostMsg::Welcome`].
-    Hello { protocol_version: u32 },
+    /// First message on the wire. The host replies with [`HostMsg::Hello`] +
+    /// [`HostMsg::Welcome`].
+    Hello { proto_version: u16, caps: Caps, client_version: String },
     /// Latency probe; echoed back verbatim as [`HostMsg::Pong`].
     Ping { timestamp_micros: u64 },
 
@@ -185,6 +209,9 @@ pub enum HostMsg {
     TargetMonitorChanged { monitor_name: Option<String> },
     /// Available monitor names and currently active pointer monitor on Live Desktop attach/switch.
     PointerMonitors { monitors: Vec<String>, active: Option<String> },
+    /// Capability handshake sent immediately on connect (appended last to keep
+    /// earlier variant indices stable).
+    Hello { proto_version: u16, caps: Caps, host_version: String },
 }
 
 /// Spatial tile edge length (`32x32` pixels) for [`HostMsg::GuiTileFrame`].
@@ -192,8 +219,16 @@ pub const TILE_SIZE: usize = 32;
 /// Per-tile temporal pattern ring capacity (`128` entries = >4s at 30 FPS).
 pub const TILE_CACHE_CAP: usize = 128;
 
+const TILE_OP_CACHED_REF: u8 = 0;
+const TILE_OP_SOLID: u8 = 1;
+const TILE_OP_PIXELS: u8 = 2;
+
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Wire format per item: `[u8 tag][u16_le payload_len][payload]`. Unknown future
+/// tags are surfaced as [`TileOp::Unknown`] after consuming their payload, so
+/// newer hosts cannot desynchronise older decoders.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TileOp {
     /// Reuse a tile from this slot's recent 128-entry temporal quantized hash cache.
     CachedRef { tile_x: u16, tile_y: u16, hash: u64 },
@@ -201,6 +236,97 @@ pub enum TileOp {
     Solid { tile_x: u16, tile_y: u16, hash: u64, rgb: [u8; 3] },
     /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
+    /// Forward-compatibility sentinel for a tag this build does not understand.
+    Unknown { tag: u8 },
+}
+
+impl TileOp {
+    fn frame_bytes(&self) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let tag = match self {
+            Self::CachedRef { tile_x, tile_y, hash } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                TILE_OP_CACHED_REF
+            }
+            Self::Solid { tile_x, tile_y, hash, rgb } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                payload.extend_from_slice(rgb);
+                TILE_OP_SOLID
+            }
+            Self::Pixels { tile_x, tile_y, hash, jpeg } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                payload.extend_from_slice(jpeg);
+                TILE_OP_PIXELS
+            }
+            Self::Unknown { tag } => {
+                let tag = *tag;
+                payload.clear();
+                tag
+            }
+        };
+
+        let mut out = Vec::with_capacity(3 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+}
+
+impl Serialize for TileOp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.frame_bytes())
+    }
+}
+
+impl<'de> Deserialize<'de> for TileOp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let buf = Vec::<u8>::deserialize(deserializer)?;
+        if buf.len() < 3 {
+            return Err(D::Error::custom("truncated TileOp frame"));
+        }
+        let tag = buf[0];
+        let len = usize::from(u16::from_le_bytes([buf[1], buf[2]]));
+        if buf.len() < 3 + len {
+            return Err(D::Error::custom("TileOp payload shorter than declared length"));
+        }
+        let p = &buf[3..3 + len];
+        let u16_at = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
+        let u64_at = |i: usize| {
+            u64::from_le_bytes([
+                p[i], p[i + 1], p[i + 2], p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7],
+            ])
+        };
+        match tag {
+            TILE_OP_CACHED_REF if len == 12 => Ok(Self::CachedRef {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+            }),
+            TILE_OP_SOLID if len == 15 => Ok(Self::Solid {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+                rgb: [p[12], p[13], p[14]],
+            }),
+            TILE_OP_PIXELS if len >= 12 => Ok(Self::Pixels {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+                jpeg: p[12..].to_vec(),
+            }),
+            TILE_OP_CACHED_REF | TILE_OP_SOLID | TILE_OP_PIXELS => {
+                Err(D::Error::custom("malformed known TileOp payload"))
+            }
+            _ => Ok(Self::Unknown { tag }),
+        }
+    }
 }
 
 /// Summary of one remote process from `/proc`.
@@ -307,5 +433,52 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn capability_negotiation_disables_newer_opcodes_for_older_peers() {
+        assert_eq!(negotiate_caps(CAP_ALL), CAP_ALL);
+        assert_eq!(negotiate_caps(u64::MAX), CAP_ALL);
+
+        let legacy = negotiate_caps(CAP_LEGACY);
+        assert!(has_cap(legacy, CAP_FRAME_ACK));
+        assert!(has_cap(legacy, CAP_HYPER_MOD));
+        assert!(!has_cap(legacy, CAP_TILE_SOLID));
+        assert!(!has_cap(legacy, CAP_TILE_ATLAS_JPEG));
+
+        let no_atlas = negotiate_caps(CAP_TILE_SOLID);
+        assert!(has_cap(no_atlas, CAP_TILE_SOLID));
+        assert!(!has_cap(no_atlas, CAP_TILE_ATLAS_JPEG));
+    }
+
+    #[test]
+    fn unknown_future_tile_op_tags_are_skipped() {
+        let known = TileOp::Solid { tile_x: 1, tile_y: 2, hash: 7, rgb: [3, 4, 5] };
+        // A future tag with an arbitrary 7-byte payload.
+        let mut unknown = vec![250u8];
+        unknown.extend_from_slice(&7u16.to_le_bytes());
+        unknown.extend_from_slice(&[0xAA; 7]);
+
+        // Vec<TileOp> = postcard sequence count + per-op length-prefixed bytes.
+        let mut wire = vec![2u8];
+        wire.extend(postcard::to_allocvec(&known).unwrap());
+        wire.extend(postcard::to_allocvec(&unknown).unwrap());
+
+        let ops: Vec<TileOp> = postcard::from_bytes(&wire).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0], known);
+        assert_eq!(ops[1], TileOp::Unknown { tag: 250 });
+        assert!(matches!(ops[0], TileOp::Solid { .. }));
+    }
+
+    #[test]
+    fn tile_ops_round_trip_through_postcard() {
+        let ops = vec![
+            TileOp::CachedRef { tile_x: 1, tile_y: 2, hash: 3 },
+            TileOp::Solid { tile_x: 4, tile_y: 5, hash: 6, rgb: [7, 8, 9] },
+            TileOp::Pixels { tile_x: 10, tile_y: 11, hash: 12, jpeg: vec![1, 2, 3, 4] },
+        ];
+        let wire = postcard::to_allocvec(&ops).unwrap();
+        assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);
     }
 }

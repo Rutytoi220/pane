@@ -51,7 +51,10 @@ fn remote_deploy_path() -> String {
 /// atomically, and prunes older cached `pane-host-*` binaries.
 fn remote_bootstrap_cmd(deploy_path: &str) -> String {
     format!(
-        "mkdir -p \"$HOME/.cache/pane\" && if [ ! -x \"{deploy_path}\" ]; then \
+        "mkdir -p \"$HOME/.cache/pane\" && \
+         for p in /proc/[0-9]*; do e=$(readlink \"$p/exe\" 2>/dev/null) || continue; \
+         case \"$e\" in \"$HOME\"/.cache/pane/pane-host-*) kill \"${{p#/proc/}}\" 2>/dev/null || true;; esac; done; \
+         if [ ! -x \"{deploy_path}\" ]; then \
          cat > \"{deploy_path}.tmp\" && chmod +x \"{deploy_path}.tmp\" && \
          mv \"{deploy_path}.tmp\" \"{deploy_path}\" && \
          find \"$HOME/.cache/pane\" -maxdepth 1 -type f -name 'pane-host-*' ! -path \"{deploy_path}\" -delete 2>/dev/null || true; \
@@ -700,6 +703,7 @@ mod tests {
         assert!(cmd.contains(&deploy_path));
         assert!(cmd.contains("chmod +x"));
         assert!(cmd.contains("-delete"));
+        assert!(cmd.contains("readlink"), "must detect stale pane-host executables");
     }
 
     #[test]
