@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use pane_proto::HostMsg;
+use pane_proto::msg::RemoteCursorShape;
 use reis::ei;
 use reis::event::{Device, DeviceCapability, EiEvent};
 use zbus::names::InterfaceName;
@@ -1139,6 +1140,39 @@ fn hyprland_ipc(socket_path: &Path, cmd: &str) -> Result<String, String> {
         .read_to_string(&mut resp)
         .map_err(|e| format!("hyprland ipc read: {e}"))?;
     Ok(resp)
+}
+
+/// True when Hyprland's focused window is a terminal/editor (text cursor context).
+fn cursor_context_is_text() -> bool {
+    let response = find_hyprland_socket()
+        .and_then(|sock| hyprland_ipc(&sock, "j/activewindow").ok())
+        .or_else(|| {
+            Command::new("hyprctl")
+                .args(["activewindow", "-j"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        });
+    let Some(json) = response else { return false };
+    let lower = json.to_ascii_lowercase();
+    [
+        "kitty", "alacritty", "foot", "wezterm", "code", "neovide", "terminal", "editor",
+        "nvim", "vim",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Current host cursor shape for the Live Desktop (text over terminals/editors).
+pub fn detect_cursor_shape() -> RemoteCursorShape {
+    if cursor_context_is_text() {
+        RemoteCursorShape::Text
+    } else {
+        RemoteCursorShape::Default
+    }
 }
 
 fn parse_follow_mouse_int(text: &str) -> i32 {
@@ -3333,12 +3367,22 @@ fn try_run_screencopy_loop(
     let mut rgba_buf = Vec::new();
     let mut tiles = TileGridEncoder::new(cur_w, cur_h);
     let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
+    let mut last_cursor_shape = RemoteCursorShape::Default;
+    let mut last_cursor_check = Instant::now() - Duration::from_secs(1);
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
         if !active.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+        if last_cursor_check.elapsed() >= Duration::from_millis(200) {
+            last_cursor_check = Instant::now();
+            let shape = detect_cursor_shape();
+            if shape != last_cursor_shape {
+                last_cursor_shape = shape;
+                outbox.send(HostMsg::CursorShape { shape });
+            }
         }
 
         // Handle live 1-click monitor switch (`SetActiveMonitor`) without reconnecting.
@@ -3707,8 +3751,18 @@ fn capture_pw_frames(
     let total_area = (width as usize) * (height as usize);
     let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
     let mut pending_settle_at: Option<Instant> = None;
+    let mut last_cursor_shape = RemoteCursorShape::Default;
+    let mut last_cursor_check = Instant::now() - Duration::from_secs(1);
 
     'outer: loop {
+        if last_cursor_check.elapsed() >= Duration::from_millis(200) {
+            last_cursor_check = Instant::now();
+            let shape = detect_cursor_shape();
+            if shape != last_cursor_shape {
+                last_cursor_shape = shape;
+                outbox.send(HostMsg::CursorShape { shape });
+            }
+        }
         // Pause sender on the BDP-adaptive credit window so OS buffers never bloat
         // on 300 ms links; input-triggered frames get one priority reserve credit.
         let max_credits = max_credits_for_srtt(frame_ack.srtt_ms());

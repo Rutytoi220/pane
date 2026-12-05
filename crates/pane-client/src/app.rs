@@ -19,6 +19,7 @@ use pane_proto::{
     ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TILE_CACHE_CAP, TILE_SIZE, TileOp,
     WAYLAND_DESKTOP_WIN_ID,
 };
+use pane_proto::msg::RemoteCursorShape;
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
@@ -234,6 +235,13 @@ pub struct PaneApp {
     tile_cache_dims: (usize, usize),
     /// Last normalized `(u, v)` pointer position sent via `GuiMouseMove` (for dedup).
     last_pointer_uv: Option<(f64, f64)>,
+    /// Host-reported cursor shape for 0 ms local hardware cursor feedback.
+    remote_cursor_shape: RemoteCursorShape,
+    /// Mosh-style speculative typed characters shown until the next host frame.
+    speculative_echo: String,
+    speculative_until: Option<Instant>,
+    /// Screen-space caret position from the last left-click on the Live Desktop.
+    speculative_caret: Option<Pos2>,
 
     /// Pending attachment to monitor at this index (set by picker).
     pending_monitor_index: usize,
@@ -332,6 +340,10 @@ impl PaneApp {
             tile_cache: Vec::new(),
             tile_cache_dims: (0, 0),
             last_pointer_uv: None,
+            remote_cursor_shape: RemoteCursorShape::Default,
+            speculative_echo: String::new(),
+            speculative_until: None,
+            speculative_caret: None,
             pending_monitor_index: usize::MAX,
             pending_monitor_selection: None,
             workspace_rect: Rect::from_min_size(Pos2::new(270.0, 36.0), Vec2::new(880.0, 780.0)),
@@ -379,6 +391,10 @@ impl PaneApp {
         self.pointer_monitors.clear();
         self.active_pointer_monitor = None;
         self.last_pointer_uv = None;
+        self.remote_cursor_shape = RemoteCursorShape::Default;
+        self.speculative_echo.clear();
+        self.speculative_until = None;
+        self.speculative_caret = None;
         self.connect_error = None;
         self.disconnect_reason = None;
         if let Some(mon) = saved_monitor {
@@ -703,6 +719,10 @@ impl PaneApp {
 
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
+            HostMsg::CursorShape { shape } => {
+                self.remote_cursor_shape = shape;
+                ctx.request_repaint();
+            }
             HostMsg::Hello { proto_version, caps, host_version } => {
                 self.host_proto = Some(proto_version);
                 self.host_caps = caps;
@@ -985,6 +1005,10 @@ impl PaneApp {
                     self.desktop_image_rect = None;
                     self.active_pointer_monitor = None;
                     self.last_pointer_uv = None;
+                    self.remote_cursor_shape = RemoteCursorShape::Default;
+                    self.speculative_echo.clear();
+                    self.speculative_until = None;
+                    self.speculative_caret = None;
                 }
                 self.gui_windows.retain(|g| g.id != win_id);
                 self.window_layers.remove(&WinKey::GuiApp(win_id));
@@ -1003,6 +1027,9 @@ impl PaneApp {
                 ctx.request_repaint();
             }
             HostMsg::GuiTileFrame { frame_id, screen_w, screen_h, ops, atlas_tiles, atlas_jpeg } => {
+                // Real host pixels supersede any speculative local echo.
+                self.speculative_echo.clear();
+                self.speculative_until = None;
                 if frame_id > 0 {
                     out.push(ClientMsg::FrameAck { frame_id });
                 }
@@ -2951,9 +2978,20 @@ impl PaneApp {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
             && image_rect.contains(pos)
         {
+            ui.ctx()
+                .set_cursor_icon(cursor_icon_for_shape(self.remote_cursor_shape));
             let painter = ui.painter_at(image_rect);
             painter.circle_filled(pos, 4.5, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
             painter.circle_stroke(pos, 4.5, Stroke::new(1.5, Color32::from_rgba_unmultiplied(15, 18, 24, 240)));
+        }
+        if speculative_echo_expired(self.speculative_until) {
+            self.speculative_echo.clear();
+            self.speculative_until = None;
+        }
+        if let (Some(caret), false) = (self.speculative_caret, self.speculative_echo.is_empty())
+            && image_rect.contains(caret)
+        {
+            crate::gui_window_view::paint_speculative_echo(ui, caret, &self.speculative_echo);
         }
         self.desktop_image_rect = Some(image_rect);
     }
@@ -3046,6 +3084,11 @@ impl PaneApp {
             return;
         }
         self.forward_pointer_move(p);
+        if pp {
+            self.speculative_caret = Some(p);
+            self.speculative_echo.clear();
+            self.speculative_until = None;
+        }
         if pp { self.forward_mouse_btn(1, true, p); }
         if pr { self.forward_mouse_btn(1, false, p); }
         if sp { self.forward_mouse_btn(3, true, p); }
@@ -3064,7 +3107,7 @@ impl PaneApp {
     /// Live Desktop has keyboard focus (no F12 required). Printable text goes through
     /// `Event::Text` (correct layout/punctuation), special keys and Ctrl/Alt/Shift
     /// combos through `Event::Key` with synthesized modifier keysyms.
-    fn forward_desktop_keys(&self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
+    fn forward_desktop_keys(&mut self, ui: &egui::Ui, outgoing: &mut Vec<ClientMsg>) {
         let win_id = WAYLAND_DESKTOP_WIN_ID;
         let super_held = self.super_held();
         let hyper_held = self.hyper_held();
@@ -3072,6 +3115,8 @@ impl PaneApp {
         let right_alt_down = self.right_alt_down;
         let hyper_alias = self.hyper_alias;
         let left_alt_down = self.left_alt_down;
+        let mut typed = String::new();
+        let mut clear_speculative = false;
         ui.input_mut(|i| {
             let cur_mods = i.modifiers;
             i.events.retain(|ev| match ev {
@@ -3102,6 +3147,7 @@ impl PaneApp {
                                 outgoing.push(ClientMsg::GuiKey { win_id, keysym: ks, pressed: false, super_mod: false, hyper_mod: false });
                             }
                         }
+                        typed.push_str(s);
                         false
                     } else {
                         true
@@ -3123,6 +3169,19 @@ impl PaneApp {
                     let super_mod = super_held || modifiers.mac_cmd;
                     let hyper_mod = hyper_held;
                     let combo = ctrl || alt || super_mod || hyper_mod;
+                    if *pressed
+                        && (combo
+                            || matches!(
+                                key,
+                                Key::Escape
+                                    | Key::ArrowUp
+                                    | Key::ArrowDown
+                                    | Key::ArrowLeft
+                                    | Key::ArrowRight
+                            ))
+                    {
+                        clear_speculative = true;
+                    }
                     if let Some(ks) = special_key_to_keysym(*key) {
                         if combo && *pressed {
                             if shift {
@@ -3190,6 +3249,21 @@ impl PaneApp {
                 _ => true,
             });
         });
+
+        if clear_speculative {
+            self.speculative_echo.clear();
+            self.speculative_until = None;
+            self.speculative_caret = None;
+        } else if !typed.is_empty() {
+            if let Some(srtt) = self.metrics.rtt_ms.filter(|ms| *ms >= 60.0) {
+                push_speculative_echo(&mut self.speculative_echo, &typed);
+                self.speculative_until =
+                    Some(Instant::now() + Duration::from_secs_f64((srtt + 80.0) / 1000.0));
+            } else {
+                self.speculative_echo.clear();
+                self.speculative_until = None;
+            }
+        }
     }
 
     /// Draw the Live Desktop overlay controls:
@@ -3445,6 +3519,36 @@ fn hud_pill(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
     });
 }
 
+fn cursor_icon_for_shape(shape: RemoteCursorShape) -> egui::CursorIcon {
+    match shape {
+        RemoteCursorShape::Default => egui::CursorIcon::Default,
+        RemoteCursorShape::Text => egui::CursorIcon::Text,
+        RemoteCursorShape::Pointer => egui::CursorIcon::PointingHand,
+        RemoteCursorShape::Move => egui::CursorIcon::Move,
+        RemoteCursorShape::ResizeNS => egui::CursorIcon::ResizeVertical,
+        RemoteCursorShape::ResizeEW => egui::CursorIcon::ResizeHorizontal,
+        RemoteCursorShape::Grab => egui::CursorIcon::Grab,
+        RemoteCursorShape::Hidden => egui::CursorIcon::None,
+    }
+}
+
+/// Append speculative characters, capped at 32, preserving UTF-8 boundaries.
+fn push_speculative_echo(buf: &mut String, text: &str) {
+    const MAX: usize = 32;
+    let mut len = buf.chars().count();
+    for ch in text.chars() {
+        if len >= MAX {
+            break;
+        }
+        buf.push(ch);
+        len += 1;
+    }
+}
+
+fn speculative_echo_expired(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() >= t)
+}
+
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_owned()
@@ -3567,5 +3671,47 @@ mod tests {
         assert_eq!(shadow.pixels[32 * 32], blue);
         // Out-of-bounds blits are rejected without panicking.
         assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
+    }
+
+    #[test]
+    fn speculative_echo_caps_and_expires() {
+        let mut echo = String::new();
+        push_speculative_echo(&mut echo, "abcdefghijklmnopqrstuvwxyz0123456789");
+        assert_eq!(echo.chars().count(), 32);
+        push_speculative_echo(&mut echo, "more");
+        assert_eq!(echo.chars().count(), 32, "echo is capped at 32 chars");
+
+        assert!(!speculative_echo_expired(None));
+        assert!(!speculative_echo_expired(Some(
+            Instant::now() + Duration::from_millis(200)
+        )));
+        assert!(speculative_echo_expired(Some(
+            Instant::now() - Duration::from_millis(1)
+        )));
+
+        echo.clear();
+        assert!(echo.is_empty(), "next host frame clears the echo");
+    }
+
+    #[test]
+    fn remote_cursor_shapes_map_to_egui_icons() {
+        assert_eq!(cursor_icon_for_shape(RemoteCursorShape::Text), egui::CursorIcon::Text);
+        assert_eq!(
+            cursor_icon_for_shape(RemoteCursorShape::Pointer),
+            egui::CursorIcon::PointingHand
+        );
+        assert_eq!(
+            cursor_icon_for_shape(RemoteCursorShape::Hidden),
+            egui::CursorIcon::None
+        );
+        assert_eq!(
+            cursor_icon_for_shape(RemoteCursorShape::ResizeEW),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            cursor_icon_for_shape(RemoteCursorShape::ResizeNS),
+            egui::CursorIcon::ResizeVertical
+        );
+        assert_eq!(cursor_icon_for_shape(RemoteCursorShape::Grab), egui::CursorIcon::Grab);
     }
 }
