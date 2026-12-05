@@ -40,6 +40,30 @@ use crate::transport::{self, ConnectError, LaunchMode, Transport, TransportEvent
 use crate::viewer_view::FileViewerPane;
 
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Tiles per row in the host's 2D JPEG atlas (`1024 px` wide).
+const ATLAS_COLS: usize = 32;
+
+/// Crop tile `idx` from the 2D atlas grid, copying rows `0..h` / cols `0..w`.
+fn crop_atlas_tile(
+    atlas: &image::RgbImage,
+    idx: usize,
+    w: usize,
+    h: usize,
+) -> Option<egui::ColorImage> {
+    let ox = (idx % ATLAS_COLS) * TILE_SIZE;
+    let oy = (idx / ATLAS_COLS) * TILE_SIZE;
+    let atlas_w = atlas.width() as usize;
+    let atlas_h = atlas.height() as usize;
+    if ox + w > atlas_w || oy + h > atlas_h {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        let start = ((oy + row) * atlas_w + ox) * 3;
+        buf.extend_from_slice(&atlas.as_raw()[start..start + w * 3]);
+    }
+    Some(egui::ColorImage::from_rgb([w, h], &buf))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WinKey {
@@ -1053,13 +1077,10 @@ impl PaneApp {
                         }
                         let tw = (sw - px).min(TILE_SIZE);
                         let th = (sh - py).min(TILE_SIZE);
-                        let src_x = (idx * TILE_SIZE) as u32;
-                        if src_x as usize + tw > atlas.width() as usize || th > atlas.height() as usize {
+                        let Some(ci) = crop_atlas_tile(&atlas, idx, tw, th) else {
                             missed_tiles.push((tile_x, tile_y));
                             continue;
-                        }
-                        let cropped = image::imageops::crop_imm(&atlas, src_x, 0, tw as u32, th as u32);
-                        let ci = egui::ColorImage::from_rgb([tw, th], cropped.to_image().as_raw());
+                        };
                         let slot = ty * cols + tx;
                         if let Some(hist) = self.tile_cache.get_mut(slot) {
                             if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -3347,13 +3368,29 @@ mod tests {
         assert_eq!(solid.size, [7, 3]);
         assert!(solid.pixels.iter().all(|p| *p == Color32::from_rgb(10, 20, 30)));
 
-        // Mirrors the per-tile crop of an `(N * 32) x 32` atlas strip.
-        let atlas = image::RgbImage::from_fn(64, 32, |x, y| {
-            image::Rgb([x as u8, y as u8, 0])
-        });
-        let cropped = image::imageops::crop_imm(&atlas, 32, 0, 7, 3).to_image();
-        assert_eq!(cropped.dimensions(), (7, 3));
-        assert_eq!(cropped.get_pixel(0, 0).0, [32, 0, 0]);
-        assert_eq!(cropped.get_pixel(6, 2).0, [38, 2, 0]);
+        // Mirrors the host's 2D atlas: 32 columns wide, wrapping into a second row.
+        let mut atlas = image::RgbImage::new((ATLAS_COLS * 32) as u32, 64);
+        for idx in 0..40usize {
+            let ox = ((idx % ATLAS_COLS) * 32) as u32;
+            let oy = ((idx / ATLAS_COLS) * 32) as u32;
+            let color = image::Rgb([(idx * 4) as u8, 7, 9]);
+            for y in 0..32 {
+                for x in 0..32 {
+                    atlas.put_pixel(ox + x, oy + y, color);
+                }
+            }
+        }
+
+        for idx in [0usize, 31, 32, 39] {
+            let ci = crop_atlas_tile(&atlas, idx, 32, 32).expect("in-bounds cell");
+            assert_eq!(ci.size, [32, 32]);
+            assert_eq!(ci.pixels[0], Color32::from_rgb((idx * 4) as u8, 7, 9));
+        }
+
+        // Partial tile on the wrapped row (idx 33) clamps to its `w x h` window.
+        let ci = crop_atlas_tile(&atlas, 33, 7, 3).expect("partial cell");
+        assert_eq!(ci.size, [7, 3]);
+        assert_eq!(ci.pixels[0], Color32::from_rgb(132, 7, 9));
+        assert!(crop_atlas_tile(&atlas, 64, 32, 32).is_none(), "third row is absent");
     }
 }
