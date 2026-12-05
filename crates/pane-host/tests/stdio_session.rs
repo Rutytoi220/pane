@@ -22,14 +22,32 @@ fn end_to_end_stdio_session() {
     let mut stdout = child.stdout.take().unwrap();
 
     // 1. Handshake + Ping.
-    write_frame(&mut stdin, &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION }).unwrap();
+    write_frame(
+        &mut stdin,
+        &ClientMsg::Hello {
+            proto_version: PROTOCOL_VERSION,
+            caps: pane_proto::msg::CAP_ALL,
+            client_version: "test".into(),
+        },
+    )
+    .unwrap();
     write_frame(&mut stdin, &ClientMsg::Ping { timestamp_micros: 42_000 }).unwrap();
     stdin.flush().unwrap();
+
+    let (hello, _): (HostMsg, usize) = read_frame(&mut stdout).unwrap().unwrap();
+    match hello {
+        HostMsg::Hello { proto_version, caps, host_version } => {
+            assert_eq!(proto_version, PROTOCOL_VERSION);
+            assert_eq!(caps, pane_proto::msg::CAP_ALL);
+            assert!(!host_version.is_empty());
+        }
+        other => panic!("expected Host Hello, got {other:?}"),
+    }
 
     let (welcome, _): (HostMsg, usize) = read_frame(&mut stdout).unwrap().unwrap();
     match welcome {
         HostMsg::Welcome { protocol_version, hostname, cpu_cores, .. } => {
-            assert_eq!(protocol_version, PROTOCOL_VERSION);
+            assert_eq!(protocol_version, u32::from(PROTOCOL_VERSION));
             assert!(!hostname.is_empty());
             assert!(cpu_cores >= 1);
         }

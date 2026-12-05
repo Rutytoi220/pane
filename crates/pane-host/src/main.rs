@@ -27,6 +27,7 @@ mod wayland_bridge;
 
 use std::io::{self, BufReader};
 
+use pane_proto::msg::{CAP_ALL, negotiate_caps};
 use pane_proto::{ClientMsg, FrameError, HostMsg, PROTOCOL_VERSION, read_frame};
 
 use crate::outbox::Outbox;
@@ -68,6 +69,11 @@ fn main() {
     log!("starting (pid {}, protocol v{PROTOCOL_VERSION})", std::process::id());
 
     let outbox = Outbox::spawn(io::stdout());
+    outbox.send(HostMsg::Hello {
+        proto_version: PROTOCOL_VERSION,
+        caps: CAP_ALL,
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+    });
     let terminals = TerminalManager::spawn(outbox.clone());
     let frame_ack = wayland_bridge::new_frame_ack();
     let gui = gui_bridge::GuiBridge::spawn(outbox.clone(), max_width, max_height, frame_ack.clone());
@@ -102,21 +108,18 @@ fn main() {
         };
 
         match msg {
-            ClientMsg::Hello { protocol_version } => {
-                if protocol_version != PROTOCOL_VERSION {
-                    log!("client speaks protocol v{protocol_version}, host speaks v{PROTOCOL_VERSION}");
-                    outbox.send(HostMsg::Error {
-                        req_id: None,
-                        message: format!(
-                            "protocol mismatch: client v{protocol_version}, host v{PROTOCOL_VERSION}; \
-                             please update pane-host on the remote machine"
-                        ),
-                    });
-                }
+            ClientMsg::Hello { proto_version, caps, client_version } => {
+                let effective = negotiate_caps(caps);
+                wayland_bridge::set_effective_caps(effective);
+                log!(
+                    "handshake: client v{client_version}, proto v{proto_version}, caps {caps:#x} \
+                     (effective {effective:#x}); host v{} proto v{PROTOCOL_VERSION}",
+                    env!("CARGO_PKG_VERSION")
+                );
                 let info = sysinfo::collect();
-                log!("handshake: {} ({}), {} cores", info.hostname, info.os_info, info.cpu_cores);
+                log!("host: {} ({}), {} cores", info.hostname, info.os_info, info.cpu_cores);
                 outbox.send(HostMsg::Welcome {
-                    protocol_version: PROTOCOL_VERSION,
+                    protocol_version: u32::from(PROTOCOL_VERSION),
                     hostname: info.hostname,
                     os_info: info.os_info,
                     cpu_cores: info.cpu_cores,

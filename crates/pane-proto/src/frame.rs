@@ -205,7 +205,11 @@ mod tests {
 
     #[test]
     fn small_frame_round_trip_uncompressed() {
-        let msg = ClientMsg::Hello { protocol_version: PROTOCOL_VERSION };
+        let msg = ClientMsg::Hello {
+            proto_version: PROTOCOL_VERSION,
+            caps: crate::msg::CAP_ALL,
+            client_version: "test".into(),
+        };
         let frame = encode_frame(&msg).unwrap();
         let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
         assert_eq!(len, frame.len() - HEADER_LEN, "length prefix must equal payload size");
