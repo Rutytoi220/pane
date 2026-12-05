@@ -229,20 +229,26 @@ impl FrameAckTracker {
         }
     }
 
-    /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`);
-    /// passive viewing (`>= 300 ms`) throttles to 14 FPS (`72 ms`).
-    pub fn capture_interval(&self) -> Duration {
-        let active = self
+    /// Current pacing stage based on time since the last pointer/keyboard input.
+    pub fn capture_stage(&self) -> CaptureStage {
+        let idle = self
             .last_input_at
             .lock()
             .ok()
             .and_then(|g| *g)
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-        capture_interval_for_input(active)
+            .map(|t| t.elapsed());
+        capture_stage_for_idle(idle)
+    }
+
+    /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`),
+    /// recent interaction (`300..1500 ms`) at 14 FPS (`72 ms`), and passive
+    /// viewing (`>= 1500 ms`) at 6 FPS (`166 ms`).
+    pub fn capture_interval(&self) -> Duration {
+        capture_interval_for_stage(self.capture_stage())
     }
 
     /// Sleep until the adaptive capture interval elapses since `tick_start`, waking
-    /// early if new user input arrives (switching from `72 ms` down to `33 ms`) or `stop` is set.
+    /// early if new user input arrives (snapping back to `33 ms`) or `stop` is set.
     pub fn sleep_until_next_capture(&self, tick_start: Instant, stop: &AtomicBool) {
         let Ok(mut guard) = self.lock.lock() else { return };
         loop {
@@ -278,11 +284,27 @@ impl FrameAckTracker {
     }
 }
 
-pub fn capture_interval_for_input(recently_active: bool) -> Duration {
-    if recently_active {
-        Duration::from_millis(33)
-    } else {
-        Duration::from_millis(72)
+/// Passive-capture pacing stage derived from time since the last user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStage {
+    Active,
+    Recent,
+    Passive,
+}
+
+pub fn capture_stage_for_idle(idle: Option<Duration>) -> CaptureStage {
+    match idle {
+        Some(d) if d < Duration::from_millis(300) => CaptureStage::Active,
+        Some(d) if d < Duration::from_millis(1500) => CaptureStage::Recent,
+        _ => CaptureStage::Passive,
+    }
+}
+
+pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
+    match stage {
+        CaptureStage::Active => Duration::from_millis(33),
+        CaptureStage::Recent => Duration::from_millis(72),
+        CaptureStage::Passive => Duration::from_millis(166),
     }
 }
 
@@ -2457,7 +2479,7 @@ fn run_screencast_loop(
     result
 }
 
-/// 32x32 dirty-tile grid with a 128-entry 5-bit quantized RGB pattern hash ring per tile slot.
+/// 32x32 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
 /// Tile columns per JPEG atlas row (`1024 px` wide, safely under JPEG's `u16` limit).
@@ -2475,15 +2497,17 @@ pub fn effective_caps() -> pane_proto::msg::Caps {
     EFFECTIVE_CAPS.load(Ordering::Relaxed)
 }
 
-/// Adaptive JPEG quality for 32x32 dirty tiles (`80` on `<120ms` RTT, scaling down to `62` on `>=220ms` RTT).
+/// Active-interaction tile JPEG quality (`80`, dropping to `62` on high-RTT links).
 pub fn adaptive_tile_jpeg_quality(srtt_ms: f64) -> u8 {
-    if srtt_ms < 120.0 {
-        80
-    } else if srtt_ms >= 220.0 {
-        62
-    } else {
-        let t = ((srtt_ms - 120.0) / 100.0).clamp(0.0, 1.0);
-        (80.0 - t * 18.0).round() as u8
+    if srtt_ms >= 220.0 { 62 } else { 80 }
+}
+
+/// Tile JPEG quality for the current pacing stage.
+pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
+    match stage {
+        CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
+        CaptureStage::Recent => 65,
+        CaptureStage::Passive => 55,
     }
 }
 
@@ -2591,7 +2615,7 @@ impl TileGridEncoder {
                         let g = px_rgba[1];
                         let b = px_rgba[2];
                         self.rgb_buf.extend_from_slice(&[r, g, b]);
-                        self.quant_buf.extend_from_slice(&[r & 0xF8, g & 0xF8, b & 0xF8]);
+                        self.quant_buf.extend_from_slice(&[r & 0xF0, g & 0xF0, b & 0xF0]);
                     }
                 }
 
@@ -2674,11 +2698,13 @@ impl TileGridEncoder {
         } else {
             let n = dirty_atlas.len() as u32;
             let tile_px = TILE_SIZE as u32;
-            let atlas_rows = n.div_ceil(ATLAS_COLS);
-            let mut atlas_img = image::RgbImage::new(ATLAS_COLS * tile_px, atlas_rows * tile_px);
+            // Shrink-wrap small atlases: 1 tile -> 32x32, 10 -> 320x32, >=32 -> 1024 px wide.
+            let atlas_cols = n.clamp(1, ATLAS_COLS);
+            let atlas_rows = n.div_ceil(atlas_cols);
+            let mut atlas_img = image::RgbImage::new(atlas_cols * tile_px, atlas_rows * tile_px);
             for (idx, (_, _, _, rgb, tw, th)) in dirty_atlas.iter().enumerate() {
-                let ox = ((idx as u32) % ATLAS_COLS) * tile_px;
-                let oy = ((idx as u32) / ATLAS_COLS) * tile_px;
+                let ox = ((idx as u32) % atlas_cols) * tile_px;
+                let oy = ((idx as u32) / atlas_cols) * tile_px;
                 for py in 0..*th {
                     for px in 0..*tw {
                         let i = (py * tw + px) * 3;
@@ -2715,7 +2741,7 @@ fn send_rgba_via_tiles_or_jpeg(
     outbox: &Outbox,
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
-    let quality = adaptive_tile_jpeg_quality(srtt);
+    let quality = tile_jpeg_quality_for_stage(frame_ack.capture_stage(), srtt);
     let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
@@ -4261,10 +4287,19 @@ mod tests {
         assert_eq!(TILE_SIZE, 32);
         assert_eq!(TILE_HISTORY_CAP, 128);
         assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
-        assert_eq!(adaptive_tile_jpeg_quality(170.0), 71);
+        assert_eq!(adaptive_tile_jpeg_quality(170.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(300.0), 62);
-        assert_eq!(capture_interval_for_input(true), Duration::from_millis(33));
-        assert_eq!(capture_interval_for_input(false), Duration::from_millis(72));
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 55);
+        assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(166));
+        assert_eq!(capture_stage_for_idle(None), CaptureStage::Passive);
+        assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(100))), CaptureStage::Active);
+        assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(800))), CaptureStage::Recent);
+        assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(2000))), CaptureStage::Passive);
 
         let _guard = CAPS_TEST_LOCK.lock().unwrap();
         set_effective_caps(pane_proto::msg::CAP_ALL);
@@ -4310,7 +4345,8 @@ mod tests {
         assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
         let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        assert_eq!((decoded.width(), decoded.height()), (ATLAS_COLS * 32, 32));
+        // A single dirty tile shrink-wraps to a 32x32 atlas (no 1024 px padding).
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
 
         // Revert back to frame_a (with ±2 float jitter): tile (1, 0) hits the 128-entry quantized pattern cache!
         let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
@@ -4375,6 +4411,38 @@ mod tests {
             );
             assert!((i32::from(p[1]) - 200).abs() <= 30, "tile {idx} green {:?}", p);
         }
+
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn atlas_shrinks_for_small_dirty_sets() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+
+        let (w, h) = (10 * TILE_SIZE, TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![255u8; w * h * 4];
+        for idx in 0..10usize {
+            for dy in 0..TILE_SIZE {
+                for dx in 0..TILE_SIZE {
+                    let off = (dy * w + idx * TILE_SIZE + dx) * 4;
+                    frame[off] = (idx * 20) as u8;
+                    frame[off + 1] = if dy < 16 { 180 } else { 60 };
+                    frame[off + 2] = 30;
+                    frame[off + 3] = 255;
+                }
+            }
+        }
+
+        let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&frame, 90);
+        assert!(ops.is_empty());
+        assert_eq!(misses, 10);
+        assert_eq!(atlas.len(), 10);
+        let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .expect("valid atlas JPEG");
+        // 10 tiles -> 320 px wide, not a padded 1024 px strip.
+        assert_eq!((decoded.width(), decoded.height()), (320, 32));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
