@@ -44,6 +44,50 @@ const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// Crop tile `idx` from the 2D atlas grid, copying rows `0..h` / cols `0..w`.
 /// The column count is inferred from the decoded JPEG width (atlas may be
 /// shrink-wrapped to as few as one 32 px column).
+/// Copy a small tile image into the CPU shadow framebuffer at `(x, y)`.
+fn blit_shadow(shadow: &mut egui::ColorImage, x: usize, y: usize, tile: &egui::ColorImage) {
+    let sw = shadow.size[0];
+    let (tw, th) = (tile.size[0], tile.size[1]);
+    if x + tw > sw || y + th > shadow.size[1] {
+        return;
+    }
+    for row in 0..th {
+        let src = &tile.pixels[row * tw..(row + 1) * tw];
+        let dst = (y + row) * sw + x;
+        shadow.pixels[dst..dst + tw].copy_from_slice(src);
+    }
+}
+
+/// Blit `w x h` from `(src_x, src_y)` to `(dst_x, dst_y)` in the shadow
+/// framebuffer, returning the destination image for texture upload.
+fn apply_copy_rect(
+    shadow: &mut egui::ColorImage,
+    src_x: usize,
+    src_y: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+) -> Option<egui::ColorImage> {
+    let sw = shadow.size[0];
+    let sh = shadow.size[1];
+    if w == 0 || h == 0 || src_x + w > sw || dst_x + w > sw || src_y + h > sh || dst_y + h > sh {
+        return None;
+    }
+    let mut tmp = Vec::with_capacity(w * h);
+    for row in 0..h {
+        let start = (src_y + row) * sw + src_x;
+        tmp.extend_from_slice(&shadow.pixels[start..start + w]);
+    }
+    for row in 0..h {
+        let start = (dst_y + row) * sw + dst_x;
+        shadow.pixels[start..start + w].copy_from_slice(&tmp[row * w..(row + 1) * w]);
+    }
+    let mut ci = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
+    ci.pixels.copy_from_slice(&tmp);
+    Some(ci)
+}
+
 fn crop_atlas_tile(
     atlas: &image::RgbImage,
     idx: usize,
@@ -151,6 +195,8 @@ pub struct PaneApp {
     stream_size: Option<(u16, u16)>,
     /// Cached GPU texture for the live desktop stream (updated in-place via `set_partial`).
     desktop_tex: Option<egui::TextureHandle>,
+    /// CPU shadow framebuffer for `TileOp::CopyRect` scroll blits.
+    desktop_shadow: Option<egui::ColorImage>,
     /// Screen-space rect where the stream image was last drawn (aspect-fit).
     /// Used to map local pointer coordinates into stream-pixel coordinates.
     desktop_image_rect: Option<Rect>,
@@ -265,6 +311,7 @@ impl PaneApp {
             live_desktop_active: false,
             stream_size: None,
             desktop_tex: None,
+            desktop_shadow: None,
             desktop_image_rect: None,
             fullscreen_mode: false,
             pending_fullscreen: false,
@@ -320,6 +367,7 @@ impl PaneApp {
         self.active_window = None;
         self.live_desktop_active = false;
         self.desktop_tex = None;
+        self.desktop_shadow = None;
         self.stream_size = None;
         self.desktop_image_rect = None;
         self.monitor_attached = false;
@@ -808,6 +856,10 @@ impl PaneApp {
                             [width.max(1) as usize, height.max(1) as usize],
                             theme::BG_TERM,
                         );
+                        self.desktop_shadow = Some(egui::ColorImage::filled(
+                            [width.max(1) as usize, height.max(1) as usize],
+                            theme::BG_TERM,
+                        ));
                         self.desktop_tex = Some(ctx.load_texture(
                             "live_desktop_frame",
                             init,
@@ -929,6 +981,7 @@ impl PaneApp {
                     self.live_desktop_active = false;
                     self.stream_size = None;
                     self.desktop_tex = None;
+                    self.desktop_shadow = None;
                     self.desktop_image_rect = None;
                     self.active_pointer_monitor = None;
                     self.last_pointer_uv = None;
@@ -959,6 +1012,7 @@ impl PaneApp {
                 if self.stream_size != Some(sz) {
                     self.stream_size = Some(sz);
                     let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
+                    self.desktop_shadow = Some(init.clone());
                     self.desktop_tex = Some(ctx.load_texture(
                         "live_desktop_frame",
                         init,
@@ -999,10 +1053,77 @@ impl PaneApp {
                                 let entry = hist.remove(pos).expect("pos in bounds");
                                 let ci = entry.1.clone();
                                 hist.push_back(entry);
+                                if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                    blit_shadow(shadow, px, py, &ci);
+                                }
                                 tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                             } else {
                                 missed_tiles.push((tile_x, tile_y));
                             }
+                        }
+                        TileOp::CachedSlot { tile_idx, slot } => {
+                            let idx = tile_idx as usize;
+                            if idx >= cols * rows {
+                                missed_tiles.push(((idx % cols) as u16, (idx / cols) as u16));
+                                continue;
+                            }
+                            let (tx, ty) = (idx % cols, idx / cols);
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let slot = slot as usize;
+                            let hit = self
+                                .tile_cache
+                                .get_mut(idx)
+                                .and_then(|hist| {
+                                    if slot >= hist.len() {
+                                        return None;
+                                    }
+                                    let entry = hist.remove(slot)?;
+                                    let ci = entry.1.clone();
+                                    hist.push_back(entry);
+                                    Some(ci)
+                                });
+                            if let Some(ci) = hit {
+                                if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                    blit_shadow(shadow, px, py, &ci);
+                                }
+                                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                            } else {
+                                missed_tiles.push((tx as u16, ty as u16));
+                            }
+                        }
+                        TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w, h } => {
+                            let (sx, sy) = (src_x as usize, src_y as usize);
+                            let (dx, dy) = (dst_x as usize, dst_y as usize);
+                            let (cw, ch) = (w as usize, h as usize);
+                            let copied = self.desktop_shadow.as_mut().and_then(|shadow| {
+                                apply_copy_rect(shadow, sx, sy, dx, dy, cw, ch)
+                            });
+                            let Some(ci) = copied else { continue };
+                            // Host cleared these destination tile rings; mirror that.
+                            let (tx0, tx1) = (dx / TILE_SIZE, (dx + cw - 1) / TILE_SIZE);
+                            let (ty0, ty1) = (dy / TILE_SIZE, (dy + ch - 1) / TILE_SIZE);
+                            for ty in ty0..=ty1 {
+                                let top = ty * TILE_SIZE;
+                                let bottom = (top + TILE_SIZE).min(sh);
+                                if top < dy || bottom > dy + ch {
+                                    continue;
+                                }
+                                for tx in tx0..=tx1 {
+                                    let left = tx * TILE_SIZE;
+                                    let right = (left + TILE_SIZE).min(sw);
+                                    if left < dx || right > dx + cw {
+                                        continue;
+                                    }
+                                    if let Some(hist) = self.tile_cache.get_mut(ty * cols + tx) {
+                                        hist.clear();
+                                    }
+                                }
+                            }
+                            tex.set_partial([dx, dy], ci, egui::TextureOptions::LINEAR);
                         }
                         TileOp::Solid { tile_x, tile_y, hash, rgb } => {
                             let tx = tile_x as usize;
@@ -1026,6 +1147,9 @@ impl PaneApp {
                                     hist.pop_front();
                                 }
                                 hist.push_back((hash, ci.clone()));
+                            }
+                            if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                blit_shadow(shadow, px, py, &ci);
                             }
                             tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                         }
@@ -1052,6 +1176,9 @@ impl PaneApp {
                                             hist.pop_front();
                                         }
                                         hist.push_back((hash, ci.clone()));
+                                    }
+                                    if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                        blit_shadow(shadow, px, py, &ci);
                                     }
                                     tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                                 } else {
@@ -1090,6 +1217,9 @@ impl PaneApp {
                                 hist.pop_front();
                             }
                             hist.push_back((hash, ci.clone()));
+                        }
+                        if let Some(shadow) = self.desktop_shadow.as_mut() {
+                            blit_shadow(shadow, px, py, &ci);
                         }
                         tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                     }
@@ -3417,5 +3547,25 @@ mod tests {
         }
         let ci = crop_atlas_tile(&small, 9, 32, 32).expect("small atlas cell");
         assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
+    }
+
+    #[test]
+    fn copy_rect_scroll_blits_shadow_vertically() {
+        let red = Color32::from_rgb(200, 0, 0);
+        let blue = Color32::from_rgb(0, 0, 200);
+        let mut shadow = egui::ColorImage::filled([32, 64], red);
+        for y in 32..64 {
+            for x in 0..32 {
+                shadow.pixels[y * 32 + x] = blue;
+            }
+        }
+
+        let ci = apply_copy_rect(&mut shadow, 0, 32, 0, 0, 32, 32).expect("valid copy");
+        assert_eq!(ci.size, [32, 32]);
+        assert_eq!(ci.pixels[0], blue);
+        assert_eq!(shadow.pixels[0], blue);
+        assert_eq!(shadow.pixels[32 * 32], blue);
+        // Out-of-bounds blits are rejected without panicking.
+        assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
     }
 }
