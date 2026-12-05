@@ -12,6 +12,8 @@
 //! - Monitor picker overlay (displayed when multiple monitors found in live-streaming mode).
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextWrapMode, Vec2, Window };
@@ -41,6 +43,60 @@ use crate::transport::{self, ConnectError, LaunchMode, Transport, TransportEvent
 use crate::viewer_view::FileViewerPane;
 
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Persisted UI toggles (`~/.local/state/pane/config.json`).
+#[derive(Debug, Clone, Default)]
+struct PaneConfig {
+    show_hud_pill: bool,
+    ralt_to_super: bool,
+    caps_to_hyper: bool,
+}
+
+impl PaneConfig {
+    fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?;
+        Some(base.join("pane/config.json"))
+    }
+
+    fn to_json(&self) -> String {
+        format!(
+            "{{\n  \"show_hud_pill\": {},\n  \"ralt_to_super\": {},\n  \"caps_to_hyper\": {}\n}}\n",
+            self.show_hud_pill, self.ralt_to_super, self.caps_to_hyper
+        )
+    }
+
+    fn from_json(text: &str) -> Self {
+        fn flag(text: &str, key: &str) -> bool {
+            text.find(&format!("\"{key}\""))
+                .and_then(|p| text[p..].split(':').nth(1))
+                .is_some_and(|v| v.trim_start().starts_with("true"))
+        }
+        Self {
+            show_hud_pill: flag(text, "show_hud_pill"),
+            ralt_to_super: flag(text, "ralt_to_super"),
+            caps_to_hyper: flag(text, "caps_to_hyper"),
+        }
+    }
+
+    fn load() -> Option<Self> {
+        let path = Self::path()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(Self::from_json(&text))
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, self.to_json()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
 
 /// Crop tile `idx` from the 2D atlas grid, copying rows `0..h` / cols `0..w`.
 /// The column count is inferred from the decoded JPEG width (atlas may be
@@ -147,6 +203,8 @@ pub struct PaneApp {
     /// Desktop stream opens unobstructed.
     auto_terminal: bool,
     transport: Option<Transport>,
+    /// In-flight background SSH bootstrap/connect for a Recent Hosts selection.
+    pending_connect: Option<(String, mpsc::Receiver<Result<Transport, ConnectError>>)>,
     host: Option<HostInfo>,
     telemetry: TelemetryState,
     metrics: SessionMetrics,
@@ -276,6 +334,18 @@ impl PaneApp {
     ) -> Self {
         let recent_hosts_open = mode.is_none();
         let recent_hosts = load_recent_hosts();
+        let mut show_network_stats = show_network_stats;
+        let mut right_alt_as_super = right_alt_as_super;
+        let mut hyper_alias = hyper_alias;
+        if let Some(cfg) = PaneConfig::load() {
+            show_network_stats = cfg.show_hud_pill;
+            right_alt_as_super = cfg.ralt_to_super;
+            hyper_alias = if cfg.caps_to_hyper {
+                HyperAlias::CapsLock
+            } else {
+                HyperAlias::None
+            };
+        }
         let mut app = Self {
             mode,
             ssh_host_bin,
@@ -289,6 +359,7 @@ impl PaneApp {
             live_streaming,
             auto_terminal,
             transport: None,
+            pending_connect: None,
             host: None,
             telemetry: TelemetryState::default(),
             metrics: SessionMetrics::new(),
@@ -401,7 +472,7 @@ impl PaneApp {
             self.preferred_monitor = Some(mon);
         }
         let launch_mode = LaunchMode::Ssh {
-            target,
+            target: target.clone(),
             host_bin: self.ssh_host_bin.clone(),
             ssh_opts: self.ssh_opts.clone(),
         };
@@ -409,9 +480,49 @@ impl PaneApp {
             "pane - {}",
             launch_mode.label()
         )));
-        self.mode = Some(launch_mode);
+        self.mode = Some(launch_mode.clone());
         self.recent_hosts_open = false;
-        self.try_connect(ctx);
+        // Never block the UI thread on SSH spawning / remote binary upload.
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Transport::connect(&launch_mode, ctx_bg));
+        });
+        self.notify(format!("Connecting to {target}..."), theme::ACCENT_CYAN);
+        self.pending_connect = Some((target, rx));
+        ctx.request_repaint();
+    }
+
+    fn poll_pending_connect(&mut self, ctx: &egui::Context) {
+        let Some((target, rx)) = self.pending_connect.take() else { return };
+        match rx.try_recv() {
+            Ok(Ok(t)) => {
+                t.send(ClientMsg::Hello {
+                    proto_version: PROTOCOL_VERSION,
+                    caps: pane_proto::msg::CAP_ALL,
+                    client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                });
+                t.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
+                self.metrics.last_ping_sent = Some(Instant::now());
+                self.transport = Some(t);
+                self.notify(format!("Connected to {target}"), theme::ACCENT_GREEN);
+                ctx.request_repaint();
+            }
+            Ok(Err(e)) => {
+                self.connect_error = Some(e);
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_connect = Some((target, rx));
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.connect_error = Some(ConnectError::Other(
+                    "connection worker exited unexpectedly".into(),
+                ));
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// Attempt to connect (idempotent). On failure, records a classified
@@ -596,6 +707,15 @@ impl PaneApp {
         self.status_banner = Some((msg, color, Instant::now()));
     }
 
+    fn save_config(&self) {
+        PaneConfig {
+            show_hud_pill: self.show_network_stats,
+            ralt_to_super: self.right_alt_as_super,
+            caps_to_hyper: self.hyper_alias == HyperAlias::CapsLock,
+        }
+        .save();
+    }
+
     fn handle_launcher_action(&mut self, ctx: &egui::Context, action: LauncherAction, out: &mut Vec<ClientMsg>) {
         match action {
             LauncherAction::NewTerminal => self.spawn_terminal(),
@@ -640,6 +760,7 @@ impl PaneApp {
     }
 
     fn poll_transport(&mut self, ctx: &egui::Context) {
+        self.poll_pending_connect(ctx);
         let mut outgoing = Vec::new();
         let events: Vec<TransportEvent> = self
             .transport
@@ -1323,6 +1444,7 @@ impl PaneApp {
             HyperAlias::LeftAlt => HyperAlias::None,
             HyperAlias::None => HyperAlias::CapsLock,
         };
+        self.save_config();
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1532,6 +1654,7 @@ impl PaneApp {
                     .clicked()
                 {
                     self.show_network_stats = !self.show_network_stats;
+                    self.save_config();
                 }
 
                 if let Some(label) = self.pointer_monitor_label() {
@@ -1562,6 +1685,7 @@ impl PaneApp {
                     .clicked()
                 {
                     self.right_alt_as_super = !self.right_alt_as_super;
+                    self.save_config();
                 }
 
                 // Hyper alias toggle (Caps->Hyper / LAlt->Hyper / Off).
@@ -3296,11 +3420,14 @@ impl PaneApp {
                         .corner_radius(10.0)
                         .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{rtt_text}  |  {rate_text}"))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(theme::ACCENT_CYAN),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{rtt_text}  |  {rate_text}"))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::ACCENT_CYAN),
+                                )
+                                .wrap_mode(TextWrapMode::Extend),
                             );
                         });
                 });
@@ -3671,6 +3798,19 @@ mod tests {
         assert_eq!(shadow.pixels[32 * 32], blue);
         // Out-of-bounds blits are rejected without panicking.
         assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
+    }
+
+    #[test]
+    fn pane_config_json_round_trips() {
+        let cfg = PaneConfig {
+            show_hud_pill: true,
+            ralt_to_super: false,
+            caps_to_hyper: true,
+        };
+        let back = PaneConfig::from_json(&cfg.to_json());
+        assert!(back.show_hud_pill);
+        assert!(!back.ralt_to_super);
+        assert!(back.caps_to_hyper);
     }
 
     #[test]

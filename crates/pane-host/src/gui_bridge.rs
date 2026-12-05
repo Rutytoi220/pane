@@ -303,7 +303,7 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::MouseMove { win_id, x, y }) => {
-                    frame_ack.record_input();
+                    frame_ack.record_pointer_move();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_move(win_id, x, y);
                     }

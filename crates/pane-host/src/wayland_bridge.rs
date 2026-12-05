@@ -170,6 +170,8 @@ pub struct FrameAckTracker {
     sent_times: Mutex<VecDeque<(u64, Instant)>>,
     srtt_ms: Mutex<Option<f64>>,
     last_input_at: Mutex<Option<Instant>>,
+    /// Last pointer-only motion (`GuiMouseMove`); throttled separately from keys.
+    last_pointer_move_at: Mutex<Option<Instant>>,
     /// Render-sync deadline: capture ~6 ms after the last input injection.
     input_capture_at: Mutex<Option<Instant>>,
     lock: Mutex<()>,
@@ -232,6 +234,17 @@ impl FrameAckTracker {
         }
     }
 
+    /// Record pointer-only motion. The client already draws its local cursor at
+    /// 0 ms, so host capture can run at the throttled `PointerHover` stage.
+    pub fn record_pointer_move(&self) {
+        if let Ok(mut guard) = self.last_pointer_move_at.lock() {
+            *guard = Some(Instant::now());
+        }
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
     /// Schedule a render-synced capture ~6 ms after input injection without
     /// extending an already-pending earlier deadline.
     pub fn schedule_input_capture(&self) {
@@ -267,7 +280,13 @@ impl FrameAckTracker {
             .ok()
             .and_then(|g| *g)
             .map(|t| t.elapsed());
-        capture_stage_for_idle(idle)
+        let pointer_idle = self
+            .last_pointer_move_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed());
+        capture_stage_for(idle, pointer_idle)
     }
 
     /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`),
@@ -335,6 +354,7 @@ impl FrameAckTracker {
 pub enum CaptureStage {
     Active,
     Recent,
+    PointerHover,
     Passive,
 }
 
@@ -349,18 +369,27 @@ pub fn credit_limit(srtt_ms: f64, input_triggered: bool) -> u64 {
     max_credits_for_srtt(srtt_ms) + u64::from(input_triggered)
 }
 
-pub fn capture_stage_for_idle(idle: Option<Duration>) -> CaptureStage {
+pub fn capture_stage_for(idle: Option<Duration>, pointer_idle: Option<Duration>) -> CaptureStage {
     match idle {
         Some(d) if d < Duration::from_millis(300) => CaptureStage::Active,
         Some(d) if d < Duration::from_millis(1500) => CaptureStage::Recent,
-        _ => CaptureStage::Passive,
+        _ => match pointer_idle {
+            Some(d) if d < Duration::from_millis(1500) => CaptureStage::PointerHover,
+            _ => CaptureStage::Passive,
+        },
     }
+}
+
+#[cfg(test)]
+pub fn capture_stage_for_idle(idle: Option<Duration>) -> CaptureStage {
+    capture_stage_for(idle, None)
 }
 
 pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
         CaptureStage::Recent => Duration::from_millis(72),
+        CaptureStage::PointerHover => Duration::from_millis(140),
         CaptureStage::Passive => Duration::from_millis(250),
     }
 }
@@ -372,6 +401,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         sent_times: Mutex::new(VecDeque::with_capacity(8)),
         srtt_ms: Mutex::new(None),
         last_input_at: Mutex::new(None),
+        last_pointer_move_at: Mutex::new(None),
         input_capture_at: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
@@ -2598,6 +2628,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
+        CaptureStage::PointerHover => 48,
         CaptureStage::Passive => 50,
     }
 }
@@ -4546,10 +4577,20 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 48);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
+        assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(140));
         assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
+        assert_eq!(
+            capture_stage_for(None, Some(Duration::from_millis(100))),
+            CaptureStage::PointerHover
+        );
+        assert_eq!(
+            capture_stage_for(None, Some(Duration::from_millis(2000))),
+            CaptureStage::Passive
+        );
         assert_eq!(capture_stage_for_idle(None), CaptureStage::Passive);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(100))), CaptureStage::Active);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(800))), CaptureStage::Recent);
