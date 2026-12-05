@@ -2460,6 +2460,8 @@ fn run_screencast_loop(
 /// 32x32 dirty-tile grid with a 128-entry 5-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
+/// Tile columns per JPEG atlas row (`1024 px` wide, safely under JPEG's `u16` limit).
+pub const ATLAS_COLS: u32 = 32;
 
 /// Negotiated capabilities shared by every tile encoder in this process.
 /// Defaults to legacy capabilities until a `ClientMsg::Hello` arrives.
@@ -2567,7 +2569,8 @@ impl TileGridEncoder {
         let caps = effective_caps();
         let mut ops = Vec::new();
         let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
-        let mut atlas_rgb: Vec<u8> = Vec::new();
+        // `(tile_x, tile_y, hash, rgb, w, h)` for atlas cells, in strip order.
+        let mut dirty_atlas: Vec<(u16, u16, u64, Vec<u8>, usize, usize)> = Vec::new();
         let mut miss_count = 0usize;
         let total_tiles = self.cols * self.rows;
 
@@ -2644,17 +2647,15 @@ impl TileGridEncoder {
                 }
 
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG) {
-                    // Blit this tile into a shared 32x32-cell RGB strip, zero-padding
-                    // partial tiles at the right/bottom screen edges.
-                    let base = atlas_rgb.len();
-                    atlas_rgb.resize(base + TILE_SIZE * TILE_SIZE * 3, 0);
-                    for dy in 0..th {
-                        let src = dy * tw * 3;
-                        let dst = base + dy * TILE_SIZE * 3;
-                        atlas_rgb[dst..dst + tw * 3]
-                            .copy_from_slice(&self.rgb_buf[src..src + tw * 3]);
-                    }
                     atlas_tiles.push((tx as u16, ty as u16, hash));
+                    dirty_atlas.push((
+                        tx as u16,
+                        ty as u16,
+                        hash,
+                        self.rgb_buf.clone(),
+                        tw,
+                        th,
+                    ));
                 } else if let Some(jpeg) =
                     encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality)
                 {
@@ -2668,13 +2669,31 @@ impl TileGridEncoder {
             }
         }
 
-        let atlas_jpeg = if atlas_tiles.is_empty() {
+        let atlas_jpeg = if dirty_atlas.is_empty() {
             Vec::new()
         } else {
+            let n = dirty_atlas.len() as u32;
+            let tile_px = TILE_SIZE as u32;
+            let atlas_rows = n.div_ceil(ATLAS_COLS);
+            let mut atlas_img = image::RgbImage::new(ATLAS_COLS * tile_px, atlas_rows * tile_px);
+            for (idx, (_, _, _, rgb, tw, th)) in dirty_atlas.iter().enumerate() {
+                let ox = ((idx as u32) % ATLAS_COLS) * tile_px;
+                let oy = ((idx as u32) / ATLAS_COLS) * tile_px;
+                for py in 0..*th {
+                    for px in 0..*tw {
+                        let i = (py * tw + px) * 3;
+                        atlas_img.put_pixel(
+                            ox + px as u32,
+                            oy + py as u32,
+                            image::Rgb([rgb[i], rgb[i + 1], rgb[i + 2]]),
+                        );
+                    }
+                }
+            }
             encode_rgb_tile_jpeg(
-                &atlas_rgb,
-                (atlas_tiles.len() * TILE_SIZE) as u32,
-                TILE_SIZE as u32,
+                atlas_img.as_raw(),
+                atlas_img.width(),
+                atlas_img.height(),
                 jpeg_quality,
             )
             .unwrap_or_default()
@@ -4291,7 +4310,7 @@ mod tests {
         assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
         let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        assert_eq!((decoded.width(), decoded.height()), (32, 32));
+        assert_eq!((decoded.width(), decoded.height()), (ATLAS_COLS * 32, 32));
 
         // Revert back to frame_a (with ±2 float jitter): tile (1, 0) hits the 128-entry quantized pattern cache!
         let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
@@ -4309,6 +4328,54 @@ mod tests {
         assert!(atlas4.is_empty());
         assert!(jpeg4.is_empty());
         assert!(matches!(ops4[0], pane_proto::TileOp::Solid { tile_x: 1, tile_y: 0, .. }));
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn atlas_wraps_into_2d_rows_without_striping() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+
+        // 8 x 5 = 40 non-solid tiles -> atlas wraps onto a second 1024x32 row.
+        let (w, h) = (8 * TILE_SIZE, 5 * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![255u8; w * h * 4];
+        for idx in 0..40usize {
+            let (tx, ty) = (idx % 8, idx / 8);
+            let r = (idx * 4) as u8;
+            for dy in 0..TILE_SIZE {
+                for dx in 0..TILE_SIZE {
+                    let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    frame[off] = r;
+                    frame[off + 1] = if dy < 16 { 200 } else { 100 };
+                    frame[off + 2] = 40;
+                    frame[off + 3] = 255;
+                }
+            }
+        }
+
+        let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&frame, 95);
+        assert!(ops.is_empty(), "non-solid tiles must all go to the atlas");
+        assert_eq!(misses, 40);
+        assert_eq!(atlas.len(), 40);
+        let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .expect("valid atlas JPEG")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (ATLAS_COLS * 32, 2 * 32));
+
+        for idx in 0..40usize {
+            let ox = ((idx as u32) % ATLAS_COLS) * 32;
+            let oy = ((idx as u32) / ATLAS_COLS) * 32;
+            let p = decoded.get_pixel(ox + 8, oy + 8).0;
+            let expected_r = (idx * 4) as i32;
+            assert!(
+                (i32::from(p[0]) - expected_r).abs() <= 30,
+                "tile {idx} red {:?} != {expected_r}",
+                p
+            );
+            assert!((i32::from(p[1]) - 200).abs() <= 30, "tile {idx} green {:?}", p);
+        }
+
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 
