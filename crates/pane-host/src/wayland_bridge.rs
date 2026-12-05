@@ -370,13 +370,18 @@ pub fn credit_limit(srtt_ms: f64, input_triggered: bool) -> u64 {
 }
 
 pub fn capture_stage_for(idle: Option<Duration>, pointer_idle: Option<Duration>) -> CaptureStage {
+    let pointer_moving =
+        pointer_idle.is_some_and(|d| d < Duration::from_millis(1500));
     match idle {
         Some(d) if d < Duration::from_millis(300) => CaptureStage::Active,
+        // Pointer-only motion with no discrete action for >=400 ms is hover-glide:
+        // 3 FPS / Q38, because the client already draws the local cursor at 0 ms.
+        Some(d) if d >= Duration::from_millis(400) && pointer_moving => {
+            CaptureStage::PointerHover
+        }
         Some(d) if d < Duration::from_millis(1500) => CaptureStage::Recent,
-        _ => match pointer_idle {
-            Some(d) if d < Duration::from_millis(1500) => CaptureStage::PointerHover,
-            _ => CaptureStage::Passive,
-        },
+        _ if pointer_moving => CaptureStage::PointerHover,
+        _ => CaptureStage::Passive,
     }
 }
 
@@ -389,7 +394,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
         CaptureStage::Recent => Duration::from_millis(72),
-        CaptureStage::PointerHover => Duration::from_millis(140),
+        CaptureStage::PointerHover => Duration::from_millis(330),
         CaptureStage::Passive => Duration::from_millis(250),
     }
 }
@@ -2628,7 +2633,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
-        CaptureStage::PointerHover => 48,
+        CaptureStage::PointerHover => 38,
         CaptureStage::Passive => 50,
     }
 }
@@ -2656,6 +2661,8 @@ pub struct TileGridEncoder {
     have_first: bool,
     rgb_buf: Vec<u8>,
     quant_buf: Vec<u8>,
+    /// Per-channel change threshold; raised to 18 during `PointerHover`.
+    diff_threshold: u8,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
 }
@@ -2676,8 +2683,15 @@ impl TileGridEncoder {
             have_first: false,
             rgb_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
+            diff_threshold: 2,
             prev_rgba: Vec::new(),
         }
+    }
+
+    /// Raise the pixel-sensitivity threshold while the pointer glides so minor
+    /// anti-aliased hover fades do not trigger fresh atlases.
+    pub fn set_hover_mode(&mut self, hover: bool) {
+        self.diff_threshold = if hover { 18 } else { 2 };
     }
 
     pub fn clear_all(&mut self) {
@@ -2688,6 +2702,30 @@ impl TileGridEncoder {
         self.force_miss.fill(false);
         self.have_first = false;
         self.prev_rgba.clear();
+    }
+
+    /// Largest per-channel difference between this tile and the previous frame.
+    fn tile_max_channel_diff(
+        &self,
+        rgba: &[u8],
+        px: usize,
+        py: usize,
+        tw: usize,
+        th: usize,
+        stride: usize,
+    ) -> u8 {
+        let mut max_diff = 0u8;
+        for dy in 0..th {
+            let off = (py + dy) * stride + px * 4;
+            let cur = &rgba[off..off + tw * 4];
+            let prev = &self.prev_rgba[off..off + tw * 4];
+            for i in (0..tw * 4).step_by(4) {
+                for c in 0..3 {
+                    max_diff = max_diff.max(cur[i + c].abs_diff(prev[i + c]));
+                }
+            }
+        }
+        max_diff
     }
 
     /// Detect a full-width vertical scroll against the previous frame.
@@ -2877,6 +2915,17 @@ impl TileGridEncoder {
                     continue;
                 }
 
+                // Hover-glide mode: ignore sub-18/channel anti-aliased jitter.
+                if self.diff_threshold > 2
+                    && self.have_first
+                    && !forced
+                    && self.prev_rgba.len() == rgba.len()
+                    && self.tile_max_channel_diff(rgba, px, py, tw, th, stride)
+                        <= self.diff_threshold
+                {
+                    continue;
+                }
+
                 if self.have_first
                     && !forced
                     && let Some(pos) = self.history[slot].iter().position(|&h_entry| h_entry == hash)
@@ -3002,7 +3051,9 @@ fn send_rgba_via_tiles_or_jpeg(
     outbox: &Outbox,
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
-    let quality = tile_jpeg_quality_for_stage(frame_ack.capture_stage(), srtt);
+    let stage = frame_ack.capture_stage();
+    tiles.set_hover_mode(stage == CaptureStage::PointerHover);
+    let quality = tile_jpeg_quality_for_stage(stage, srtt);
     let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
@@ -4577,15 +4628,23 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 48);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 38);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
-        assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(140));
+        assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(330));
         assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
         assert_eq!(
             capture_stage_for(None, Some(Duration::from_millis(100))),
             CaptureStage::PointerHover
+        );
+        assert_eq!(
+            capture_stage_for(Some(Duration::from_millis(500)), Some(Duration::from_millis(50))),
+            CaptureStage::PointerHover
+        );
+        assert_eq!(
+            capture_stage_for(Some(Duration::from_millis(100)), Some(Duration::from_millis(50))),
+            CaptureStage::Active
         );
         assert_eq!(
             capture_stage_for(None, Some(Duration::from_millis(2000))),

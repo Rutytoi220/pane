@@ -54,9 +54,9 @@ struct PaneConfig {
 
 impl PaneConfig {
     fn path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
+        let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?;
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))?;
         Some(base.join("pane/config.json"))
     }
 
@@ -95,6 +95,23 @@ impl PaneConfig {
         if std::fs::write(&tmp, self.to_json()).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+}
+
+fn apply_config(
+    cfg: Option<PaneConfig>,
+    show_hud: &mut bool,
+    ralt_to_super: &mut bool,
+    hyper_alias: &mut HyperAlias,
+) {
+    if let Some(cfg) = cfg {
+        *show_hud = cfg.show_hud_pill;
+        *ralt_to_super = cfg.ralt_to_super;
+        *hyper_alias = if cfg.caps_to_hyper {
+            HyperAlias::CapsLock
+        } else {
+            HyperAlias::None
+        };
     }
 }
 
@@ -293,6 +310,9 @@ pub struct PaneApp {
     tile_cache_dims: (usize, usize),
     /// Last normalized `(u, v)` pointer position sent via `GuiMouseMove` (for dedup).
     last_pointer_uv: Option<(f64, f64)>,
+    /// Latest pointer position awaiting the 30 Hz `GuiMouseMove` flush.
+    pending_pointer: Option<(i16, i16)>,
+    last_pointer_move_sent: Option<Instant>,
     /// Host-reported cursor shape for 0 ms local hardware cursor feedback.
     remote_cursor_shape: RemoteCursorShape,
     /// Mosh-style speculative typed characters shown until the next host frame.
@@ -337,15 +357,12 @@ impl PaneApp {
         let mut show_network_stats = show_network_stats;
         let mut right_alt_as_super = right_alt_as_super;
         let mut hyper_alias = hyper_alias;
-        if let Some(cfg) = PaneConfig::load() {
-            show_network_stats = cfg.show_hud_pill;
-            right_alt_as_super = cfg.ralt_to_super;
-            hyper_alias = if cfg.caps_to_hyper {
-                HyperAlias::CapsLock
-            } else {
-                HyperAlias::None
-            };
-        }
+        apply_config(
+            PaneConfig::load(),
+            &mut show_network_stats,
+            &mut right_alt_as_super,
+            &mut hyper_alias,
+        );
         let mut app = Self {
             mode,
             ssh_host_bin,
@@ -411,6 +428,8 @@ impl PaneApp {
             tile_cache: Vec::new(),
             tile_cache_dims: (0, 0),
             last_pointer_uv: None,
+            pending_pointer: None,
+            last_pointer_move_sent: None,
             remote_cursor_shape: RemoteCursorShape::Default,
             speculative_echo: String::new(),
             speculative_until: None,
@@ -462,6 +481,8 @@ impl PaneApp {
         self.pointer_monitors.clear();
         self.active_pointer_monitor = None;
         self.last_pointer_uv = None;
+        self.pending_pointer = None;
+        self.last_pointer_move_sent = None;
         self.remote_cursor_shape = RemoteCursorShape::Default;
         self.speculative_echo.clear();
         self.speculative_until = None;
@@ -3044,6 +3065,9 @@ impl eframe::App for PaneApp {
         }
     } // end show() — closes impl eframe::App
 
+    fn on_exit(&mut self) {
+        self.save_config();
+    }
 } // end impl eframe::App for PaneApp
 
 impl PaneApp {
@@ -3160,12 +3184,28 @@ impl PaneApp {
         }
         if let Some((x, y)) = self.map_pointer_to_stream(p) {
             self.last_pointer_uv = Some((u, v));
+            self.pending_pointer = Some((x, y));
+            let due = self
+                .last_pointer_move_sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+            if due {
+                self.flush_pending_pointer();
+            }
+        }
+    }
+
+    /// Send the latest queued pointer position (max 30 Hz, and always before
+    /// discrete button/scroll actions).
+    fn flush_pending_pointer(&mut self) {
+        if let Some((x, y)) = self.pending_pointer.take() {
+            self.last_pointer_move_sent = Some(Instant::now());
             self.send(ClientMsg::GuiMouseMove { win_id: WAYLAND_DESKTOP_WIN_ID, x, y });
         }
     }
 
     /// Forward a mouse button press/release to the remote desktop.
-    fn forward_mouse_btn(&self, button: u8, pressed: bool, p: Pos2) {
+    fn forward_mouse_btn(&mut self, button: u8, pressed: bool, p: Pos2) {
+        self.flush_pending_pointer();
         if let Some((x, y)) = self.map_pointer_to_stream(p) {
             self.send(ClientMsg::GuiMouseButton {
                 win_id: WAYLAND_DESKTOP_WIN_ID,
@@ -3178,7 +3218,8 @@ impl PaneApp {
     }
 
     /// Forward scroll delta to the remote desktop.
-    fn forward_scroll(&self, dy: i16, p: Pos2) {
+    fn forward_scroll(&mut self, dy: i16, p: Pos2) {
+        self.flush_pending_pointer();
         if dy == 0 {
             return;
         }
@@ -3801,7 +3842,7 @@ mod tests {
     }
 
     #[test]
-    fn pane_config_json_round_trips() {
+    fn pane_config_json_round_trips_and_restores_state() {
         let cfg = PaneConfig {
             show_hud_pill: true,
             ralt_to_super: false,
@@ -3811,6 +3852,14 @@ mod tests {
         assert!(back.show_hud_pill);
         assert!(!back.ralt_to_super);
         assert!(back.caps_to_hyper);
+
+        let mut show_hud = false;
+        let mut ralt = true;
+        let mut hyper = HyperAlias::None;
+        apply_config(Some(back), &mut show_hud, &mut ralt, &mut hyper);
+        assert!(show_hud);
+        assert!(!ralt);
+        assert_eq!(hyper, HyperAlias::CapsLock);
     }
 
     #[test]
