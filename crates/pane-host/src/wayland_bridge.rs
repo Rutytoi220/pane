@@ -169,6 +169,8 @@ pub struct FrameAckTracker {
     sent_times: Mutex<VecDeque<(u64, Instant)>>,
     srtt_ms: Mutex<Option<f64>>,
     last_input_at: Mutex<Option<Instant>>,
+    /// Render-sync deadline: capture ~6 ms after the last input injection.
+    input_capture_at: Mutex<Option<Instant>>,
     lock: Mutex<()>,
     cvar: Condvar,
 }
@@ -229,6 +231,33 @@ impl FrameAckTracker {
         }
     }
 
+    /// Schedule a render-synced capture ~6 ms after input injection without
+    /// extending an already-pending earlier deadline.
+    pub fn schedule_input_capture(&self) {
+        let deadline = Instant::now() + Duration::from_millis(6);
+        if let Ok(mut guard) = self.input_capture_at.lock()
+            && guard.is_none_or(|d| deadline < d)
+        {
+            *guard = Some(deadline);
+        }
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Consume a pending input-triggered capture (used to claim the reserve credit).
+    pub fn take_input_capture(&self) -> bool {
+        self.input_capture_at
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some()
+    }
+
+    fn input_capture_deadline(&self) -> Option<Instant> {
+        self.input_capture_at.lock().ok().and_then(|g| *g)
+    }
+
     /// Current pacing stage based on time since the last pointer/keyboard input.
     pub fn capture_stage(&self) -> CaptureStage {
         let idle = self
@@ -260,17 +289,33 @@ impl FrameAckTracker {
             if elapsed >= target {
                 return;
             }
-            match self.cvar.wait_timeout(guard, target - elapsed) {
+            let mut wait = target - elapsed;
+            if let Some(deadline) = self.input_capture_deadline() {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                wait = wait.min(deadline - now);
+            }
+            match self.cvar.wait_timeout(guard, wait) {
                 Ok((g, _)) => guard = g,
                 Err(_) => return,
             }
         }
     }
 
-    /// Block until `next_frame_id - last_acked < max_in_flight` or `stop` is set.
-    pub fn wait_for_credit(&self, next_frame_id: u64, max_in_flight: u64, stop: &AtomicBool) -> bool {
+    /// Block until `next_frame_id - last_acked < limit` or `stop` is set.
+    /// Input-triggered frames may use one priority reserve credit.
+    pub fn wait_for_credit(
+        &self,
+        next_frame_id: u64,
+        max_in_flight: u64,
+        input_triggered: bool,
+        stop: &AtomicBool,
+    ) -> bool {
+        let limit = max_in_flight + u64::from(input_triggered);
         let Ok(mut guard) = self.lock.lock() else { return false };
-        while next_frame_id.saturating_sub(self.last_acked.load(Ordering::Acquire)) >= max_in_flight {
+        while next_frame_id.saturating_sub(self.last_acked.load(Ordering::Acquire)) >= limit {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -290,6 +335,17 @@ pub enum CaptureStage {
     Active,
     Recent,
     Passive,
+}
+
+/// BDP-adaptive credit window: 2 on LAN, 4 at ~100 ms RTT, up to 10 at 300 ms.
+pub fn max_credits_for_srtt(srtt_ms: f64) -> u64 {
+    ((srtt_ms as f32 / 28.0).ceil() as u64).clamp(2, 10)
+}
+
+/// Credit limit including the one-frame priority reserve for input-triggered frames.
+#[cfg(test)]
+pub fn credit_limit(srtt_ms: f64, input_triggered: bool) -> u64 {
+    max_credits_for_srtt(srtt_ms) + u64::from(input_triggered)
 }
 
 pub fn capture_stage_for_idle(idle: Option<Duration>) -> CaptureStage {
@@ -315,6 +371,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         sent_times: Mutex::new(VecDeque::with_capacity(8)),
         srtt_ms: Mutex::new(None),
         last_input_at: Mutex::new(None),
+        input_capture_at: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
     })
@@ -3339,7 +3396,9 @@ fn try_run_screencopy_loop(
             }
         }
 
-        if !frame_ack.wait_for_credit(next_frame_id, MAX_IN_FLIGHT_FRAMES, stop) {
+        let max_credits = max_credits_for_srtt(frame_ack.srtt_ms());
+        let input_triggered = frame_ack.take_input_capture();
+        if !frame_ack.wait_for_credit(next_frame_id, max_credits, input_triggered, stop) {
             break;
         }
 
@@ -3510,7 +3569,7 @@ struct LatestFrameState {
     closed: bool,
 }
 
-const MAX_IN_FLIGHT_FRAMES: u64 = 2;
+
 
 fn capture_pw_frames(
     node_id: u32,
@@ -3650,9 +3709,11 @@ fn capture_pw_frames(
     let mut pending_settle_at: Option<Instant> = None;
 
     'outer: loop {
-        // Pause sender when >= MAX_IN_FLIGHT_FRAMES are unacknowledged so OS TCP
-        // buffers never bloat on 300ms links; incoming frames coalesce in `slot`.
-        if !frame_ack.wait_for_credit(next_frame_id, MAX_IN_FLIGHT_FRAMES, &stop) {
+        // Pause sender on the BDP-adaptive credit window so OS buffers never bloat
+        // on 300 ms links; input-triggered frames get one priority reserve credit.
+        let max_credits = max_credits_for_srtt(frame_ack.srtt_ms());
+        let input_triggered = frame_ack.take_input_capture();
+        if !frame_ack.wait_for_credit(next_frame_id, max_credits, input_triggered, &stop) {
             break 'outer;
         }
 
@@ -4588,6 +4649,20 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (320, 32));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn bdp_credit_window_scales_with_rtt_and_reserves_input_credit() {
+        assert_eq!(max_credits_for_srtt(10.0), 2);
+        assert_eq!(max_credits_for_srtt(100.0), 4);
+        assert_eq!(max_credits_for_srtt(150.0), 6);
+        assert_eq!(max_credits_for_srtt(300.0), 10);
+        assert_eq!(max_credits_for_srtt(500.0), 10);
+
+        assert_eq!(credit_limit(100.0, false), 4);
+        assert_eq!(credit_limit(100.0, true), 5);
+        assert_eq!(credit_limit(10.0, false), 2);
+        assert_eq!(credit_limit(10.0, true), 3);
     }
 
     #[test]
