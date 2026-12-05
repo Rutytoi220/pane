@@ -2537,21 +2537,24 @@ impl TileGridEncoder {
         }
     }
 
-    /// Encode `rgba` (`width x height`) into `Vec<pane_proto::TileOp>`, returning
-    /// `(ops, miss_count, total_tiles)`. Empty `ops` means zero quantized pixels changed.
+    /// Encode `rgba` (`width x height`) into tile ops plus one batched JPEG atlas
+    /// strip, returning `(ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)`.
+    /// Empty `ops` means zero quantized pixels changed.
     pub fn encode_tiles(
         &mut self,
         rgba: &[u8],
         jpeg_quality: u8,
-    ) -> (Vec<pane_proto::TileOp>, usize, usize) {
+    ) -> (Vec<pane_proto::TileOp>, Vec<(u16, u16, u64)>, Vec<u8>, usize, usize) {
         let w = self.width as usize;
         let h = self.height as usize;
         let stride = w * 4;
         if rgba.len() < stride * h {
-            return (Vec::new(), 0, self.current_hashes.len());
+            return (Vec::new(), Vec::new(), Vec::new(), 0, self.current_hashes.len());
         }
 
         let mut ops = Vec::new();
+        let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
+        let mut atlas_rgb: Vec<u8> = Vec::new();
         let mut miss_count = 0usize;
         let total_tiles = self.cols * self.rows;
 
@@ -2599,9 +2602,13 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                let Some(jpeg) = encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality) else {
-                    continue;
-                };
+                // A tile whose pixels all stay within ±2 per channel of its
+                // top-left pixel is a flat fill: send 3 bytes instead of JPEG data.
+                let [r0, g0, b0] = [self.rgb_buf[0], self.rgb_buf[1], self.rgb_buf[2]];
+                let solid = self.rgb_buf.chunks_exact(3).all(|p| {
+                    p[0].abs_diff(r0) <= 2 && p[1].abs_diff(g0) <= 2 && p[2].abs_diff(b0) <= 2
+                });
+
                 let hist = &mut self.history[slot];
                 if let Some(pos) = hist.iter().position(|&h_entry| h_entry == hash) {
                     hist.remove(pos);
@@ -2612,17 +2619,44 @@ impl TileGridEncoder {
                 self.current_hashes[slot] = hash;
                 miss_count += 1;
 
-                ops.push(pane_proto::TileOp::Pixels {
-                    tile_x: tx as u16,
-                    tile_y: ty as u16,
-                    hash,
-                    jpeg,
-                });
+                if solid {
+                    ops.push(pane_proto::TileOp::Solid {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                        rgb: [r0, g0, b0],
+                    });
+                    continue;
+                }
+
+                // Blit this tile into a shared 32x32-cell RGB strip, zero-padding
+                // partial tiles at the right/bottom screen edges.
+                let base = atlas_rgb.len();
+                atlas_rgb.resize(base + TILE_SIZE * TILE_SIZE * 3, 0);
+                for dy in 0..th {
+                    let src = dy * tw * 3;
+                    let dst = base + dy * TILE_SIZE * 3;
+                    atlas_rgb[dst..dst + tw * 3]
+                        .copy_from_slice(&self.rgb_buf[src..src + tw * 3]);
+                }
+                atlas_tiles.push((tx as u16, ty as u16, hash));
             }
         }
 
+        let atlas_jpeg = if atlas_tiles.is_empty() {
+            Vec::new()
+        } else {
+            encode_rgb_tile_jpeg(
+                &atlas_rgb,
+                (atlas_tiles.len() * TILE_SIZE) as u32,
+                TILE_SIZE as u32,
+                jpeg_quality,
+            )
+            .unwrap_or_default()
+        };
+
         self.have_first = true;
-        (ops, miss_count, total_tiles)
+        (ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)
     }
 }
 
@@ -2638,8 +2672,9 @@ fn send_rgba_via_tiles_or_jpeg(
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
     let quality = adaptive_tile_jpeg_quality(srtt);
-    let (ops, _miss_count, _total_tiles) = tiles.encode_tiles(rgba, quality);
-    if ops.is_empty() {
+    let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
+        tiles.encode_tiles(rgba, quality);
+    if ops.is_empty() && atlas_tiles.is_empty() {
         return true;
     }
 
@@ -2650,6 +2685,8 @@ fn send_rgba_via_tiles_or_jpeg(
         screen_w: u32::from(width),
         screen_h: u32::from(height),
         ops,
+        atlas_tiles,
+        atlas_jpeg,
     });
 
     if sent_ok {
@@ -4184,52 +4221,64 @@ mod tests {
 
         let mut enc = TileGridEncoder::new(64, 32);
         let frame_a = vec![16u8; 64 * 32 * 4];
-        let (ops1, misses1, total) = enc.encode_tiles(&frame_a, 80);
+        let (ops1, atlas1, jpeg1, misses1, total) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(total, 2);
         assert_eq!(misses1, 2);
         assert_eq!(ops1.len(), 2);
+        assert!(atlas1.is_empty());
+        assert!(jpeg1.is_empty());
+        assert!(
+            ops1
+                .iter()
+                .all(|op| matches!(op, pane_proto::TileOp::Solid { rgb: [16, 16, 16], .. }))
+        );
 
         // Identical frame (or ±1..2 gradient rounding jitter within the same 5-bit bucket): 0 ops emitted.
         let mut frame_a_jitter = frame_a.clone();
         frame_a_jitter[0] = 18; // 18 & 0xF8 == 16 & 0xF8
         frame_a_jitter[1] = 17;
         frame_a_jitter[2] = 19;
-        let (ops_idle, misses_idle, _) = enc.encode_tiles(&frame_a_jitter, 80);
+        let (ops_idle, atlas_idle, jpeg_idle, misses_idle, _) = enc.encode_tiles(&frame_a_jitter, 80);
         assert!(ops_idle.is_empty());
+        assert!(atlas_idle.is_empty());
+        assert!(jpeg_idle.is_empty());
         assert_eq!(misses_idle, 0);
 
-        // Mutate only tile (1, 0) -> only 1 JPEG tile emitted, tile (0, 0) untouched.
+        // Mutate only tile (1, 0) into a non-solid pattern -> a single atlas tile.
         let mut frame_b = frame_a.clone();
         for dy in 0..32 {
             for dx in 32..64 {
-                let off = (dy * 64 + dx) * 4;
-                frame_b[off] = 200;
+                if dy < 16 {
+                    let off = (dy * 64 + dx) * 4;
+                    frame_b[off] = 200;
+                }
             }
         }
-        let (ops2, misses2, _) = enc.encode_tiles(&frame_b, 80);
+        let (ops2, atlas2, jpeg2, misses2, _) = enc.encode_tiles(&frame_b, 80);
         assert_eq!(misses2, 1);
-        assert_eq!(ops2.len(), 1);
-        match &ops2[0] {
-            pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, jpeg, .. } => {
-                let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-                    .expect("valid tile JPEG");
-                assert_eq!((decoded.width(), decoded.height()), (32, 32));
-            }
-            other => panic!("expected TileOp::Pixels, got {other:?}"),
-        }
+        assert!(ops2.is_empty());
+        assert_eq!(atlas2.len(), 1);
+        assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
+        let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
+            .expect("valid atlas JPEG");
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
 
         // Revert back to frame_a (with ±2 float jitter): tile (1, 0) hits the 128-entry quantized pattern cache!
-        let (ops3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
+        let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
         assert_eq!(misses3, 0);
         assert_eq!(ops3.len(), 1);
+        assert!(atlas3.is_empty());
+        assert!(jpeg3.is_empty());
         assert!(matches!(ops3[0], pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }));
 
-        // Invalidate tile (1, 0): next encode must emit JPEG Pixels (self-healing miss recovery).
+        // Invalidate tile (1, 0): next encode must re-emit it as Solid (self-healing miss recovery).
         enc.invalidate(1, 0);
-        let (ops4, misses4, _) = enc.encode_tiles(&frame_a, 80);
+        let (ops4, atlas4, jpeg4, misses4, _) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(misses4, 1);
         assert_eq!(ops4.len(), 1);
-        assert!(matches!(ops4[0], pane_proto::TileOp::Pixels { tile_x: 1, tile_y: 0, .. }));
+        assert!(atlas4.is_empty());
+        assert!(jpeg4.is_empty());
+        assert!(matches!(ops4[0], pane_proto::TileOp::Solid { tile_x: 1, tile_y: 0, .. }));
     }
 
     #[test]

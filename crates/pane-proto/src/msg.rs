@@ -164,7 +164,21 @@ pub enum HostMsg {
     /// JPEG-encoded pixel patch (or full frame) for a streamed desktop / GUI window.
     GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
     /// Batched 32x32 dirty-tile update for Live Desktop.
-    GuiTileFrame { frame_id: u64, screen_w: u32, screen_h: u32, ops: Vec<TileOp> },
+    ///
+    /// New dirty tiles that are not solid colors are packed left-to-right into a
+    /// single `(atlas_tiles.len() * 32) x 32` JPEG strip (`atlas_jpeg`), avoiding
+    /// per-tile JPEG header overhead.
+    GuiTileFrame {
+        frame_id: u64,
+        screen_w: u32,
+        screen_h: u32,
+        ops: Vec<TileOp>,
+        /// `(tile_x, tile_y, hash)` for each new dirty tile in strip order.
+        atlas_tiles: Vec<(u16, u16, u64)>,
+        /// Single JPEG encoding of all `atlas_tiles` as an `(N * 32) x 32` RGB strip.
+        /// Empty when `atlas_tiles` is empty.
+        atlas_jpeg: Vec<u8>,
+    },
     /// A streamed GUI window was unmapped or destroyed.
     GuiWindowClosed { win_id: u32 },
     /// Active target monitor name for Wayland virtual pointer scoping (`None` if unscoped).
@@ -183,6 +197,8 @@ pub const TILE_CACHE_CAP: usize = 128;
 pub enum TileOp {
     /// Reuse a tile from this slot's recent 128-entry temporal quantized hash cache.
     CachedRef { tile_x: u16, tile_y: u16, hash: u64 },
+    /// Uniform-color tile (all pixels within `±2` of `rgb` per channel).
+    Solid { tile_x: u16, tile_y: u16, hash: u64, rgb: [u8; 3] },
     /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
 }
@@ -256,4 +272,40 @@ pub struct DirEntry {
     pub size: u64,
     /// Seconds since the Unix epoch, when available.
     pub modified_unix: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_tile_and_batched_atlas_fields() {
+        let solid = TileOp::Solid {
+            tile_x: 3,
+            tile_y: 4,
+            hash: 0xDEAD_BEEF,
+            rgb: [12, 34, 56],
+        };
+        assert_eq!(
+            solid,
+            TileOp::Solid { tile_x: 3, tile_y: 4, hash: 0xDEAD_BEEF, rgb: [12, 34, 56] }
+        );
+
+        let frame = HostMsg::GuiTileFrame {
+            frame_id: 7,
+            screen_w: 1920,
+            screen_h: 1080,
+            ops: vec![solid, TileOp::CachedRef { tile_x: 0, tile_y: 0, hash: 1 }],
+            atlas_tiles: vec![(1, 2, 9)],
+            atlas_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        match frame {
+            HostMsg::GuiTileFrame { atlas_tiles, atlas_jpeg, ops, .. } => {
+                assert_eq!(atlas_tiles, vec![(1, 2, 9)]);
+                assert_eq!(atlas_jpeg, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+                assert_eq!(ops.len(), 2);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
 }

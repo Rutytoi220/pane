@@ -902,7 +902,7 @@ impl PaneApp {
                 self.active_pointer_monitor = active;
                 ctx.request_repaint();
             }
-            HostMsg::GuiTileFrame { frame_id, screen_w, screen_h, ops } => {
+            HostMsg::GuiTileFrame { frame_id, screen_w, screen_h, ops, atlas_tiles, atlas_jpeg } => {
                 if frame_id > 0 {
                     out.push(ClientMsg::FrameAck { frame_id });
                 }
@@ -957,6 +957,31 @@ impl PaneApp {
                                 missed_tiles.push((tile_x, tile_y));
                             }
                         }
+                        TileOp::Solid { tile_x, tile_y, hash, rgb } => {
+                            let tx = tile_x as usize;
+                            let ty = tile_y as usize;
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
+                            let ci = egui::ColorImage::filled(
+                                [tw, th],
+                                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                            );
+                            let slot = ty * cols + tx;
+                            if let Some(hist) = self.tile_cache.get_mut(slot) {
+                                if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                    hist.remove(pos);
+                                } else if hist.len() >= TILE_CACHE_CAP {
+                                    hist.pop_front();
+                                }
+                                hist.push_back((hash, ci.clone()));
+                            }
+                            tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                        }
                         TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
@@ -989,6 +1014,42 @@ impl PaneApp {
                             }
                         }
                     }
+                }
+                // Decode the batched tile atlas exactly once and blit each tile.
+                if !atlas_jpeg.is_empty()
+                    && let Ok(img) = image::load_from_memory_with_format(&atlas_jpeg, image::ImageFormat::Jpeg)
+                {
+                    let atlas = img.to_rgb8();
+                    for (idx, (tile_x, tile_y, hash)) in atlas_tiles.into_iter().enumerate() {
+                        let tx = tile_x as usize;
+                        let ty = tile_y as usize;
+                        let px = tx * TILE_SIZE;
+                        let py = ty * TILE_SIZE;
+                        if px >= sw || py >= sh {
+                            continue;
+                        }
+                        let tw = (sw - px).min(TILE_SIZE);
+                        let th = (sh - py).min(TILE_SIZE);
+                        let src_x = (idx * TILE_SIZE) as u32;
+                        if src_x as usize + tw > atlas.width() as usize || th > atlas.height() as usize {
+                            missed_tiles.push((tile_x, tile_y));
+                            continue;
+                        }
+                        let cropped = image::imageops::crop_imm(&atlas, src_x, 0, tw as u32, th as u32);
+                        let ci = egui::ColorImage::from_rgb([tw, th], cropped.to_image().as_raw());
+                        let slot = ty * cols + tx;
+                        if let Some(hist) = self.tile_cache.get_mut(slot) {
+                            if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                hist.remove(pos);
+                            } else if hist.len() >= TILE_CACHE_CAP {
+                                hist.pop_front();
+                            }
+                            hist.push_back((hash, ci.clone()));
+                        }
+                        tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                    }
+                } else {
+                    missed_tiles.extend(atlas_tiles.into_iter().map(|(x, y, _)| (x, y)));
                 }
                 if !missed_tiles.is_empty() {
                     out.push(ClientMsg::TileCacheMiss { tiles: missed_tiles });
@@ -3255,5 +3316,21 @@ mod tests {
         assert!(bl.top() > tl.bottom());
         assert!((tl.width() - br.width()).abs() < 1.0);
         assert!((tl.height() - br.height()).abs() < 1.0);
+    }
+
+    #[test]
+    fn solid_fill_and_atlas_crop_preserve_tile_geometry() {
+        let solid = egui::ColorImage::filled([7, 3], Color32::from_rgb(10, 20, 30));
+        assert_eq!(solid.size, [7, 3]);
+        assert!(solid.pixels.iter().all(|p| *p == Color32::from_rgb(10, 20, 30)));
+
+        // Mirrors the per-tile crop of an `(N * 32) x 32` atlas strip.
+        let atlas = image::RgbImage::from_fn(64, 32, |x, y| {
+            image::Rgb([x as u8, y as u8, 0])
+        });
+        let cropped = image::imageops::crop_imm(&atlas, 32, 0, 7, 3).to_image();
+        assert_eq!(cropped.dimensions(), (7, 3));
+        assert_eq!(cropped.get_pixel(0, 0).0, [32, 0, 0]);
+        assert_eq!(cropped.get_pixel(6, 2).0, [38, 2, 0]);
     }
 }
