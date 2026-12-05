@@ -219,6 +219,21 @@ pub enum HostMsg {
     /// Capability handshake sent immediately on connect (appended last to keep
     /// earlier variant indices stable).
     Hello { proto_version: u16, caps: Caps, host_version: String },
+    /// Host-side hovered cursor shape for zero-latency local hardware cursor.
+    CursorShape { shape: RemoteCursorShape },
+}
+
+/// Host cursor shape mirrored by the local client cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteCursorShape {
+    Default,
+    Text,
+    Pointer,
+    Move,
+    ResizeNS,
+    ResizeEW,
+    Grab,
+    Hidden,
 }
 
 /// Spatial tile edge length (`32x32` pixels) for [`HostMsg::GuiTileFrame`].
@@ -468,6 +483,24 @@ mod tests {
                 assert_eq!(ops.len(), 2);
             }
             other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cursor_shape_round_trips() {
+        for shape in [
+            RemoteCursorShape::Default,
+            RemoteCursorShape::Text,
+            RemoteCursorShape::Pointer,
+            RemoteCursorShape::Move,
+            RemoteCursorShape::ResizeNS,
+            RemoteCursorShape::ResizeEW,
+            RemoteCursorShape::Grab,
+            RemoteCursorShape::Hidden,
+        ] {
+            let msg = HostMsg::CursorShape { shape };
+            let wire = postcard::to_allocvec(&msg).unwrap();
+            assert_eq!(postcard::from_bytes::<HostMsg>(&wire).unwrap(), msg);
         }
     }
 

@@ -356,6 +356,35 @@ pub fn show_gui_window(
     clicked
 }
 
+/// Draw the Mosh-style speculative typing overlay at `(caret)` with a crisp
+/// monospace pill and subtle underline; vanishes when the real frame arrives.
+pub(crate) fn paint_speculative_echo(ui: &egui::Ui, caret: Pos2, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let painter = ui.painter();
+    let font = egui::FontId::monospace(12.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    let pad = Vec2::new(4.0, 2.0);
+    let rect = Rect::from_min_size(caret + Vec2::new(2.0, 2.0), galley.size() + pad * 2.0);
+    painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(20, 24, 32, 220));
+    painter.text(
+        rect.min + pad,
+        egui::Align2::LEFT_TOP,
+        text,
+        font,
+        Color32::from_rgb(235, 240, 250),
+    );
+    let underline_y = rect.bottom() - 2.0;
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 2.0, underline_y),
+            Pos2::new(rect.right() - 2.0, underline_y),
+        ],
+        Stroke::new(1.0, theme::ACCENT_CYAN),
+    );
+}
+
 pub(crate) fn send_combo(win_id: u32, modifier_ks: u32, key_ks: u32, out: &mut Vec<ClientMsg>) {
     out.push(ClientMsg::GuiKey { win_id, keysym: modifier_ks, pressed: true, super_mod: false, hyper_mod: false });
     out.push(ClientMsg::GuiKey { win_id, keysym: key_ks, pressed: true, super_mod: false, hyper_mod: false });
