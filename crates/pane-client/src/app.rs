@@ -132,6 +132,31 @@ fn blit_shadow(shadow: &mut egui::ColorImage, x: usize, y: usize, tile: &egui::C
     }
 }
 
+/// Reconstruct a two-tone anti-aliased tile from its 4-bit alpha mask.
+fn reconstruct_two_tone(
+    bg: [u8; 3],
+    fg: [u8; 3],
+    mask_lz4: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<egui::ColorImage> {
+    let mask = lz4_flex::block::decompress_size_prepended(mask_lz4).ok()?;
+    let n = w * h;
+    if mask.len() < n.div_ceil(2) {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let byte = mask[i / 2];
+        let q = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 } as i32;
+        for c in 0..3 {
+            let v = i32::from(bg[c]) * (15 - q) + i32::from(fg[c]) * q;
+            rgb.push(((v + 7) / 15).clamp(0, 255) as u8);
+        }
+    }
+    Some(egui::ColorImage::from_rgb([w, h], &rgb))
+}
+
 fn encode_tile_cache_data(
     cache: &[VecDeque<(u64, egui::ColorImage)>],
     dims: (usize, usize),
@@ -1472,6 +1497,41 @@ impl PaneApp {
                                 [tw, th],
                                 Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                             );
+                            let slot = ty * cols + tx;
+                            if let Some(hist) = self.tile_cache.get_mut(slot) {
+                                if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                    hist.remove(pos);
+                                } else if hist.len() >= TILE_CACHE_CAP {
+                                    hist.pop_front();
+                                }
+                                hist.push_back((hash, ci.clone()));
+                            }
+                            if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                blit_shadow(shadow, px, py, &ci);
+                            }
+                            tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                        }
+                        TileOp::TwoTone {
+                            tile_x,
+                            tile_y,
+                            hash,
+                            bg,
+                            fg,
+                            mask_lz4,
+                        } => {
+                            let tx = tile_x as usize;
+                            let ty = tile_y as usize;
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
+                            let Some(ci) = reconstruct_two_tone(bg, fg, &mask_lz4, tw, th) else {
+                                missed_tiles.push((tile_x, tile_y));
+                                continue;
+                            };
                             let slot = ty * cols + tx;
                             if let Some(hist) = self.tile_cache.get_mut(slot) {
                                 if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -4026,6 +4086,18 @@ mod tests {
         assert_eq!(shadow.pixels[32 * 32], blue);
         // Out-of-bounds blits are rejected without panicking.
         assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
+    }
+
+    #[test]
+    fn two_tone_mask_reconstructs_endpoints() {
+        // 2x1 tile: alpha 0 then alpha 15.
+        let mask = lz4_flex::block::compress_prepend_size(&[0xF0]);
+        let ci = reconstruct_two_tone([10, 20, 30], [210, 220, 230], &mask, 2, 1)
+            .expect("valid mask");
+        assert_eq!(ci.size, [2, 1]);
+        assert_eq!(ci.pixels[0], Color32::from_rgb(10, 20, 30));
+        assert_eq!(ci.pixels[1], Color32::from_rgb(210, 220, 230));
+        assert!(reconstruct_two_tone([0; 3], [1; 3], &[], 2, 1).is_none());
     }
 
     #[test]
