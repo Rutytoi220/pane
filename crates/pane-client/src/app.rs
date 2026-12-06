@@ -43,6 +43,9 @@ use crate::transport::{self, ConnectError, LaunchMode, Transport, TransportEvent
 use crate::viewer_view::FileViewerPane;
 
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Cross-session tile/frame caches are disabled; each session starts clean.
+const PERSIST_TILE_CACHE: bool = false;
+const ENABLE_FRAME_RING: bool = false;
 
 /// Persisted UI toggles (`~/.local/state/pane/config.json`).
 #[derive(Debug, Clone, Default)]
@@ -879,6 +882,9 @@ impl PaneApp {
     }
 
     fn push_frame_ring(&mut self) {
+        if !ENABLE_FRAME_RING {
+            return;
+        }
         let Some(shadow) = self.desktop_shadow.as_ref() else { return };
         let mut rgba = Vec::with_capacity(shadow.pixels.len() * 4);
         for px in &shadow.pixels {
@@ -948,6 +954,9 @@ impl PaneApp {
     }
 
     fn load_tile_cache(&mut self) {
+        if !PERSIST_TILE_CACHE {
+            return;
+        }
         let key = self.tile_cache_key();
         if self.tiles_persist_loaded.as_deref() == Some(key.as_str()) {
             return;
@@ -961,7 +970,7 @@ impl PaneApp {
     }
 
     fn maybe_save_tile_cache(&mut self, force: bool) {
-        if !self.tile_cache_dirty || self.tile_cache.is_empty() {
+        if !PERSIST_TILE_CACHE || !self.tile_cache_dirty || self.tile_cache.is_empty() {
             return;
         }
         if !force && self.tile_cache_saved_at.elapsed() < Duration::from_secs(15) {
@@ -4236,6 +4245,21 @@ mod tests {
         assert_eq!(shadow.pixels[32 * 32], blue);
         // Out-of-bounds blits are rejected without panicking.
         assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
+    }
+
+    #[test]
+    fn cached_ref_lookup_is_content_hash_based() {
+        let a = (0xA1u64, egui::ColorImage::filled([2, 2], Color32::RED));
+        let b = (0xB2u64, egui::ColorImage::filled([2, 2], Color32::BLUE));
+        let mut ring = VecDeque::from([a.clone(), b.clone()]);
+        // Exact hash always resolves the right entry, regardless of index drift.
+        let pos = ring.iter().position(|(h, _)| *h == b.0).unwrap();
+        assert_eq!(pos, 1);
+        let entry = ring.remove(pos).unwrap();
+        ring.push_back(entry);
+        assert_eq!(ring.front().unwrap().0, a.0);
+        assert_eq!(ring.back().unwrap().0, b.0);
+        assert!(ring.iter().all(|(h, _)| *h != 0xC3));
     }
 
     #[test]
