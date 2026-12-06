@@ -21,12 +21,14 @@ pub const CAP_TILE_SOLID: u64 = 1 << 2;
 pub const CAP_TILE_ATLAS_JPEG: u64 = 1 << 3;
 pub const CAP_TILE_COMPACT_REF: u64 = 1 << 4;
 pub const CAP_TILE_COPY_RECT: u64 = 1 << 5;
+pub const CAP_TILE_TWO_TONE: u64 = 1 << 6;
 pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_HYPER_MOD
     | CAP_TILE_SOLID
     | CAP_TILE_ATLAS_JPEG
     | CAP_TILE_COMPACT_REF
-    | CAP_TILE_COPY_RECT;
+    | CAP_TILE_COPY_RECT
+    | CAP_TILE_TWO_TONE;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -248,6 +250,7 @@ const TILE_OP_SOLID: u8 = 1;
 const TILE_OP_PIXELS: u8 = 2;
 const TILE_OP_CACHED_SLOT: u8 = 3;
 const TILE_OP_COPY_RECT: u8 = 4;
+const TILE_OP_TWO_TONE: u8 = 5;
 
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
@@ -266,6 +269,15 @@ pub enum TileOp {
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
     /// Vertical scroll blit: copy an already-rendered region on the client.
     CopyRect { src_x: u16, src_y: u16, dst_x: u16, dst_y: u16, w: u16, h: u16 },
+    /// Two-color anti-aliased text tile: 4-bit alpha ramp compressed with LZ4.
+    TwoTone {
+        tile_x: u16,
+        tile_y: u16,
+        hash: u64,
+        bg: [u8; 3],
+        fg: [u8; 3],
+        mask_lz4: Vec<u8>,
+    },
     /// Forward-compatibility sentinel for a tag this build does not understand.
     Unknown { tag: u8 },
 }
@@ -304,6 +316,15 @@ impl TileOp {
                     payload.extend_from_slice(&v.to_le_bytes());
                 }
                 TILE_OP_COPY_RECT
+            }
+            Self::TwoTone { tile_x, tile_y, hash, bg, fg, mask_lz4 } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                payload.extend_from_slice(bg);
+                payload.extend_from_slice(fg);
+                payload.extend_from_slice(mask_lz4);
+                TILE_OP_TWO_TONE
             }
             Self::Unknown { tag } => {
                 let tag = *tag;
@@ -373,8 +394,16 @@ impl<'de> Deserialize<'de> for TileOp {
                 w: u16_at(8),
                 h: u16_at(10),
             }),
+            TILE_OP_TWO_TONE if len >= 18 => Ok(Self::TwoTone {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+                bg: [p[12], p[13], p[14]],
+                fg: [p[15], p[16], p[17]],
+                mask_lz4: p[18..].to_vec(),
+            }),
             TILE_OP_CACHED_REF | TILE_OP_CACHED_SLOT | TILE_OP_SOLID | TILE_OP_PIXELS
-            | TILE_OP_COPY_RECT => {
+            | TILE_OP_COPY_RECT | TILE_OP_TWO_TONE => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -554,6 +583,14 @@ mod tests {
             TileOp::Solid { tile_x: 4, tile_y: 5, hash: 6, rgb: [7, 8, 9] },
             TileOp::Pixels { tile_x: 10, tile_y: 11, hash: 12, jpeg: vec![1, 2, 3, 4] },
             TileOp::CopyRect { src_x: 0, src_y: 32, dst_x: 0, dst_y: 0, w: 1280, h: 720 },
+            TileOp::TwoTone {
+                tile_x: 2,
+                tile_y: 3,
+                hash: 99,
+                bg: [8, 9, 10],
+                fg: [200, 210, 220],
+                mask_lz4: vec![1, 2, 3],
+            },
         ];
         let wire = postcard::to_allocvec(&ops).unwrap();
         assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);

@@ -2803,6 +2803,70 @@ impl TileGridEncoder {
         self.diff_threshold = if hover { 18 } else { 2 };
     }
 
+    /// Encode the current `rgb_buf` tile as a two-color 4-bit alpha ramp when
+    /// every pixel lies near the `bg -> fg` line (anti-aliased text).
+    fn encode_two_tone(&self, tw: usize, th: usize) -> Option<([u8; 3], [u8; 3], Vec<u8>)> {
+        let n = tw * th;
+        let mut counts: HashMap<[u8; 3], usize> = HashMap::with_capacity(n);
+        for px in self.rgb_buf.chunks_exact(3) {
+            *counts.entry([px[0], px[1], px[2]]).or_insert(0) += 1;
+        }
+        let (&bg, _) = counts.iter().max_by_key(|&(_, &count)| count)?;
+        let mut fg = bg;
+        let mut best_dist = 0i32;
+        for &color in counts.keys() {
+            let dr = i32::from(color[0]) - i32::from(bg[0]);
+            let dg = i32::from(color[1]) - i32::from(bg[1]);
+            let db = i32::from(color[2]) - i32::from(bg[2]);
+            let dist = dr * dr + dg * dg + db * db;
+            if dist > best_dist {
+                best_dist = dist;
+                fg = color;
+            }
+        }
+        if best_dist == 0 {
+            return None;
+        }
+        let d = [
+            i32::from(fg[0]) - i32::from(bg[0]),
+            i32::from(fg[1]) - i32::from(bg[1]),
+            i32::from(fg[2]) - i32::from(bg[2]),
+        ];
+        let len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+
+        let mut mask = vec![0u8; n.div_ceil(2)];
+        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
+            let p = [
+                i32::from(px[0]) - i32::from(bg[0]),
+                i32::from(px[1]) - i32::from(bg[1]),
+                i32::from(px[2]) - i32::from(bg[2]),
+            ];
+            let t = ((p[0] * d[0] + p[1] * d[1] + p[2] * d[2]) as f32 / len2 as f32)
+                .clamp(0.0, 1.0);
+            let pred = [
+                i32::from(bg[0]) + (t * d[0] as f32).round() as i32,
+                i32::from(bg[1]) + (t * d[1] as f32).round() as i32,
+                i32::from(bg[2]) + (t * d[2] as f32).round() as i32,
+            ];
+            if (i32::from(px[0]) - pred[0]).abs() > 12
+                || (i32::from(px[1]) - pred[1]).abs() > 12
+                || (i32::from(px[2]) - pred[2]).abs() > 12
+            {
+                return None;
+            }
+            let q = (t * 15.0).round().clamp(0.0, 15.0) as u8;
+            let byte = i / 2;
+            if i % 2 == 0 {
+                mask[byte] = q;
+            } else {
+                mask[byte] |= q << 4;
+            }
+        }
+        let packed = lz4_flex::block::compress_prepend_size(&mask);
+        let _ = th;
+        Some((bg, fg, packed))
+    }
+
     pub fn clear_all(&mut self) {
         self.current_hashes.fill(0);
         for h in &mut self.history {
@@ -2837,8 +2901,8 @@ impl TileGridEncoder {
         max_diff
     }
 
-    /// Detect a full-width vertical scroll against the previous frame.
-    /// Returns a `CopyRect` when >=95% of sampled pixels match a `|dy| <= 64` shift.
+    /// Detect a vertical scroll inside a sub-band of dirty rows (TUI log area),
+    /// ignoring fixed headers/footers. Returns the exact inner `CopyRect`.
     fn detect_scroll_copy(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -2847,9 +2911,9 @@ impl TileGridEncoder {
             return None;
         }
 
-        // Cheap dirtiness estimate; only try scroll detection on largely changed frames.
         let mut changed = 0usize;
         let mut total = 0usize;
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
         for y in (0..h).step_by(4) {
             let row = &rgba[y * stride..(y + 1) * stride];
             let prev = &self.prev_rgba[y * stride..(y + 1) * stride];
@@ -2858,71 +2922,80 @@ impl TileGridEncoder {
                 total += 1;
                 if row[o] != prev[o] || row[o + 1] != prev[o + 1] || row[o + 2] != prev[o + 2] {
                     changed += 1;
+                    x0 = x0.min(x);
+                    x1 = x1.max((x + 8).min(w));
+                    y0 = y0.min(y);
+                    y1 = y1.max((y + 4).min(h));
                 }
             }
         }
-        if total == 0 || changed * 4 <= total {
+        if total == 0 || changed * 4 <= total || x1.saturating_sub(x0) < 16 {
             return None;
         }
+        let (dx0, dx1) = (x0, x1);
+        let band_w = dx1 - dx0;
+        let mut best: Option<(f64, usize, usize, usize, i32)> = None;
 
-        // Baseline (unshifted) agreement; a scroll must clearly beat it.
-        let mut baseline_hits = 0usize;
-        let mut baseline_total = 0usize;
-        for y in (0..h).step_by(4) {
-            let row = &rgba[y * stride..(y + 1) * stride];
-            let prev = &self.prev_rgba[y * stride..(y + 1) * stride];
-            for x in (0..w).step_by(8) {
-                let o = x * 4;
-                baseline_total += 1;
-                if row[o] == prev[o] && row[o + 1] == prev[o + 1] && row[o + 2] == prev[o + 2] {
-                    baseline_hits += 1;
+        for expand in [0usize, 32, 64, 96, 128, 160, 192, 256] {
+            let bands = [
+                (y0.saturating_sub(expand), y1),
+                (y0, (y1 + expand).min(h)),
+            ];
+            for (b0, b1) in bands {
+                if b1.saturating_sub(b0) < 64 {
+                    continue;
                 }
-            }
-        }
-        let baseline = baseline_hits as f64 / baseline_total.max(1) as f64;
-
-        let mut best: Option<(f64, usize, i32)> = None;
-        for dy in -64i32..=64 {
-            if dy == 0 {
-                continue;
-            }
-            let (dst_y, src_y, copy_h) = if dy > 0 {
-                (dy as usize, 0, h.saturating_sub(dy as usize))
-            } else {
-                (0, (-dy) as usize, h.saturating_sub((-dy) as usize))
-            };
-            // Require a large overlap: a copy that only covers half the screen
-            // would re-encode more edge pixels than it saves.
-            if copy_h < 16 || copy_h * 5 < h * 3 {
-                continue;
-            }
-            let mut matches = 0usize;
-            let mut samples = 0usize;
-            for y in (0..copy_h).step_by(4) {
-                let cur = &rgba[(dst_y + y) * stride..];
-                let prev = &self.prev_rgba[(src_y + y) * stride..];
-                for x in (0..w).step_by(8) {
-                    let o = x * 4;
-                    samples += 1;
-                    if cur[o] == prev[o] && cur[o + 1] == prev[o + 1] && cur[o + 2] == prev[o + 2] {
-                        matches += 1;
+                for dy in -64i32..=64 {
+                    if dy == 0 {
+                        continue;
+                    }
+                    let (dst_y, src_y, copy_h) = if dy > 0 {
+                        let d = b0 + dy as usize;
+                        if d >= b1 {
+                            continue;
+                        }
+                        (d, b0, b1 - d)
+                    } else {
+                        let s = b0 + (-dy) as usize;
+                        if s >= b1 {
+                            continue;
+                        }
+                        (b0, s, b1 - s)
+                    };
+                    if copy_h < 32 {
+                        continue;
+                    }
+                    let mut matches = 0usize;
+                    let mut samples = 0usize;
+                    for yy in (0..copy_h).step_by(4) {
+                        let cur = &rgba[(dst_y + yy) * stride..];
+                        let prev = &self.prev_rgba[(src_y + yy) * stride..];
+                        for x in (dx0..dx1).step_by(8) {
+                            let o = x * 4;
+                            samples += 1;
+                            if cur[o] == prev[o]
+                                && cur[o + 1] == prev[o + 1]
+                                && cur[o + 2] == prev[o + 2]
+                            {
+                                matches += 1;
+                            }
+                        }
+                    }
+                    let ratio = matches as f64 / samples.max(1) as f64;
+                    if ratio >= 0.93 {
+                        let better = best.is_none_or(|(br, bh, _, _, _)| {
+                            ratio > br + 1e-9 || ((ratio - br).abs() < 1e-9 && copy_h > bh)
+                        });
+                        if better {
+                            best = Some((ratio, copy_h, dst_y, src_y, dy));
+                        }
                     }
                 }
             }
-            let ratio = matches as f64 / samples.max(1) as f64;
-            if ratio >= 0.95 && ratio >= baseline + 0.10 {
-                let better = best.is_none_or(|(br, bh, _)| {
-                    ratio > br + 1e-9 || ((ratio - br).abs() < 1e-9 && copy_h > bh)
-                });
-                if better {
-                    best = Some((ratio, copy_h, dy));
-                }
-            }
         }
 
-        best.map(|(_, copy_h, dy)| {
-            let (dst_y, src_y) = if dy > 0 { (dy as u16, 0) } else { (0, (-dy) as u16) };
-            (0, src_y, 0, dst_y, w as u16, copy_h as u16)
+        best.map(|(_, copy_h, dst_y, src_y, _)| {
+            (dx0 as u16, src_y as u16, dx0 as u16, dst_y as u16, band_w as u16, copy_h as u16)
         })
     }
 
@@ -2968,6 +3041,8 @@ impl TileGridEncoder {
             ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
             let copy_top = dst_y as usize;
             let copy_bottom = copy_top + ch as usize;
+            let copy_left = dst_x as usize;
+            let copy_right = copy_left + cw as usize;
             for ty in 0..self.rows {
                 let top = ty * TILE_SIZE;
                 let bottom = (top + TILE_SIZE).min(h);
@@ -2976,6 +3051,10 @@ impl TileGridEncoder {
                 }
                 for tx in 0..self.cols {
                     let left = tx * TILE_SIZE;
+                    let right = (left + TILE_SIZE).min(w);
+                    if left < copy_left || right > copy_right {
+                        continue;
+                    }
                     let tw = (w - left).min(TILE_SIZE);
                     let mut quant = Vec::with_capacity(tw * (bottom - top) * 3);
                     for yy in top..bottom {
@@ -3081,6 +3160,20 @@ impl TileGridEncoder {
                         tile_y: ty as u16,
                         hash,
                         rgb: [r0, g0, b0],
+                    });
+                    continue;
+                }
+
+                if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_TWO_TONE)
+                    && let Some((bg, fg, mask_lz4)) = self.encode_two_tone(tw, th)
+                {
+                    ops.push(pane_proto::TileOp::TwoTone {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                        bg,
+                        fg,
+                        mask_lz4,
                     });
                     continue;
                 }
@@ -4775,8 +4868,8 @@ mod tests {
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(800))), CaptureStage::Recent);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(2000))), CaptureStage::Passive);
 
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
-        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
         let mut enc = TileGridEncoder::new(64, 32);
         let frame_a = vec![16u8; 64 * 32 * 4];
         let (ops1, atlas1, jpeg1, misses1, total) = enc.encode_tiles(&frame_a, 80);
@@ -4847,8 +4940,8 @@ mod tests {
 
     #[test]
     fn atlas_wraps_into_2d_rows_without_striping() {
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
-        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
         // 8 x 5 = 40 non-solid tiles -> atlas wraps onto a second 1024x32 row.
         let (w, h) = (8 * TILE_SIZE, 5 * TILE_SIZE);
@@ -4895,8 +4988,8 @@ mod tests {
 
     #[test]
     fn atlas_shrinks_for_small_dirty_sets() {
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
-        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
         let (w, h) = (10 * TILE_SIZE, TILE_SIZE);
         let mut enc = TileGridEncoder::new(w as u16, h as u16);
@@ -4926,7 +5019,103 @@ mod tests {
     }
 
     #[test]
+    fn sub_band_copy_rect_ignores_fixed_tui_bars() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let (w, h) = (32usize, 256usize);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let colors = [
+            [200u8, 0, 0],
+            [0, 200, 0],
+            [0, 0, 200],
+            [200, 200, 0],
+            [0, 200, 200],
+        ];
+        let mut prev = vec![255u8; w * h * 4];
+        // Fixed header (0..64) and footer (224..256).
+        for y in 0..64 {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                prev[off..off + 3].copy_from_slice(&[30, 30, 30]);
+            }
+        }
+        for y in 224..256 {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                prev[off..off + 3].copy_from_slice(&[60, 60, 60]);
+            }
+        }
+        // Scrolling log body (64..224) in 32 px strips.
+        for (band, color) in colors[..4].iter().enumerate() {
+            for y in 64 + band * 32..64 + (band + 1) * 32 {
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    prev[off..off + 3].copy_from_slice(color);
+                }
+            }
+        }
+        let _ = enc.encode_tiles(&prev, 80);
+
+        let mut cur = prev.clone();
+        // Shift only the log body up by 32 px; new magenta line at its bottom.
+        for y in 64..192 {
+            for x in 0..w {
+                let src = ((y + 32) * w + x) * 4;
+                let dst = (y * w + x) * 4;
+                cur[dst..dst + 3].copy_from_slice(&prev[src..src + 3]);
+            }
+        }
+        for y in 192..224 {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                cur[off..off + 3].copy_from_slice(&[200, 0, 200]);
+            }
+        }
+
+        let (ops, _, _, _, _) = enc.encode_tiles(&cur, 80);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                pane_proto::TileOp::CopyRect { dst_x: 0, dst_y: 64, src_y: 96, w: 32, h: 128, .. }
+            )),
+            "expected inner log-band CopyRect, got {ops:?}"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn two_tone_encodes_antialiased_text() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(32, 32);
+        let mut frame = vec![255u8; 32 * 32 * 4];
+        for i in 0..32 * 32 {
+            let off = i * 4;
+            // Half solid background, half a black->white anti-aliased ramp.
+            let v = if i < 600 { 0 } else { ((i - 600) % 256) as u8 };
+            frame[off] = v;
+            frame[off + 1] = v;
+            frame[off + 2] = v;
+        }
+        let (ops, atlas, _, _, _) = enc.encode_tiles(&frame, 80);
+        assert!(atlas.is_empty());
+        match &ops[0] {
+            pane_proto::TileOp::TwoTone { bg, fg, mask_lz4, .. } => {
+                assert_eq!(*bg, [0, 0, 0]);
+                assert_eq!(*fg, [255, 255, 255]);
+                let mask = lz4_flex::block::decompress_size_prepended(mask_lz4).unwrap();
+                assert_eq!(mask.len(), 32 * 32 / 2);
+                assert_eq!(mask[0] & 0x0F, 0, "background maps to alpha 0");
+            }
+            other => panic!("expected TwoTone, got {other:?}"),
+        }
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
     fn persistent_ring_round_trips_across_restarts() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
         let mut enc = TileGridEncoder::new(32, 32);
         let mut frame = vec![255u8; 32 * 32 * 4];
         for y in 0..16 {
@@ -4969,8 +5158,8 @@ mod tests {
 
     #[test]
     fn compact_cached_slot_reuses_ring_entry() {
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
-        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
         let mut enc = TileGridEncoder::new(32, 32);
         let mut a = vec![255u8; 32 * 32 * 4];
@@ -5007,7 +5196,7 @@ mod tests {
 
     #[test]
     fn vertical_scroll_emits_copy_rect_and_only_edge_strip() {
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
 
         let (w, h) = (32usize, 128usize);
@@ -5056,7 +5245,7 @@ mod tests {
 
     #[test]
     fn legacy_caps_fall_back_to_per_tile_jpeg() {
-        let _guard = CAPS_TEST_LOCK.lock().unwrap();
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
         let mut enc = TileGridEncoder::new(64, 32);
         let mut frame = vec![16u8; 64 * 32 * 4];
