@@ -172,6 +172,11 @@ pub struct FrameAckTracker {
     last_input_at: Mutex<Option<Instant>>,
     /// Last pointer-only motion (`GuiMouseMove`); throttled separately from keys.
     last_pointer_move_at: Mutex<Option<Instant>>,
+    /// Last scroll event (`GuiScroll`); paced at 12 FPS with a crisp settle.
+    last_scroll_at: Mutex<Option<Instant>>,
+    /// Trailing 1-second outbound bytes for the bandwidth governor.
+    outbound_window: Mutex<VecDeque<(Instant, usize)>>,
+    governor_delay_ms: AtomicU64,
     /// Render-sync deadline: capture ~6 ms after the last input injection.
     input_capture_at: Mutex<Option<Instant>>,
     lock: Mutex<()>,
@@ -234,6 +239,52 @@ impl FrameAckTracker {
         }
     }
 
+    /// Record a scroll event: 12 FPS Q40 while scrolling, then a crisp settle.
+    pub fn record_scroll(&self) {
+        if let Ok(mut guard) = self.last_scroll_at.lock() {
+            *guard = Some(Instant::now());
+        }
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Track outbound bytes and derive a governor delay when >28 KB/s.
+    pub fn record_outbound(&self, bytes: usize) {
+        let now = Instant::now();
+        let mut window = match self.outbound_window.lock() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        window.push_back((now, bytes));
+        while window
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(1))
+        {
+            window.pop_front();
+        }
+        let total: usize = window.iter().map(|(_, n)| *n).sum();
+        let delay = if total > 28_000 {
+            ((bytes * 1000) / 28_000).clamp(33, 250) as u64
+        } else {
+            0
+        };
+        self.governor_delay_ms.store(delay, Ordering::Relaxed);
+    }
+
+    pub fn governed_quality(&self, base: u8) -> u8 {
+        let total: usize = self
+            .outbound_window
+            .lock()
+            .map(|w| w.iter().map(|(_, n)| *n).sum())
+            .unwrap_or(0);
+        if total > 28_000 { base.min(28) } else { base }
+    }
+
+    pub fn governor_delay_ms(&self) -> u64 {
+        self.governor_delay_ms.load(Ordering::Relaxed)
+    }
+
     /// Record pointer-only motion. The client already draws its local cursor at
     /// 0 ms, so host capture can run at the throttled `PointerHover` stage.
     pub fn record_pointer_move(&self) {
@@ -286,6 +337,21 @@ impl FrameAckTracker {
             .ok()
             .and_then(|g| *g)
             .map(|t| t.elapsed());
+        if let Some(scroll) = self
+            .last_scroll_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed())
+        {
+            if scroll < Duration::from_millis(140) {
+                return CaptureStage::Scrolling;
+            }
+            if scroll < Duration::from_millis(400) {
+                // One crisp post-scroll settle at full quality.
+                return CaptureStage::Active;
+            }
+        }
         capture_stage_for(idle, pointer_idle)
     }
 
@@ -304,7 +370,9 @@ impl FrameAckTracker {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let target = self.capture_interval();
+            let target = self
+                .capture_interval()
+                .max(Duration::from_millis(self.governor_delay_ms()));
             let elapsed = tick_start.elapsed();
             if elapsed >= target {
                 return;
@@ -354,6 +422,7 @@ impl FrameAckTracker {
 pub enum CaptureStage {
     Active,
     Recent,
+    Scrolling,
     PointerHover,
     Passive,
 }
@@ -394,6 +463,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
         CaptureStage::Recent => Duration::from_millis(72),
+        CaptureStage::Scrolling => Duration::from_millis(83),
         CaptureStage::PointerHover => Duration::from_millis(330),
         CaptureStage::Passive => Duration::from_millis(250),
     }
@@ -407,6 +477,9 @@ pub fn new_frame_ack() -> SharedFrameAck {
         srtt_ms: Mutex::new(None),
         last_input_at: Mutex::new(None),
         last_pointer_move_at: Mutex::new(None),
+        last_scroll_at: Mutex::new(None),
+        outbound_window: Mutex::new(VecDeque::with_capacity(32)),
+        governor_delay_ms: AtomicU64::new(0),
         input_capture_at: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
@@ -2640,6 +2713,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
+        CaptureStage::Scrolling => 40,
         CaptureStage::PointerHover => 38,
         CaptureStage::Passive => 50,
     }
@@ -2676,6 +2750,10 @@ pub struct TileGridEncoder {
     ring_monitor: Option<String>,
     ring_dirty: bool,
     last_ring_save: Instant,
+    /// 2048-slot position-independent global tile dictionary.
+    global_hashes: Vec<u64>,
+    global_index: HashMap<u64, u16>,
+    global_next: usize,
 }
 
 impl TileGridEncoder {
@@ -2699,7 +2777,24 @@ impl TileGridEncoder {
             ring_monitor: None,
             ring_dirty: false,
             last_ring_save: Instant::now(),
+            global_hashes: vec![0; 2048],
+            global_index: HashMap::with_capacity(2048),
+            global_next: 0,
         }
+    }
+
+    fn insert_global(&mut self, hash: u64) {
+        if hash == 0 || self.global_index.contains_key(&hash) {
+            return;
+        }
+        let slot = self.global_next;
+        let old = self.global_hashes[slot];
+        if old != 0 {
+            self.global_index.remove(&old);
+        }
+        self.global_hashes[slot] = hash;
+        self.global_index.insert(hash, slot as u16);
+        self.global_next = (self.global_next + 1) % self.global_hashes.len();
     }
 
     fn ring_cache_path(monitor: &str) -> Option<PathBuf> {
@@ -2803,6 +2898,10 @@ impl TileGridEncoder {
         self.diff_threshold = if hover { 18 } else { 2 };
     }
 
+    pub fn set_scrolling_mode(&mut self) {
+        self.diff_threshold = 10;
+    }
+
     /// Encode the current `rgb_buf` tile as a two-color 4-bit alpha ramp when
     /// every pixel lies near the `bg -> fg` line (anti-aliased text).
     fn encode_two_tone(&self, tw: usize, th: usize) -> Option<([u8; 3], [u8; 3], Vec<u8>)> {
@@ -2848,9 +2947,9 @@ impl TileGridEncoder {
                 i32::from(bg[1]) + (t * d[1] as f32).round() as i32,
                 i32::from(bg[2]) + (t * d[2] as f32).round() as i32,
             ];
-            if (i32::from(px[0]) - pred[0]).abs() > 12
-                || (i32::from(px[1]) - pred[1]).abs() > 12
-                || (i32::from(px[2]) - pred[2]).abs() > 12
+            if (i32::from(px[0]) - pred[0]).abs() > 5
+                || (i32::from(px[1]) - pred[1]).abs() > 5
+                || (i32::from(px[2]) - pred[2]).abs() > 5
             {
                 return None;
             }
@@ -2903,6 +3002,7 @@ impl TileGridEncoder {
 
     /// Detect a vertical scroll inside a sub-band of dirty rows (TUI log area),
     /// ignoring fixed headers/footers. Returns the exact inner `CopyRect`.
+    #[allow(dead_code)]
     fn detect_scroll_copy(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -2999,6 +3099,129 @@ impl TileGridEncoder {
         })
     }
 
+    /// O(H) foreground row-hash scroll detection for shifts up to ±512 px.
+    fn detect_scroll_copy_fast(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
+            return None;
+        }
+
+        // Dirty bbox + dominant background color.
+        let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+        let mut changed = 0usize;
+        let mut total = 0usize;
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
+        for y in (0..h).step_by(4) {
+            for x in (0..w).step_by(8) {
+                let o = y * stride + x * 4;
+                total += 1;
+                let c = [rgba[o], rgba[o + 1], rgba[o + 2]];
+                *counts.entry(c).or_insert(0) += 1;
+                let p = &self.prev_rgba[o..o + 3];
+                if c != [p[0], p[1], p[2]] {
+                    changed += 1;
+                    x0 = x0.min(x);
+                    x1 = x1.max((x + 8).min(w));
+                    y0 = y0.min(y);
+                    y1 = y1.max((y + 4).min(h));
+                }
+            }
+        }
+        if total == 0 || changed * 4 <= total || x1.saturating_sub(x0) < 16 {
+            return None;
+        }
+        let bg = *counts.iter().max_by_key(|&(_, &n)| n)?.0;
+        let is_fg = |o: usize| {
+            rgba[o].abs_diff(bg[0]) > 3
+                || rgba[o + 1].abs_diff(bg[1]) > 3
+                || rgba[o + 2].abs_diff(bg[2]) > 3
+        };
+
+        let row_sig = |data: &[u8], y: usize| -> (u64, usize) {
+            let mut hasher = DefaultHasher::new();
+            let mut n = 0usize;
+            for x in x0..x1 {
+                let o = y * stride + x * 4;
+                if data[o].abs_diff(bg[0]) > 3
+                    || data[o + 1].abs_diff(bg[1]) > 3
+                    || data[o + 2].abs_diff(bg[2]) > 3
+                {
+                    hasher.write_u32(
+                        (u32::from(data[o]) << 16)
+                            | (u32::from(data[o + 1]) << 8)
+                            | u32::from(data[o + 2]),
+                    );
+                    n += 1;
+                }
+            }
+            if n < 8 { (0, n) } else { (hasher.finish(), n) }
+        };
+
+        let cur: Vec<(u64, usize)> = (0..h).map(|y| row_sig(rgba, y)).collect();
+        let prev: Vec<(u64, usize)> = (0..h).map(|y| row_sig(&self.prev_rgba, y)).collect();
+
+        let mut best: Option<(usize, usize, i32)> = None; // (height, dst_y, dy)
+        for dy in -512i32..=512 {
+            if dy == 0 {
+                continue;
+            }
+            let mut run = 0usize;
+            let mut run_start = 0usize;
+            for y in 0..h {
+                let sy = y as i32 - dy;
+                let ok = sy >= 0
+                    && sy < h as i32
+                    && cur[y].0 != 0
+                    && cur[y].0 == prev[sy as usize].0;
+                if ok {
+                    if run == 0 {
+                        run_start = y;
+                    }
+                    run += 1;
+                    if run >= 64 && best.is_none_or(|(bh, _, _)| run > bh) {
+                        best = Some((run, run_start, dy));
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+
+        let (copy_h, dst_y, dy) = best?;
+        let src_y = (dst_y as i32 - dy) as usize;
+        // Exact foreground-only verification (>=98%).
+        let mut fg = 0usize;
+        let mut ok = 0usize;
+        for y in 0..copy_h {
+            for x in x0..x1 {
+                let o = (dst_y + y) * stride + x * 4;
+                if is_fg(o) {
+                    fg += 1;
+                    let po = (src_y + y) * stride + x * 4;
+                    if rgba[o..o + 3] == self.prev_rgba[po..po + 3] {
+                        ok += 1;
+                    }
+                }
+            }
+        }
+        if fg < 64 || (ok as f64 / fg as f64) < 0.98 {
+            return None;
+        }
+        Some((
+            x0 as u16,
+            src_y as u16,
+            x0 as u16,
+            dst_y as u16,
+            (x1 - x0) as u16,
+            copy_h as u16,
+        ))
+    }
+
     pub fn invalidate(&mut self, tile_x: u16, tile_y: u16) {
         let tx = tile_x as usize;
         let ty = tile_y as usize;
@@ -3027,6 +3250,7 @@ impl TileGridEncoder {
 
         let caps = effective_caps();
         let mut ops = Vec::new();
+        let mut new_global: Vec<u64> = Vec::new();
         let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
         // `(tile_x, tile_y, hash, rgb, w, h)` for atlas cells, in strip order.
         let mut dirty_atlas: Vec<(u16, u16, u64, Vec<u8>, usize, usize)> = Vec::new();
@@ -3036,7 +3260,7 @@ impl TileGridEncoder {
         // Vertical scroll shortcut: emit one CopyRect and mark the copied tiles
         // as unchanged so only the uncovered edge strip enters the atlas.
         if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
-            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_scroll_copy(rgba)
+            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_scroll_copy_fast(rgba)
         {
             ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
             let copy_top = dst_y as usize;
@@ -3136,6 +3360,26 @@ impl TileGridEncoder {
                     continue;
                 }
 
+                // Position-independent global dictionary hit (scrolled page).
+                if !forced
+                    && pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_GLOBAL_CACHE)
+                    && let Some(&gslot) = self.global_index.get(&hash)
+                {
+                    let hist = &mut self.history[slot];
+                    if let Some(pos) = hist.iter().position(|&h| h == hash) {
+                        hist.remove(pos);
+                    } else if hist.len() >= TILE_HISTORY_CAP {
+                        hist.pop_front();
+                    }
+                    hist.push_back(hash);
+                    self.current_hashes[slot] = hash;
+                    ops.push(pane_proto::TileOp::CachedGlobal {
+                        tile_idx: slot as u16,
+                        slot: gslot,
+                    });
+                    continue;
+                }
+
                 // A tile whose pixels all stay within ±2 per channel of its
                 // top-left pixel is a flat fill: send 3 bytes instead of JPEG data.
                 let [r0, g0, b0] = [self.rgb_buf[0], self.rgb_buf[1], self.rgb_buf[2]];
@@ -3155,6 +3399,7 @@ impl TileGridEncoder {
                 miss_count += 1;
 
                 if solid {
+                    new_global.push(hash);
                     ops.push(pane_proto::TileOp::Solid {
                         tile_x: tx as u16,
                         tile_y: ty as u16,
@@ -3167,6 +3412,7 @@ impl TileGridEncoder {
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_TWO_TONE)
                     && let Some((bg, fg, mask_lz4)) = self.encode_two_tone(tw, th)
                 {
+                    new_global.push(hash);
                     ops.push(pane_proto::TileOp::TwoTone {
                         tile_x: tx as u16,
                         tile_y: ty as u16,
@@ -3191,6 +3437,7 @@ impl TileGridEncoder {
                 } else if let Some(jpeg) =
                     encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality)
                 {
+                    new_global.push(hash);
                     ops.push(pane_proto::TileOp::Pixels {
                         tile_x: tx as u16,
                         tile_y: ty as u16,
@@ -3233,6 +3480,11 @@ impl TileGridEncoder {
             .unwrap_or_default()
         };
 
+        new_global.extend(atlas_tiles.iter().map(|(_, _, hash)| *hash));
+        for hash in new_global {
+            self.insert_global(hash);
+        }
+
         self.have_first = true;
         if !ops.is_empty() || !atlas_tiles.is_empty() {
             self.ring_dirty = true;
@@ -3257,13 +3509,32 @@ fn send_rgba_via_tiles_or_jpeg(
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
     let stage = frame_ack.capture_stage();
-    tiles.set_hover_mode(stage == CaptureStage::PointerHover);
-    let quality = tile_jpeg_quality_for_stage(stage, srtt);
+    match stage {
+        CaptureStage::PointerHover => tiles.set_hover_mode(true),
+        CaptureStage::Scrolling => tiles.set_scrolling_mode(),
+        _ => tiles.set_hover_mode(false),
+    }
+    let quality = frame_ack.governed_quality(tile_jpeg_quality_for_stage(stage, srtt));
     let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
         return true;
     }
+
+    let op_bytes: usize = ops
+        .iter()
+        .map(|op| match op {
+            pane_proto::TileOp::Pixels { jpeg, .. } => jpeg.len() + 16,
+            pane_proto::TileOp::TwoTone { mask_lz4, .. } => mask_lz4.len() + 24,
+            pane_proto::TileOp::Solid { .. } => 18,
+            pane_proto::TileOp::CachedRef { .. } => 16,
+            pane_proto::TileOp::CachedSlot { .. } => 8,
+            pane_proto::TileOp::CachedGlobal { .. } => 9,
+            pane_proto::TileOp::CopyRect { .. } => 16,
+            pane_proto::TileOp::Unknown { .. } => 4,
+        })
+        .sum();
+    let frame_bytes = op_bytes + atlas_jpeg.len() + 32;
 
     let fid = *next_frame_id;
     frame_ack.record_sent(fid);
@@ -3278,6 +3549,7 @@ fn send_rgba_via_tiles_or_jpeg(
 
     if sent_ok {
         *next_frame_id += 1;
+        frame_ack.record_outbound(frame_bytes);
     }
     sent_ok
 }
@@ -3655,6 +3927,8 @@ fn try_run_screencopy_loop(
     let mut tiles = TileGridEncoder::new(cur_w, cur_h);
     tiles.set_ring_monitor(geoms[target_idx].name.as_deref().unwrap_or("desktop"));
     let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
+    let mut frame_ring = [0u64; 32];
+    let mut frame_ring_next = 0usize;
     let mut last_cursor_shape = RemoteCursorShape::Default;
     let mut last_cursor_check = Instant::now() - Duration::from_secs(1);
 
@@ -3802,6 +4076,15 @@ fn try_run_screencopy_loop(
         }
 
         buf.copy_to_rgba(state.y_invert, &mut rgba_buf);
+        let frame_hash = twox_hash::XxHash64::oneshot(0, &rgba_buf);
+        if pane_proto::msg::has_cap(effective_caps(), pane_proto::msg::CAP_REPEAT_FRAME)
+            && let Some(slot) = frame_ring.iter().position(|h| *h == frame_hash && *h != 0)
+        {
+            outbox.send(HostMsg::RepeatFrame { slot: slot as u8 });
+            frame_ack.record_outbound(2);
+            frame_ack.sleep_until_next_capture(tick_start, stop);
+            continue;
+        }
         if !send_rgba_via_tiles_or_jpeg(
             &mut tiles,
             &rgba_buf,
@@ -3814,6 +4097,8 @@ fn try_run_screencopy_loop(
         ) {
             break;
         }
+        frame_ring[frame_ring_next] = frame_hash;
+        frame_ring_next = (frame_ring_next + 1) % frame_ring.len();
 
         tiles.maybe_save_ring(false);
         frame_ack.sleep_until_next_capture(tick_start, stop);
@@ -5143,6 +5428,62 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_governor_throttles_quality_and_delay() {
+        let ack = new_frame_ack();
+        assert_eq!(ack.governor_delay_ms(), 0);
+        assert_eq!(ack.governed_quality(80), 80);
+        ack.record_outbound(40_000);
+        assert_eq!(ack.governed_quality(80), 28);
+        assert_eq!(ack.governor_delay_ms(), 250);
+    }
+
+    #[test]
+    fn cached_global_hits_across_coordinates() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
+        let (w, h) = (64usize, 32usize);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![255u8; w * h * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let o = (y * w + x) * 4;
+                frame[o] = 200;
+                frame[o + 1] = (x * 3) as u8;
+                frame[o + 2] = (y * 5) as u8;
+            }
+            for x in 32..64 {
+                let o = (y * w + x) * 4;
+                frame[o] = 30;
+                frame[o + 1] = (x * 7) as u8;
+                frame[o + 2] = (y * 3) as u8;
+            }
+        }
+        let _ = enc.encode_tiles(&frame, 80);
+
+        // Swap the two tile contents: both now miss their local rings but hit global.
+        let mut swapped = vec![255u8; w * h * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let src = (y * w + 32 + x) * 4;
+                let dst = (y * w + x) * 4;
+                swapped[dst..dst + 4].copy_from_slice(&frame[src..src + 4]);
+            }
+            for x in 32..64 {
+                let src = (y * w + x - 32) * 4;
+                let dst = (y * w + x) * 4;
+                swapped[dst..dst + 4].copy_from_slice(&frame[src..src + 4]);
+            }
+        }
+        let (ops, atlas, ..) = enc.encode_tiles(&swapped, 80);
+        assert!(atlas.is_empty());
+        assert!(
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedGlobal { .. })),
+            "expected CachedGlobal hits, got {ops:?}"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
     fn bdp_credit_window_scales_with_rtt_and_reserves_input_credit() {
         assert_eq!(max_credits_for_srtt(10.0), 2);
         assert_eq!(max_credits_for_srtt(100.0), 4);
@@ -5212,7 +5553,9 @@ mod tests {
             for y in band * 32..(band + 1) * 32 {
                 for x in 0..32 {
                     let off = (y * w + x) * 4;
-                    prev[off..off + 3].copy_from_slice(color);
+                    prev[off] = color[0].wrapping_add(x as u8);
+                    prev[off + 1] = color[1];
+                    prev[off + 2] = color[2].wrapping_add(y as u8);
                 }
             }
         }

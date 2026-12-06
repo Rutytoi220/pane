@@ -697,8 +697,9 @@ mod tests {
     #[test]
     fn bootstrap_and_deploy_commands_match_expected() {
         let deploy_path = remote_deploy_path();
-        assert!(deploy_path.starts_with("$HOME/.cache/pane/pane-host-0.1.0-"));
-        assert_eq!(deploy_path.len(), "$HOME/.cache/pane/pane-host-0.1.0-".len() + 16);
+        let prefix = format!("$HOME/.cache/pane/pane-host-{}-", env!("CARGO_PKG_VERSION"));
+        assert!(deploy_path.starts_with(&prefix));
+        assert_eq!(deploy_path.len(), prefix.len() + 16);
         let cmd = remote_bootstrap_cmd(&deploy_path);
         assert!(cmd.contains(&deploy_path));
         assert!(cmd.contains("chmod +x"));

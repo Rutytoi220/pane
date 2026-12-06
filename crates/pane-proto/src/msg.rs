@@ -22,13 +22,17 @@ pub const CAP_TILE_ATLAS_JPEG: u64 = 1 << 3;
 pub const CAP_TILE_COMPACT_REF: u64 = 1 << 4;
 pub const CAP_TILE_COPY_RECT: u64 = 1 << 5;
 pub const CAP_TILE_TWO_TONE: u64 = 1 << 6;
+pub const CAP_REPEAT_FRAME: u64 = 1 << 7;
+pub const CAP_TILE_GLOBAL_CACHE: u64 = 1 << 8;
 pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_HYPER_MOD
     | CAP_TILE_SOLID
     | CAP_TILE_ATLAS_JPEG
     | CAP_TILE_COMPACT_REF
     | CAP_TILE_COPY_RECT
-    | CAP_TILE_TWO_TONE;
+    | CAP_TILE_TWO_TONE
+    | CAP_REPEAT_FRAME
+    | CAP_TILE_GLOBAL_CACHE;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -225,6 +229,8 @@ pub enum HostMsg {
     Hello { proto_version: u16, caps: Caps, host_version: String },
     /// Host-side hovered cursor shape for zero-latency local hardware cursor.
     CursorShape { shape: RemoteCursorShape },
+    /// Replay a whole recent frame from the client's 32-entry LTR ring.
+    RepeatFrame { slot: u8 },
 }
 
 /// Host cursor shape mirrored by the local client cursor.
@@ -251,6 +257,7 @@ const TILE_OP_PIXELS: u8 = 2;
 const TILE_OP_CACHED_SLOT: u8 = 3;
 const TILE_OP_COPY_RECT: u8 = 4;
 const TILE_OP_TWO_TONE: u8 = 5;
+const TILE_OP_CACHED_GLOBAL: u8 = 6;
 
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
@@ -278,6 +285,8 @@ pub enum TileOp {
         fg: [u8; 3],
         mask_lz4: Vec<u8>,
     },
+    /// Position-independent cache hit from the shared 2048-slot dictionary.
+    CachedGlobal { tile_idx: u16, slot: u16 },
     /// Forward-compatibility sentinel for a tag this build does not understand.
     Unknown { tag: u8 },
 }
@@ -316,6 +325,11 @@ impl TileOp {
                     payload.extend_from_slice(&v.to_le_bytes());
                 }
                 TILE_OP_COPY_RECT
+            }
+            Self::CachedGlobal { tile_idx, slot } => {
+                payload.extend_from_slice(&tile_idx.to_le_bytes());
+                payload.extend_from_slice(&slot.to_le_bytes());
+                TILE_OP_CACHED_GLOBAL
             }
             Self::TwoTone { tile_x, tile_y, hash, bg, fg, mask_lz4 } => {
                 payload.extend_from_slice(&tile_x.to_le_bytes());
@@ -394,6 +408,9 @@ impl<'de> Deserialize<'de> for TileOp {
                 w: u16_at(8),
                 h: u16_at(10),
             }),
+            TILE_OP_CACHED_GLOBAL if len == 4 => {
+                Ok(Self::CachedGlobal { tile_idx: u16_at(0), slot: u16_at(2) })
+            }
             TILE_OP_TWO_TONE if len >= 18 => Ok(Self::TwoTone {
                 tile_x: u16_at(0),
                 tile_y: u16_at(2),
@@ -403,7 +420,7 @@ impl<'de> Deserialize<'de> for TileOp {
                 mask_lz4: p[18..].to_vec(),
             }),
             TILE_OP_CACHED_REF | TILE_OP_CACHED_SLOT | TILE_OP_SOLID | TILE_OP_PIXELS
-            | TILE_OP_COPY_RECT | TILE_OP_TWO_TONE => {
+            | TILE_OP_COPY_RECT | TILE_OP_TWO_TONE | TILE_OP_CACHED_GLOBAL => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -518,6 +535,14 @@ mod tests {
     }
 
     #[test]
+    fn repeat_frame_round_trips() {
+        let msg = HostMsg::RepeatFrame { slot: 17 };
+        let wire = postcard::to_allocvec(&msg).unwrap();
+        assert_eq!(postcard::from_bytes::<HostMsg>(&wire).unwrap(), msg);
+        assert!(wire.len() <= 4, "repeat frame should be ~2 bytes");
+    }
+
+    #[test]
     fn cursor_shape_round_trips() {
         for shape in [
             RemoteCursorShape::Default,
@@ -591,6 +616,7 @@ mod tests {
                 fg: [200, 210, 220],
                 mask_lz4: vec![1, 2, 3],
             },
+            TileOp::CachedGlobal { tile_idx: 7, slot: 1234 },
         ];
         let wire = postcard::to_allocvec(&ops).unwrap();
         assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);
