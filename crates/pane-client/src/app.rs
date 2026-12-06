@@ -132,6 +132,81 @@ fn blit_shadow(shadow: &mut egui::ColorImage, x: usize, y: usize, tile: &egui::C
     }
 }
 
+fn encode_tile_cache_data(
+    cache: &[VecDeque<(u64, egui::ColorImage)>],
+    dims: (usize, usize),
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PTLS");
+    out.extend_from_slice(&pane_proto::PROTOCOL_VERSION.to_le_bytes());
+    out.extend_from_slice(&(dims.0 as u16).to_le_bytes());
+    out.extend_from_slice(&(dims.1 as u16).to_le_bytes());
+    for ring in cache {
+        out.extend_from_slice(&(ring.len() as u16).to_le_bytes());
+        for (hash, img) in ring {
+            let (w, h) = (img.size[0], img.size[1]);
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for px in &img.pixels {
+                rgb.extend_from_slice(&[px.r(), px.g(), px.b()]);
+            }
+            let packed = lz4_flex::compress_prepend_size(&rgb);
+            out.extend_from_slice(&(w as u16).to_le_bytes());
+            out.extend_from_slice(&(h as u16).to_le_bytes());
+            out.extend_from_slice(&hash.to_le_bytes());
+            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&packed);
+        }
+    }
+    out
+}
+
+fn decode_tile_cache_data(
+    bytes: &[u8],
+    dims: (usize, usize),
+) -> Option<Vec<VecDeque<(u64, egui::ColorImage)>>> {
+    if bytes.len() < 10 || &bytes[..4] != b"PTLS" {
+        return None;
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let cols = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let rows = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if version != pane_proto::PROTOCOL_VERSION || (cols, rows) != dims {
+        return None;
+    }
+    let mut pos = 10;
+    let mut cache = Vec::with_capacity(cols * rows);
+    for _ in 0..cols * rows {
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let count = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos += 2;
+        let mut ring = VecDeque::with_capacity(count);
+        for _ in 0..count {
+            if pos + 16 > bytes.len() {
+                return None;
+            }
+            let w = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            let h = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            let hash = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+            let packed_len =
+                u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+            pos += 16;
+            if pos + packed_len > bytes.len() {
+                return None;
+            }
+            let rgb = lz4_flex::decompress_size_prepended(&bytes[pos..pos + packed_len]).ok()?;
+            pos += packed_len;
+            if rgb.len() != w * h * 3 {
+                return None;
+            }
+            ring.push_back((hash, egui::ColorImage::from_rgb([w, h], &rgb)));
+        }
+        cache.push(ring);
+    }
+    Some(cache)
+}
+
 /// Blit `w x h` from `(src_x, src_y)` to `(dst_x, dst_y)` in the shadow
 /// framebuffer, returning the destination image for texture upload.
 fn apply_copy_rect(
@@ -308,6 +383,11 @@ pub struct PaneApp {
     /// Per-tile-slot 24-entry temporal pattern hash cache (`(hash, ColorImage)`).
     tile_cache: Vec<VecDeque<(u64, egui::ColorImage)>>,
     tile_cache_dims: (usize, usize),
+    /// Cache-file key already loaded for the current monitor.
+    tiles_persist_loaded: Option<String>,
+    tile_cache_dirty: bool,
+    tile_cache_saved_at: Instant,
+    pending_keyframe: bool,
     /// Last normalized `(u, v)` pointer position sent via `GuiMouseMove` (for dedup).
     last_pointer_uv: Option<(f64, f64)>,
     /// Latest pointer position awaiting the 30 Hz `GuiMouseMove` flush.
@@ -427,6 +507,10 @@ impl PaneApp {
             pointer_monitors: Vec::new(),
             tile_cache: Vec::new(),
             tile_cache_dims: (0, 0),
+            tiles_persist_loaded: None,
+            tile_cache_dirty: false,
+            tile_cache_saved_at: Instant::now(),
+            pending_keyframe: false,
             last_pointer_uv: None,
             pending_pointer: None,
             last_pointer_move_sent: None,
@@ -478,6 +562,8 @@ impl PaneApp {
         self.pending_monitor_selection = None;
         self.tile_cache.clear();
         self.tile_cache_dims = (0, 0);
+        self.tiles_persist_loaded = None;
+        self.tile_cache_dirty = false;
         self.pointer_monitors.clear();
         self.active_pointer_monitor = None;
         self.last_pointer_uv = None;
@@ -737,6 +823,80 @@ impl PaneApp {
         .save();
     }
 
+    fn tile_cache_key(&self) -> String {
+        let target = match &self.mode {
+            Some(LaunchMode::Ssh { target, .. }) => target.as_str(),
+            _ => "demo",
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in target.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let monitor = self
+            .active_pointer_monitor
+            .as_deref()
+            .or(self.preferred_monitor.as_deref())
+            .unwrap_or("desktop");
+        let safe: String = monitor
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        format!("client_tiles_{hash:016x}_{safe}")
+    }
+
+    fn tile_cache_path(&self) -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
+        Some(base.join("pane").join(format!("{}.bin", self.tile_cache_key())))
+    }
+
+    fn encode_tile_cache(&self) -> Vec<u8> {
+        encode_tile_cache_data(&self.tile_cache, self.tile_cache_dims)
+    }
+
+    fn apply_tile_cache_bytes(&mut self, bytes: &[u8]) -> bool {
+        if let Some(cache) = decode_tile_cache_data(bytes, self.tile_cache_dims) {
+            self.tile_cache = cache;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn load_tile_cache(&mut self) {
+        let key = self.tile_cache_key();
+        if self.tiles_persist_loaded.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.tiles_persist_loaded = Some(key);
+        if let Some(path) = self.tile_cache_path()
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            let _ = self.apply_tile_cache_bytes(&bytes);
+        }
+    }
+
+    fn maybe_save_tile_cache(&mut self, force: bool) {
+        if !self.tile_cache_dirty || self.tile_cache.is_empty() {
+            return;
+        }
+        if !force && self.tile_cache_saved_at.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        let Some(path) = self.tile_cache_path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, self.encode_tile_cache()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+            self.tile_cache_dirty = false;
+            self.tile_cache_saved_at = Instant::now();
+        }
+    }
+
     fn handle_launcher_action(&mut self, ctx: &egui::Context, action: LauncherAction, out: &mut Vec<ClientMsg>) {
         match action {
             LauncherAction::NewTerminal => self.spawn_terminal(),
@@ -856,6 +1016,7 @@ impl PaneApp {
             self.metrics.last_ping_sent = Some(Instant::now());
             self.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
         }
+        self.maybe_save_tile_cache(false);
         self.metrics.tick();
     }
 
@@ -1175,6 +1336,7 @@ impl PaneApp {
                 if frame_id > 0 {
                     out.push(ClientMsg::FrameAck { frame_id });
                 }
+                let had_updates = !ops.is_empty() || !atlas_tiles.is_empty();
                 let sw = (screen_w as usize).max(1);
                 let sh = (screen_h as usize).max(1);
                 let sz = (sw as u16, sh as u16);
@@ -1189,6 +1351,7 @@ impl PaneApp {
                     ));
                     self.tile_cache.clear();
                     self.tile_cache_dims = (0, 0);
+                    self.tiles_persist_loaded = None;
                 }
                 let cols = sw.div_ceil(TILE_SIZE);
                 let rows = sh.div_ceil(TILE_SIZE);
@@ -1198,6 +1361,7 @@ impl PaneApp {
                         .collect();
                     self.tile_cache_dims = (cols, rows);
                 }
+                self.load_tile_cache();
                 let tex = self.desktop_tex.get_or_insert_with(|| {
                     let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
                     ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
@@ -1398,6 +1562,9 @@ impl PaneApp {
                 if !missed_tiles.is_empty() {
                     out.push(ClientMsg::TileCacheMiss { tiles: missed_tiles });
                 }
+                if had_updates {
+                    self.tile_cache_dirty = true;
+                }
                 self.live_desktop_active = true;
                 ctx.request_repaint();
             }
@@ -1472,6 +1639,7 @@ impl PaneApp {
         let mut target_ws: Option<u8> = None;
         let mut toggle_launcher = false;
         let mut toggle_grab = false;
+        let mut force_keyframe = false;
 
         // In exclusive grab mode, swallow local shortcuts so keystrokes reach the remote desktop.
         let grab = self.in_desktop_grab();
@@ -1507,6 +1675,11 @@ impl PaneApp {
             if self.live_desktop_active && i.consume_key(egui::Modifiers::NONE, Key::F12) {
                 toggle_grab = true;
             }
+            // Ctrl+Shift+R: drop local tile cache and force a host keyframe.
+            let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+            if self.live_desktop_active && i.consume_key(ctrl_shift, Key::R) {
+                force_keyframe = true;
+            }
             if grab {
                 return;
             }
@@ -1539,6 +1712,15 @@ impl PaneApp {
             }
         });
 
+        if force_keyframe {
+            for ring in &mut self.tile_cache {
+                ring.clear();
+            }
+            self.tiles_persist_loaded = None;
+            self.tile_cache_dirty = false;
+            self.pending_keyframe = true;
+            ctx.request_repaint();
+        }
         if toggle_grab {
             self.exclusive_grab = !self.exclusive_grab;
             ctx.request_repaint();
@@ -2454,6 +2636,10 @@ impl eframe::App for PaneApp {
         let ctx = ui.ctx().clone();
         self.poll_transport(&ctx);
         self.handle_global_shortcuts(&ctx);
+        if self.pending_keyframe {
+            self.pending_keyframe = false;
+            self.send(ClientMsg::RequestKeyframe);
+        }
 
         // Process global shortcut pending flags (avoids egui input borrow conflicts).
         if self.pending_new_terminal {
@@ -3067,6 +3253,7 @@ impl eframe::App for PaneApp {
 
     fn on_exit(&mut self) {
         self.save_config();
+        self.maybe_save_tile_cache(true);
     }
 } // end impl eframe::App for PaneApp
 
@@ -3839,6 +4026,22 @@ mod tests {
         assert_eq!(shadow.pixels[32 * 32], blue);
         // Out-of-bounds blits are rejected without panicking.
         assert!(apply_copy_rect(&mut shadow, 0, 40, 0, 0, 32, 32).is_none());
+    }
+
+    #[test]
+    fn persistent_tile_cache_round_trips() {
+        let tile = egui::ColorImage::filled([32, 32], Color32::from_rgb(12, 34, 56));
+        let mut ring = VecDeque::new();
+        ring.push_back((0xDEAD_BEEF, tile.clone()));
+        let cache = vec![ring, VecDeque::new()];
+        let bytes = encode_tile_cache_data(&cache, (2, 1));
+        let back = decode_tile_cache_data(&bytes, (2, 1)).expect("round-trip");
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].len(), 1);
+        assert_eq!(back[0][0].0, 0xDEAD_BEEF);
+        assert_eq!(back[0][0].1.pixels[0], Color32::from_rgb(12, 34, 56));
+        assert!(back[1].is_empty());
+        assert!(decode_tile_cache_data(&bytes, (1, 2)).is_none());
     }
 
     #[test]

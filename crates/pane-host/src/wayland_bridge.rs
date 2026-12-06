@@ -2623,6 +2623,13 @@ pub fn effective_caps() -> pane_proto::msg::Caps {
     EFFECTIVE_CAPS.load(Ordering::Relaxed)
 }
 
+static KEYFRAME_REQUEST: AtomicBool = AtomicBool::new(false);
+
+/// Ask the Live Desktop capture loop for a clean full-screen keyframe.
+pub fn request_keyframe() {
+    KEYFRAME_REQUEST.store(true, Ordering::Relaxed);
+}
+
 /// Active-interaction tile JPEG quality (`80`, dropping to `62` on high-RTT links).
 pub fn adaptive_tile_jpeg_quality(srtt_ms: f64) -> u8 {
     if srtt_ms >= 220.0 { 62 } else { 80 }
@@ -2665,6 +2672,10 @@ pub struct TileGridEncoder {
     diff_threshold: u8,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
+    /// Monitor name owning the persisted `host_ring_<name>.bin` cache.
+    ring_monitor: Option<String>,
+    ring_dirty: bool,
+    last_ring_save: Instant,
 }
 
 impl TileGridEncoder {
@@ -2685,6 +2696,104 @@ impl TileGridEncoder {
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             diff_threshold: 2,
             prev_rgba: Vec::new(),
+            ring_monitor: None,
+            ring_dirty: false,
+            last_ring_save: Instant::now(),
+        }
+    }
+
+    fn ring_cache_path(monitor: &str) -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+        let safe: String = monitor
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        Some(base.join("pane").join(format!("host_ring_{safe}.bin")))
+    }
+
+    fn encode_ring(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.history.iter().map(|h| 2 + h.len() * 8).sum::<usize>());
+        out.extend_from_slice(b"PRNG");
+        out.extend_from_slice(&pane_proto::PROTOCOL_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.cols as u16).to_le_bytes());
+        out.extend_from_slice(&(self.rows as u16).to_le_bytes());
+        for ring in &self.history {
+            out.extend_from_slice(&(ring.len() as u16).to_le_bytes());
+            for hash in ring {
+                out.extend_from_slice(&hash.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn apply_ring(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 10 || &bytes[..4] != b"PRNG" {
+            return false;
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let cols = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let rows = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        if version != pane_proto::PROTOCOL_VERSION || cols != self.cols || rows != self.rows {
+            return false;
+        }
+        let mut pos = 10;
+        let mut rings = Vec::with_capacity(self.history.len());
+        for _ in 0..self.history.len() {
+            if pos + 2 > bytes.len() {
+                return false;
+            }
+            let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len * 8 > bytes.len() {
+                return false;
+            }
+            let mut ring = VecDeque::with_capacity(TILE_HISTORY_CAP);
+            for _ in 0..len {
+                ring.push_back(u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()));
+                pos += 8;
+            }
+            rings.push(ring);
+        }
+        self.history = rings;
+        // Pretend the previous frame existed so unchanged tiles hit CachedSlot.
+        self.current_hashes.fill(0);
+        self.force_miss.fill(false);
+        self.have_first = true;
+        true
+    }
+
+    /// Load the persisted ring for `monitor` and enable cross-session cache hits.
+    pub fn set_ring_monitor(&mut self, monitor: &str) {
+        self.ring_monitor = Some(monitor.to_owned());
+        self.last_ring_save = Instant::now();
+        self.ring_dirty = false;
+        if let Some(path) = Self::ring_cache_path(monitor)
+            && let Ok(bytes) = fs::read(path)
+        {
+            let _ = self.apply_ring(&bytes);
+        }
+    }
+
+    /// Atomically persist the ring when dirty (throttled to once per 15 s unless forced).
+    pub fn maybe_save_ring(&mut self, force: bool) {
+        if !self.ring_dirty {
+            return;
+        }
+        if !force && self.last_ring_save.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        let Some(monitor) = self.ring_monitor.as_deref() else { return };
+        let Some(path) = Self::ring_cache_path(monitor) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if fs::write(&tmp, self.encode_ring()).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+            self.last_ring_save = Instant::now();
+            self.ring_dirty = false;
         }
     }
 
@@ -3032,6 +3141,9 @@ impl TileGridEncoder {
         };
 
         self.have_first = true;
+        if !ops.is_empty() || !atlas_tiles.is_empty() {
+            self.ring_dirty = true;
+        }
         if self.prev_rgba.len() != rgba.len() {
             self.prev_rgba.resize(rgba.len(), 0);
         }
@@ -3448,6 +3560,7 @@ fn try_run_screencopy_loop(
     let mut shm_buf: Option<ShmFrameBuffer> = None;
     let mut rgba_buf = Vec::new();
     let mut tiles = TileGridEncoder::new(cur_w, cur_h);
+    tiles.set_ring_monitor(geoms[target_idx].name.as_deref().unwrap_or("desktop"));
     let mut next_frame_id = frame_ack.last_acked().saturating_add(1);
     let mut last_cursor_shape = RemoteCursorShape::Default;
     let mut last_cursor_check = Instant::now() - Duration::from_secs(1);
@@ -3457,6 +3570,9 @@ fn try_run_screencopy_loop(
         if !active.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+        if KEYFRAME_REQUEST.swap(false, Ordering::Relaxed) {
+            tiles.clear_all();
         }
         if last_cursor_check.elapsed() >= Duration::from_millis(200) {
             last_cursor_check = Instant::now();
@@ -3501,6 +3617,7 @@ fn try_run_screencopy_loop(
             if (nw, nh) != (tiles.width, tiles.height) {
                 tiles = TileGridEncoder::new(cur_w, cur_h);
             }
+            tiles.set_ring_monitor(geoms[target_idx].name.as_deref().unwrap_or("desktop"));
             outbox.send(HostMsg::GuiWindowOpened {
                 win_id: WAYLAND_DESKTOP_WIN_ID,
                 title: "Live Desktop (Wayland)".into(),
@@ -3582,6 +3699,7 @@ fn try_run_screencopy_loop(
             cur_w = fw as u16;
             cur_h = fh as u16;
             tiles = TileGridEncoder::new(cur_w, cur_h);
+            tiles.set_ring_monitor(geoms[target_idx].name.as_deref().unwrap_or("desktop"));
             outbox.send(HostMsg::GuiWindowOpened {
                 win_id: WAYLAND_DESKTOP_WIN_ID,
                 title: "Live Desktop (Wayland)".into(),
@@ -3604,8 +3722,10 @@ fn try_run_screencopy_loop(
             break;
         }
 
+        tiles.maybe_save_ring(false);
         frame_ack.sleep_until_next_capture(tick_start, stop);
     }
+    tiles.maybe_save_ring(true);
 
     Ok(())
 }
@@ -4803,6 +4923,34 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (320, 32));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn persistent_ring_round_trips_across_restarts() {
+        let mut enc = TileGridEncoder::new(32, 32);
+        let mut frame = vec![255u8; 32 * 32 * 4];
+        for y in 0..16 {
+            for x in 0..32 {
+                let off = (y * 32 + x) * 4;
+                frame[off] = 120;
+                frame[off + 1] = 30;
+                frame[off + 2] = 60;
+            }
+        }
+        let (_, atlas, ..) = enc.encode_tiles(&frame, 80);
+        assert_eq!(atlas.len(), 1);
+        let bytes = enc.encode_ring();
+        let mut restored = TileGridEncoder::new(32, 32);
+        assert!(restored.apply_ring(&bytes));
+        assert_eq!(restored.history, enc.history);
+        assert!(restored.have_first);
+
+        let mut wrong = TileGridEncoder::new(64, 32);
+        assert!(!wrong.apply_ring(&bytes), "dimension mismatch must be rejected");
+        let mut corrupt = bytes.clone();
+        corrupt[4] ^= 0xFF;
+        let mut fresh = TileGridEncoder::new(32, 32);
+        assert!(!fresh.apply_ring(&corrupt), "protocol version mismatch must be rejected");
     }
 
     #[test]

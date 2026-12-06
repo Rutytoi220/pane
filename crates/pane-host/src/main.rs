@@ -201,6 +201,7 @@ fn main() {
             ClientMsg::FrameAck { frame_id } => frame_ack.ack(frame_id),
             ClientMsg::SetActiveMonitor(name) => gui.set_active_monitor(name),
             ClientMsg::TileCacheMiss { tiles } => gui.invalidate_tiles(tiles),
+            ClientMsg::RequestKeyframe => wayland_bridge::request_keyframe(),
         }
     }
 
