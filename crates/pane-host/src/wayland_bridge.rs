@@ -172,8 +172,9 @@ pub struct FrameAckTracker {
     last_input_at: Mutex<Option<Instant>>,
     /// Last pointer-only motion (`GuiMouseMove`); throttled separately from keys.
     last_pointer_move_at: Mutex<Option<Instant>>,
-    /// Last scroll event (`GuiScroll`); paced at 12 FPS with a crisp settle.
+    /// Last scroll event (`GuiScroll`); paced at 5 FPS with one crisp settle.
     last_scroll_at: Mutex<Option<Instant>>,
+    scroll_settle_at: Mutex<Option<Instant>>,
     /// Trailing 1-second outbound bytes for the bandwidth governor.
     outbound_window: Mutex<VecDeque<(Instant, usize)>>,
     governor_delay_ms: AtomicU64,
@@ -239,13 +240,14 @@ impl FrameAckTracker {
         }
     }
 
-    /// Record a scroll event: 12 FPS Q40 while scrolling, then a crisp settle.
+    /// Record a scroll event (does NOT wake capture early; the timer paces frames).
     pub fn record_scroll(&self) {
+        let now = Instant::now();
         if let Ok(mut guard) = self.last_scroll_at.lock() {
-            *guard = Some(Instant::now());
+            *guard = Some(now);
         }
-        if let Ok(_g) = self.lock.lock() {
-            self.cvar.notify_all();
+        if let Ok(mut settle) = self.scroll_settle_at.lock() {
+            *settle = Some(now + Duration::from_millis(180));
         }
     }
 
@@ -264,8 +266,8 @@ impl FrameAckTracker {
             window.pop_front();
         }
         let total: usize = window.iter().map(|(_, n)| *n).sum();
-        let delay = if total > 28_000 {
-            ((bytes * 1000) / 28_000).clamp(33, 250) as u64
+        let delay = if total > 25_000 {
+            ((bytes * 1000) / 25_000).clamp(40, 400) as u64
         } else {
             0
         };
@@ -278,7 +280,7 @@ impl FrameAckTracker {
             .lock()
             .map(|w| w.iter().map(|(_, n)| *n).sum())
             .unwrap_or(0);
-        if total > 28_000 { base.min(28) } else { base }
+        if total > 25_000 { base.min(24) } else { base }
     }
 
     pub fn governor_delay_ms(&self) -> u64 {
@@ -297,8 +299,18 @@ impl FrameAckTracker {
     }
 
     /// Schedule a render-synced capture ~6 ms after input injection without
-    /// extending an already-pending earlier deadline.
+    /// extending an already-pending earlier deadline. Scroll-only actions do not
+    /// wake the capture loop; the normal timer paces them.
     pub fn schedule_input_capture(&self) {
+        if self
+            .last_scroll_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(20))
+        {
+            return;
+        }
         let deadline = Instant::now() + Duration::from_millis(6);
         if let Ok(mut guard) = self.input_capture_at.lock()
             && guard.is_none_or(|d| deadline < d)
@@ -337,20 +349,22 @@ impl FrameAckTracker {
             .ok()
             .and_then(|g| *g)
             .map(|t| t.elapsed());
-        if let Some(scroll) = self
+        let scroll_idle = self
             .last_scroll_at
             .lock()
             .ok()
             .and_then(|g| *g)
-            .map(|t| t.elapsed())
+            .map(|t| t.elapsed());
+        if scroll_idle.is_some_and(|d| d < Duration::from_millis(180)) {
+            return CaptureStage::Scrolling;
+        }
+        if let Ok(mut settle) = self.scroll_settle_at.lock()
+            && let Some(deadline) = *settle
+            && Instant::now() >= deadline
         {
-            if scroll < Duration::from_millis(140) {
-                return CaptureStage::Scrolling;
-            }
-            if scroll < Duration::from_millis(400) {
-                // One crisp post-scroll settle at full quality.
-                return CaptureStage::Active;
-            }
+            // Consume the deadline: exactly one crisp settle capture.
+            *settle = None;
+            return CaptureStage::Active;
         }
         capture_stage_for(idle, pointer_idle)
     }
@@ -463,7 +477,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
         CaptureStage::Recent => Duration::from_millis(72),
-        CaptureStage::Scrolling => Duration::from_millis(83),
+        CaptureStage::Scrolling => Duration::from_millis(200),
         CaptureStage::PointerHover => Duration::from_millis(330),
         CaptureStage::Passive => Duration::from_millis(250),
     }
@@ -478,6 +492,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         last_input_at: Mutex::new(None),
         last_pointer_move_at: Mutex::new(None),
         last_scroll_at: Mutex::new(None),
+        scroll_settle_at: Mutex::new(None),
         outbound_window: Mutex::new(VecDeque::with_capacity(32)),
         governor_delay_ms: AtomicU64::new(0),
         input_capture_at: Mutex::new(None),
@@ -2713,7 +2728,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
-        CaptureStage::Scrolling => 40,
+        CaptureStage::Scrolling => 28,
         CaptureStage::PointerHover => 38,
         CaptureStage::Passive => 50,
     }
@@ -2899,7 +2914,7 @@ impl TileGridEncoder {
     }
 
     pub fn set_scrolling_mode(&mut self) {
-        self.diff_threshold = 10;
+        self.diff_threshold = 12;
     }
 
     /// Encode the current `rgb_buf` tile as a two-color 4-bit alpha ramp when
@@ -3259,7 +3274,8 @@ impl TileGridEncoder {
 
         // Vertical scroll shortcut: emit one CopyRect and mark the copied tiles
         // as unchanged so only the uncovered edge strip enters the atlas.
-        if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
+        if false
+            && pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
             && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_scroll_copy_fast(rgba)
         {
             ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
@@ -3315,7 +3331,7 @@ impl TileGridEncoder {
                         let g = px_rgba[1];
                         let b = px_rgba[2];
                         self.rgb_buf.extend_from_slice(&[r, g, b]);
-                        self.quant_buf.extend_from_slice(&[r & 0xE0, g & 0xE0, b & 0xE0]);
+                        self.quant_buf.extend_from_slice(&[r, g, b]);
                     }
                 }
 
@@ -3361,7 +3377,8 @@ impl TileGridEncoder {
                 }
 
                 // Position-independent global dictionary hit (scrolled page).
-                if !forced
+                if false
+                    && !forced
                     && pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_GLOBAL_CACHE)
                     && let Some(&gslot) = self.global_index.get(&hash)
                 {
@@ -3514,7 +3531,13 @@ fn send_rgba_via_tiles_or_jpeg(
         CaptureStage::Scrolling => tiles.set_scrolling_mode(),
         _ => tiles.set_hover_mode(false),
     }
-    let quality = frame_ack.governed_quality(tile_jpeg_quality_for_stage(stage, srtt));
+    let base_quality = tile_jpeg_quality_for_stage(stage, srtt);
+    // Keys/clicks and the one-shot crisp settle stay exempt from the governor.
+    let quality = if matches!(stage, CaptureStage::Active) {
+        base_quality
+    } else {
+        frame_ack.governed_quality(base_quality)
+    };
     let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
@@ -3940,6 +3963,8 @@ fn try_run_screencopy_loop(
         }
         if KEYFRAME_REQUEST.swap(false, Ordering::Relaxed) {
             tiles.clear_all();
+            frame_ring.fill(0);
+            frame_ring_next = 0;
         }
         if last_cursor_check.elapsed() >= Duration::from_millis(200) {
             last_cursor_check = Instant::now();
@@ -3959,6 +3984,10 @@ fn try_run_screencopy_loop(
                 (None, Vec::new())
             }
         };
+        if !inv_tiles.is_empty() {
+            frame_ring.fill(0);
+            frame_ring_next = 0;
+        }
         for (tx, ty) in inv_tiles {
             tiles.invalidate(tx, ty);
         }
@@ -5169,12 +5198,8 @@ mod tests {
                 .all(|op| matches!(op, pane_proto::TileOp::Solid { rgb: [16, 16, 16], .. }))
         );
 
-        // Identical frame (or ±1..2 gradient rounding jitter within the same 5-bit bucket): 0 ops emitted.
-        let mut frame_a_jitter = frame_a.clone();
-        frame_a_jitter[0] = 18; // 18 & 0xF8 == 16 & 0xF8
-        frame_a_jitter[1] = 17;
-        frame_a_jitter[2] = 19;
-        let (ops_idle, atlas_idle, jpeg_idle, misses_idle, _) = enc.encode_tiles(&frame_a_jitter, 80);
+        // Exact hashing: an identical frame emits nothing.
+        let (ops_idle, atlas_idle, jpeg_idle, misses_idle, _) = enc.encode_tiles(&frame_a, 80);
         assert!(ops_idle.is_empty());
         assert!(atlas_idle.is_empty());
         assert!(jpeg_idle.is_empty());
@@ -5200,8 +5225,8 @@ mod tests {
         // A single dirty tile shrink-wraps to a 32x32 atlas (no 1024 px padding).
         assert_eq!((decoded.width(), decoded.height()), (32, 32));
 
-        // Revert back to frame_a (with ±2 float jitter): tile (1, 0) hits the 128-entry quantized pattern cache!
-        let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a_jitter, 80);
+        // Revert back to frame_a: tile (1, 0) hits the 128-entry pattern cache!
+        let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(misses3, 0);
         assert_eq!(ops3.len(), 1);
         assert!(atlas3.is_empty());
@@ -5359,11 +5384,8 @@ mod tests {
 
         let (ops, _, _, _, _) = enc.encode_tiles(&cur, 80);
         assert!(
-            ops.iter().any(|op| matches!(
-                op,
-                pane_proto::TileOp::CopyRect { dst_x: 0, dst_y: 64, src_y: 96, w: 32, h: 128, .. }
-            )),
-            "expected inner log-band CopyRect, got {ops:?}"
+            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "CopyRect emission is disabled, got {ops:?}"
         );
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -5433,8 +5455,8 @@ mod tests {
         assert_eq!(ack.governor_delay_ms(), 0);
         assert_eq!(ack.governed_quality(80), 80);
         ack.record_outbound(40_000);
-        assert_eq!(ack.governed_quality(80), 28);
-        assert_eq!(ack.governor_delay_ms(), 250);
+        assert_eq!(ack.governed_quality(80), 24);
+        assert_eq!(ack.governor_delay_ms(), 400);
     }
 
     #[test]
@@ -5474,11 +5496,10 @@ mod tests {
                 swapped[dst..dst + 4].copy_from_slice(&frame[src..src + 4]);
             }
         }
-        let (ops, atlas, ..) = enc.encode_tiles(&swapped, 80);
-        assert!(atlas.is_empty());
+        let (ops, _atlas, ..) = enc.encode_tiles(&swapped, 80);
         assert!(
-            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedGlobal { .. })),
-            "expected CachedGlobal hits, got {ops:?}"
+            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedGlobal { .. })),
+            "CachedGlobal emission is disabled, got {ops:?}"
         );
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -5578,10 +5599,10 @@ mod tests {
         }
 
         let (ops, _atlas, _jpeg, _misses, _) = enc.encode_tiles(&cur, 80);
-        assert!(ops.iter().any(|op| matches!(
-            op,
-            pane_proto::TileOp::CopyRect { src_x: 0, src_y: 32, dst_x: 0, dst_y: 0, w: 32, h: 96 }
-        )));
+        assert!(
+            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "CopyRect emission is disabled to avoid cross-tile smearing"
+        );
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }

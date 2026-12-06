@@ -424,6 +424,9 @@ pub struct PaneApp {
     /// Latest pointer position awaiting the 30 Hz `GuiMouseMove` flush.
     pending_pointer: Option<(i16, i16)>,
     last_pointer_move_sent: Option<Instant>,
+    /// Coalesced scroll delta + last send time (max 30 Hz).
+    pending_scroll: i16,
+    last_scroll_sent: Option<Instant>,
     /// Host-reported cursor shape for 0 ms local hardware cursor feedback.
     remote_cursor_shape: RemoteCursorShape,
     /// Mosh-style speculative typed characters shown until the next host frame.
@@ -549,6 +552,8 @@ impl PaneApp {
             last_pointer_uv: None,
             pending_pointer: None,
             last_pointer_move_sent: None,
+            pending_scroll: 0,
+            last_scroll_sent: None,
             remote_cursor_shape: RemoteCursorShape::Default,
             speculative_echo: String::new(),
             speculative_until: None,
@@ -608,6 +613,8 @@ impl PaneApp {
         self.last_pointer_uv = None;
         self.pending_pointer = None;
         self.last_pointer_move_sent = None;
+        self.pending_scroll = 0;
+        self.last_scroll_sent = None;
         self.remote_cursor_shape = RemoteCursorShape::Default;
         self.speculative_echo.clear();
         self.speculative_until = None;
@@ -1102,6 +1109,8 @@ impl PaneApp {
                     for ring in &mut self.tile_cache {
                         ring.clear();
                     }
+                    self.global_tiles = vec![None; 2048];
+                    self.global_next = 0;
                     let (sw, sh) = ci.size.into();
                     let tex = self.desktop_tex.get_or_insert_with(|| {
                         let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
@@ -1735,6 +1744,9 @@ impl PaneApp {
                     self.insert_global_tile(hash, ci);
                 }
                 if !missed_tiles.is_empty() {
+                    // RepeatFrame slots no longer describe the local shadow safely.
+                    self.frame_ring = vec![Vec::new(); 32];
+                    self.frame_ring_next = 0;
                     out.push(ClientMsg::TileCacheMiss { tiles: missed_tiles });
                 }
                 if had_updates {
@@ -1892,6 +1904,8 @@ impl PaneApp {
             for ring in &mut self.tile_cache {
                 ring.clear();
             }
+            self.frame_ring = vec![Vec::new(); 32];
+            self.frame_ring_next = 0;
             self.tiles_persist_loaded = None;
             self.tile_cache_dirty = false;
             self.pending_keyframe = true;
@@ -3580,12 +3594,24 @@ impl PaneApp {
         }
     }
 
-    /// Forward scroll delta to the remote desktop.
+    /// Coalesce scroll deltas at max 30 Hz, summing high-resolution trackpad ticks.
     fn forward_scroll(&mut self, dy: i16, p: Pos2) {
         self.flush_pending_pointer();
+        self.pending_scroll = self.pending_scroll.saturating_add(dy);
+        if self
+            .last_scroll_sent
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+        {
+            self.flush_pending_scroll(p);
+        }
+    }
+
+    fn flush_pending_scroll(&mut self, p: Pos2) {
+        let dy = std::mem::take(&mut self.pending_scroll);
         if dy == 0 {
             return;
         }
+        self.last_scroll_sent = Some(Instant::now());
         if let Some((x, y)) = self.map_pointer_to_stream(p) {
             self.send(ClientMsg::GuiScroll { win_id: WAYLAND_DESKTOP_WIN_ID, delta_y: dy, x, y });
         }
@@ -3594,6 +3620,14 @@ impl PaneApp {
     /// Read pointer/button/scroll input and forward it to the remote desktop when
     /// the cursor is over the streamed image.
     fn forward_live_desktop_input(&mut self, ui: &egui::Ui) {
+        if self.pending_scroll != 0
+            && self
+                .last_scroll_sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
+            && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+        {
+            self.flush_pending_scroll(p);
+        }
         let (hover, pp, pr, sp, sr, mp, mr, scroll) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),
