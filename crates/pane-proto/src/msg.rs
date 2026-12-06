@@ -108,6 +108,8 @@ pub enum ClientMsg {
     SetActiveMonitor(String),
     /// Report missed `CachedRef` tile coordinates so the host re-sends `TileOp::Pixels`.
     TileCacheMiss { tiles: Vec<(u16, u16)> },
+    /// Force a clean full-screen keyframe (host clears its pattern ring).
+    RequestKeyframe,
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
