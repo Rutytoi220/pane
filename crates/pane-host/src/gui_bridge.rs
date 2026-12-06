@@ -316,7 +316,7 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::Scroll { win_id, delta_y, x, y }) => {
-                    frame_ack.record_input();
+                    frame_ack.record_scroll();
                     frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_scroll(win_id, delta_y, x, y);

@@ -413,6 +413,12 @@ pub struct PaneApp {
     tile_cache_dirty: bool,
     tile_cache_saved_at: Instant,
     pending_keyframe: bool,
+    /// 32-entry whole-frame LTR ring of LZ4-compressed shadow framebuffers.
+    frame_ring: Vec<Vec<u8>>,
+    frame_ring_next: usize,
+    /// 2048-slot position-independent global tile dictionary.
+    global_tiles: Vec<Option<(u64, egui::ColorImage)>>,
+    global_next: usize,
     /// Last normalized `(u, v)` pointer position sent via `GuiMouseMove` (for dedup).
     last_pointer_uv: Option<(f64, f64)>,
     /// Latest pointer position awaiting the 30 Hz `GuiMouseMove` flush.
@@ -536,6 +542,10 @@ impl PaneApp {
             tile_cache_dirty: false,
             tile_cache_saved_at: Instant::now(),
             pending_keyframe: false,
+            frame_ring: vec![Vec::new(); 32],
+            frame_ring_next: 0,
+            global_tiles: vec![None; 2048],
+            global_next: 0,
             last_pointer_uv: None,
             pending_pointer: None,
             last_pointer_move_sent: None,
@@ -589,6 +599,10 @@ impl PaneApp {
         self.tile_cache_dims = (0, 0);
         self.tiles_persist_loaded = None;
         self.tile_cache_dirty = false;
+        self.frame_ring = vec![Vec::new(); 32];
+        self.frame_ring_next = 0;
+        self.global_tiles = vec![None; 2048];
+        self.global_next = 0;
         self.pointer_monitors.clear();
         self.active_pointer_monitor = None;
         self.last_pointer_uv = None;
@@ -848,6 +862,42 @@ impl PaneApp {
         .save();
     }
 
+    fn insert_global_tile(&mut self, hash: u64, image: egui::ColorImage) {
+        if hash == 0 {
+            return;
+        }
+        let slot = self.global_next;
+        self.global_tiles[slot] = Some((hash, image));
+        self.global_next = (self.global_next + 1) % self.global_tiles.len();
+    }
+
+    fn push_frame_ring(&mut self) {
+        let Some(shadow) = self.desktop_shadow.as_ref() else { return };
+        let mut rgba = Vec::with_capacity(shadow.pixels.len() * 4);
+        for px in &shadow.pixels {
+            rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+        }
+        let packed = lz4_flex::compress_prepend_size(&rgba);
+        self.frame_ring[self.frame_ring_next] = packed;
+        self.frame_ring_next = (self.frame_ring_next + 1) % self.frame_ring.len();
+    }
+
+    fn restore_frame_ring(&mut self, slot: usize) -> Option<egui::ColorImage> {
+        let (sw, sh) = self.stream_size?;
+        let packed = self.frame_ring.get(slot)?.as_slice();
+        if packed.is_empty() {
+            return None;
+        }
+        let rgba = lz4_flex::decompress_size_prepended(packed).ok()?;
+        if rgba.len() != sw as usize * sh as usize * 4 {
+            return None;
+        }
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [sw as usize, sh as usize],
+            &rgba,
+        ))
+    }
+
     fn tile_cache_key(&self) -> String {
         let target = match &self.mode {
             Some(LaunchMode::Ssh { target, .. }) => target.as_str(),
@@ -1047,6 +1097,22 @@ impl PaneApp {
 
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
+            HostMsg::RepeatFrame { slot } => {
+                if let Some(ci) = self.restore_frame_ring(slot as usize) {
+                    for ring in &mut self.tile_cache {
+                        ring.clear();
+                    }
+                    let (sw, sh) = ci.size.into();
+                    let tex = self.desktop_tex.get_or_insert_with(|| {
+                        let init = egui::ColorImage::filled([sw, sh], theme::BG_TERM);
+                        ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
+                    });
+                    self.desktop_shadow = Some(ci.clone());
+                    tex.set(ci, egui::TextureOptions::LINEAR);
+                    self.live_desktop_active = true;
+                    ctx.request_repaint();
+                }
+            }
             HostMsg::CursorShape { shape } => {
                 self.remote_cursor_shape = shape;
                 ctx.request_repaint();
@@ -1334,6 +1400,10 @@ impl PaneApp {
                     self.active_pointer_monitor = None;
                     self.last_pointer_uv = None;
                     self.remote_cursor_shape = RemoteCursorShape::Default;
+                    self.frame_ring = vec![Vec::new(); 32];
+                    self.frame_ring_next = 0;
+                    self.global_tiles = vec![None; 2048];
+                    self.global_next = 0;
                     self.speculative_echo.clear();
                     self.speculative_until = None;
                     self.speculative_caret = None;
@@ -1392,6 +1462,7 @@ impl PaneApp {
                     ctx.load_texture("live_desktop_frame", init, egui::TextureOptions::LINEAR)
                 });
                 let mut missed_tiles = Vec::new();
+                let mut pending_global: Vec<(u64, egui::ColorImage)> = Vec::new();
                 for op in ops {
                     match op {
                         TileOp::CachedRef { tile_x, tile_y, hash } => {
@@ -1453,6 +1524,43 @@ impl PaneApp {
                                 missed_tiles.push((tx as u16, ty as u16));
                             }
                         }
+                        TileOp::CachedGlobal { tile_idx, slot } => {
+                            let idx = tile_idx as usize;
+                            if idx >= cols * rows {
+                                missed_tiles.push(((idx % cols) as u16, (idx / cols) as u16));
+                                continue;
+                            }
+                            let (tx, ty) = (idx % cols, idx / cols);
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
+                            let hit = self
+                                .global_tiles
+                                .get(slot as usize)
+                                .and_then(|entry| entry.clone())
+                                .filter(|(_, ci)| ci.size == [tw, th]);
+                            if let Some((hash, ci)) = hit {
+                                let local_slot = ty * cols + tx;
+                                if let Some(hist) = self.tile_cache.get_mut(local_slot) {
+                                    if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                        hist.remove(pos);
+                                    } else if hist.len() >= TILE_CACHE_CAP {
+                                        hist.pop_front();
+                                    }
+                                    hist.push_back((hash, ci.clone()));
+                                }
+                                if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                    blit_shadow(shadow, px, py, &ci);
+                                }
+                                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                            } else {
+                                missed_tiles.push((tx as u16, ty as u16));
+                            }
+                        }
                         TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w, h } => {
                             let (sx, sy) = (src_x as usize, src_y as usize);
                             let (dx, dy) = (dst_x as usize, dst_y as usize);
@@ -1497,6 +1605,7 @@ impl PaneApp {
                                 [tw, th],
                                 Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                             );
+                            pending_global.push((hash, ci.clone()));
                             let slot = ty * cols + tx;
                             if let Some(hist) = self.tile_cache.get_mut(slot) {
                                 if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -1532,6 +1641,7 @@ impl PaneApp {
                                 missed_tiles.push((tile_x, tile_y));
                                 continue;
                             };
+                            pending_global.push((hash, ci.clone()));
                             let slot = ty * cols + tx;
                             if let Some(hist) = self.tile_cache.get_mut(slot) {
                                 if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -1561,6 +1671,7 @@ impl PaneApp {
                                 let rgb = img.to_rgb8();
                                 if rgb.width() as usize == tw && rgb.height() as usize == th {
                                     let ci = egui::ColorImage::from_rgb([tw, th], rgb.as_raw());
+                                    pending_global.push((hash, ci.clone()));
                                     let slot = ty * cols + tx;
                                     if let Some(hist) = self.tile_cache.get_mut(slot) {
                                         if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -1602,6 +1713,7 @@ impl PaneApp {
                             missed_tiles.push((tile_x, tile_y));
                             continue;
                         };
+                        pending_global.push((hash, ci.clone()));
                         let slot = ty * cols + tx;
                         if let Some(hist) = self.tile_cache.get_mut(slot) {
                             if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
@@ -1619,12 +1731,16 @@ impl PaneApp {
                 } else {
                     missed_tiles.extend(atlas_tiles.into_iter().map(|(x, y, _)| (x, y)));
                 }
+                for (hash, ci) in pending_global {
+                    self.insert_global_tile(hash, ci);
+                }
                 if !missed_tiles.is_empty() {
                     out.push(ClientMsg::TileCacheMiss { tiles: missed_tiles });
                 }
                 if had_updates {
                     self.tile_cache_dirty = true;
                 }
+                self.push_frame_ring();
                 self.live_desktop_active = true;
                 ctx.request_repaint();
             }
