@@ -2698,6 +2698,8 @@ pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
 /// Tile columns per JPEG atlas row (`1024 px` wide, safely under JPEG's `u16` limit).
 pub const ATLAS_COLS: u32 = 32;
+/// Cross-session tile caches are disabled; each session starts clean.
+const PERSIST_TILE_CACHE: bool = false;
 
 /// Negotiated capabilities shared by every tile encoder in this process.
 /// Defaults to legacy capabilities until a `ClientMsg::Hello` arrives.
@@ -2729,7 +2731,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Recent => 65,
         CaptureStage::Scrolling => 28,
-        CaptureStage::PointerHover => 38,
+        CaptureStage::PointerHover => 42,
         CaptureStage::Passive => 50,
     }
 }
@@ -2879,6 +2881,9 @@ impl TileGridEncoder {
         self.ring_monitor = Some(monitor.to_owned());
         self.last_ring_save = Instant::now();
         self.ring_dirty = false;
+        if !PERSIST_TILE_CACHE {
+            return;
+        }
         if let Some(path) = Self::ring_cache_path(monitor)
             && let Ok(bytes) = fs::read(path)
         {
@@ -2888,7 +2893,7 @@ impl TileGridEncoder {
 
     /// Atomically persist the ring when dirty (throttled to once per 15 s unless forced).
     pub fn maybe_save_ring(&mut self, force: bool) {
-        if !self.ring_dirty {
+        if !PERSIST_TILE_CACHE || !self.ring_dirty {
             return;
         }
         if !force && self.last_ring_save.elapsed() < Duration::from_secs(15) {
@@ -2909,8 +2914,9 @@ impl TileGridEncoder {
 
     /// Raise the pixel-sensitivity threshold while the pointer glides so minor
     /// anti-aliased hover fades do not trigger fresh atlases.
-    pub fn set_hover_mode(&mut self, hover: bool) {
-        self.diff_threshold = if hover { 18 } else { 2 };
+    pub fn set_hover_mode(&mut self, _hover: bool) {
+        // Normal sensitivity even during hover: subtle highlights must not go stale.
+        self.diff_threshold = 2;
     }
 
     pub fn set_scrolling_mode(&mut self) {
@@ -3361,18 +3367,11 @@ impl TileGridEncoder {
                     self.history[slot].remove(pos);
                     self.history[slot].push_back(hash);
                     self.current_hashes[slot] = hash;
-                    if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COMPACT_REF) {
-                        ops.push(pane_proto::TileOp::CachedSlot {
-                            tile_idx: slot as u16,
-                            slot: pos as u8,
-                        });
-                    } else {
-                        ops.push(pane_proto::TileOp::CachedRef {
-                            tile_x: tx as u16,
-                            tile_y: ty as u16,
-                            hash,
-                        });
-                    }
+                    ops.push(pane_proto::TileOp::CachedRef {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                    });
                     continue;
                 }
 
@@ -4106,7 +4105,8 @@ fn try_run_screencopy_loop(
 
         buf.copy_to_rgba(state.y_invert, &mut rgba_buf);
         let frame_hash = twox_hash::XxHash64::oneshot(0, &rgba_buf);
-        if pane_proto::msg::has_cap(effective_caps(), pane_proto::msg::CAP_REPEAT_FRAME)
+        if false
+            && pane_proto::msg::has_cap(effective_caps(), pane_proto::msg::CAP_REPEAT_FRAME)
             && let Some(slot) = frame_ring.iter().position(|h| *h == frame_hash && *h != 0)
         {
             outbox.send(HostMsg::RepeatFrame { slot: slot as u8 });
@@ -5155,7 +5155,7 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 38);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 42);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
@@ -5233,8 +5233,7 @@ mod tests {
         assert!(jpeg3.is_empty());
         assert!(matches!(
             ops3[0],
-            pane_proto::TileOp::CachedSlot { tile_idx: 1, .. }
-                | pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }
+            pane_proto::TileOp::CachedRef { tile_x: 1, tile_y: 0, .. }
         ));
 
         // Invalidate tile (1, 0): next encode must re-emit it as Solid (self-healing miss recovery).
@@ -5548,10 +5547,10 @@ mod tests {
         // Returning to `a` hits ring slot 0 -> 3-byte CachedSlot.
         let (ops3, _, _, misses3, _) = enc.encode_tiles(&a, 80);
         assert_eq!(misses3, 0);
-        assert_eq!(
-            ops3,
-            vec![pane_proto::TileOp::CachedSlot { tile_idx: 0, slot: 0 }]
-        );
+        assert!(matches!(
+            ops3.as_slice(),
+            [pane_proto::TileOp::CachedRef { tile_x: 0, tile_y: 0, hash }] if *hash != 0
+        ));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
