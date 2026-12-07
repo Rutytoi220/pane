@@ -4188,21 +4188,21 @@ mod tests {
         assert!(solid.pixels.iter().all(|p| *p == Color32::from_rgb(10, 20, 30)));
 
         // Mirrors the host's 2D atlas: 32 columns wide, wrapping into a second row.
-        let mut atlas = image::RgbImage::new(32 * 32, 64);
+        let mut atlas = image::RgbImage::new(32 * TILE_SIZE as u32, 2 * TILE_SIZE as u32);
         for idx in 0..40usize {
-            let ox = ((idx % 32) * 32) as u32;
-            let oy = ((idx / 32) * 32) as u32;
+            let ox = ((idx % 32) * TILE_SIZE) as u32;
+            let oy = ((idx / 32) * TILE_SIZE) as u32;
             let color = image::Rgb([(idx * 4) as u8, 7, 9]);
-            for y in 0..32 {
-                for x in 0..32 {
+            for y in 0..TILE_SIZE as u32 {
+                for x in 0..TILE_SIZE as u32 {
                     atlas.put_pixel(ox + x, oy + y, color);
                 }
             }
         }
 
         for idx in [0usize, 31, 32, 39] {
-            let ci = crop_atlas_tile(&atlas, idx, 32, 32).expect("in-bounds cell");
-            assert_eq!(ci.size, [32, 32]);
+            let ci = crop_atlas_tile(&atlas, idx, TILE_SIZE, TILE_SIZE).expect("in-bounds cell");
+            assert_eq!(ci.size, [TILE_SIZE, TILE_SIZE]);
             assert_eq!(ci.pixels[0], Color32::from_rgb((idx * 4) as u8, 7, 9));
         }
 
@@ -4210,20 +4210,23 @@ mod tests {
         let ci = crop_atlas_tile(&atlas, 33, 7, 3).expect("partial cell");
         assert_eq!(ci.size, [7, 3]);
         assert_eq!(ci.pixels[0], Color32::from_rgb(132, 7, 9));
-        assert!(crop_atlas_tile(&atlas, 64, 32, 32).is_none(), "third row is absent");
+        assert!(
+            crop_atlas_tile(&atlas, 64, TILE_SIZE, TILE_SIZE).is_none(),
+            "third row is absent"
+        );
 
         // Shrink-wrapped atlas: 10 tiles -> 10 columns, no wasted black padding.
-        let mut small = image::RgbImage::new(10 * 32, 32);
+        let mut small = image::RgbImage::new(10 * TILE_SIZE as u32, TILE_SIZE as u32);
         for idx in 0..10usize {
-            let ox = (idx * 32) as u32;
+            let ox = (idx * TILE_SIZE) as u32;
             let color = image::Rgb([(idx as u8) * 9, 1, 2]);
-            for y in 0..32 {
-                for x in 0..32 {
+            for y in 0..TILE_SIZE as u32 {
+                for x in 0..TILE_SIZE as u32 {
                     small.put_pixel(ox + x, y, color);
                 }
             }
         }
-        let ci = crop_atlas_tile(&small, 9, 32, 32).expect("small atlas cell");
+        let ci = crop_atlas_tile(&small, 9, TILE_SIZE, TILE_SIZE).expect("small atlas cell");
         assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
     }
 

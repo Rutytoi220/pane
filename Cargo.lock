@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "pane-client"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "pane-host"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "crossbeam-channel",
  "futures-core",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "pane-proto"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "lz4_flex",
  "postcard",

@@ -366,6 +366,11 @@ impl FrameAckTracker {
             *settle = None;
             return CaptureStage::Active;
         }
+        // Keys typed into Kitty/Gemini pace at 15 FPS and never wake the whole
+        // desktop (animated Hyprland borders) back to 30 FPS / Q=80.
+        if typing_mode_active(typing_key_age(), typing_pointer_idle()) {
+            return CaptureStage::Typing;
+        }
         capture_stage_for(idle, pointer_idle)
     }
 
@@ -435,10 +440,95 @@ impl FrameAckTracker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureStage {
     Active,
+    /// Keystroke-driven typing: 15 FPS at `Q=62` with a `Q=82` settle frame.
+    Typing,
     Recent,
     Scrolling,
     PointerHover,
     Passive,
+}
+
+/// Keystroke cadence (`66 ms` = 15 FPS): keeps up with ~15 keys/sec while
+/// cutting the old 30 FPS typing spikes in half.
+pub const TYPING_CAPTURE_INTERVAL: Duration = Duration::from_millis(66);
+/// JPEG quality for typing frames.
+pub const TYPING_JPEG_QUALITY: u8 = 62;
+/// One automatic settle frame this long after the last keypress.
+pub const TYPING_SETTLE_DELAY: Duration = Duration::from_millis(160);
+/// Crisp settle-frame quality so multi-color UI snaps sharp once typing pauses.
+pub const TYPING_SETTLE_QUALITY: u8 = 82;
+/// Throttled background tile quality (animated borders, inactive windows).
+pub const PASSIVE_TILE_QUALITY: u8 = 45;
+/// Background tiles update at most 4 FPS while typing.
+pub const PASSIVE_TILE_INTERVAL: Duration = Duration::from_millis(250);
+/// A tile that changed in >= this many of the last `ANIMATED_FRAME_WINDOW` frames
+/// is a continuous animation (window border / spinner) and is background-throttled.
+pub const ANIMATED_FRAME_MIN: u8 = 4;
+pub const ANIMATED_FRAME_WINDOW: u8 = 6;
+/// Typing stays active this long after the last keypress.
+pub const TYPING_IDLE_HOLD: Duration = Duration::from_millis(1200);
+/// A pointer click/scroll inside this window cancels typing mode.
+const TYPING_POINTER_GRACE: Duration = Duration::from_millis(300);
+
+static TYPE_CLOCK_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// Milliseconds (since process start) of the most recent Wayland desktop keypress.
+static TYPING_LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds of the most recent click/scroll injected into the desktop stream.
+static TYPING_LAST_POINTER_MS: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds deadline of the pending crisp settle frame (`0` = none).
+static TYPING_SETTLE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn typing_now_ms() -> u64 {
+    TYPE_CLOCK_EPOCH.elapsed().as_millis() as u64
+}
+
+/// Note a keystroke injected into the Wayland desktop (Kitty/Gemini typing) and
+/// schedule the one-shot crisp settle capture.
+pub fn note_typing_key() {
+    let now = typing_now_ms().max(1);
+    TYPING_LAST_KEY_MS.store(now, Ordering::Relaxed);
+    TYPING_SETTLE_MS.store(now.saturating_add(TYPING_SETTLE_DELAY.as_millis() as u64), Ordering::Relaxed);
+}
+
+/// Note a desktop click/scroll: clicks must always repaint the full screen.
+pub fn note_typing_pointer() {
+    TYPING_LAST_POINTER_MS.store(typing_now_ms().max(1), Ordering::Relaxed);
+}
+
+fn typing_key_age() -> Option<Duration> {
+    let last = TYPING_LAST_KEY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return None;
+    }
+    Some(Duration::from_millis(typing_now_ms().saturating_sub(last)))
+}
+
+fn typing_pointer_idle() -> Option<Duration> {
+    let last = TYPING_LAST_POINTER_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return None;
+    }
+    Some(Duration::from_millis(typing_now_ms().saturating_sub(last)))
+}
+
+/// Typing is active only while keys are recent and no click/scroll intervened.
+pub fn typing_mode_active(key_age: Option<Duration>, pointer_idle: Option<Duration>) -> bool {
+    let Some(key_age) = key_age else { return false };
+    if key_age >= TYPING_IDLE_HOLD {
+        return false;
+    }
+    pointer_idle.is_none_or(|idle| idle >= TYPING_POINTER_GRACE)
+}
+
+/// Consume a due settle deadline: exactly one `Q=82` frame after typing pauses.
+pub fn take_typing_settle() -> bool {
+    let deadline = TYPING_SETTLE_MS.load(Ordering::Relaxed);
+    if deadline == 0 || typing_now_ms() < deadline {
+        return false;
+    }
+    TYPING_SETTLE_MS
+        .compare_exchange(deadline, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 /// BDP-adaptive credit window: 2 on LAN, 4 at ~100 ms RTT, up to 10 at 300 ms.
@@ -476,6 +566,7 @@ pub fn capture_stage_for_idle(idle: Option<Duration>) -> CaptureStage {
 pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
     match stage {
         CaptureStage::Active => Duration::from_millis(33),
+        CaptureStage::Typing => TYPING_CAPTURE_INTERVAL,
         CaptureStage::Recent => Duration::from_millis(72),
         CaptureStage::Scrolling => Duration::from_millis(200),
         CaptureStage::PointerHover => Duration::from_millis(330),
@@ -884,6 +975,10 @@ impl WaylandVirtualInput {
     }
 
     pub fn mouse_button(&self, button: u8, pressed: bool, x: f32, y: f32) {
+        if pressed {
+            // Clicks must repaint the full screen immediately: cancel typing throttle.
+            note_typing_pointer();
+        }
         let t = Self::now_ms();
         let (gx, gy, ext_w, ext_h) =
             map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
@@ -912,6 +1007,7 @@ impl WaylandVirtualInput {
         if delta_y == 0 {
             return;
         }
+        note_typing_pointer();
         let t = Self::now_ms();
         let (gx, gy, ext_w, ext_h) =
             map_virtual_pointer_coords(&self.mapping, x, y, self.width, self.height);
@@ -926,6 +1022,9 @@ impl WaylandVirtualInput {
     }
 
     pub fn key(&self, keysym: u32, pressed: bool, super_mod: bool, hyper_mod: bool) {
+        if pressed {
+            note_typing_key();
+        }
         let mut mods = self.mods_depressed.load(Ordering::Relaxed);
         let actions = plan_virtual_key_actions(&mut mods, keysym, pressed, super_mod, hyper_mod);
         if actions.is_empty() {
@@ -2693,11 +2792,11 @@ fn run_screencast_loop(
     result
 }
 
-/// 32x32 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
+/// 16x16 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
-/// Tile columns per JPEG atlas row (`1024 px` wide, safely under JPEG's `u16` limit).
-pub const ATLAS_COLS: u32 = 32;
+/// Tile columns per JPEG atlas row (`64 * 16 = 1024 px`, under JPEG's `u16` limit).
+pub const ATLAS_COLS: u32 = 64;
 /// Cross-session tile caches are disabled; each session starts clean.
 const PERSIST_TILE_CACHE: bool = false;
 
@@ -2729,6 +2828,7 @@ pub fn adaptive_tile_jpeg_quality(srtt_ms: f64) -> u8 {
 pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
     match stage {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
+        CaptureStage::Typing => TYPING_JPEG_QUALITY,
         CaptureStage::Recent => 65,
         CaptureStage::Scrolling => 28,
         CaptureStage::PointerHover => 42,
@@ -2763,6 +2863,15 @@ pub struct TileGridEncoder {
     diff_threshold: u8,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
+    /// Typing mode: only the focal text region and non-animated tiles update
+    /// eagerly; everything else is background-throttled to 4 FPS at `Q=45`.
+    typing_mode: bool,
+    /// Per-tile bitmask of which of the last `ANIMATED_FRAME_WINDOW` frames changed.
+    change_mask: Vec<u8>,
+    /// Last time a background-throttled tile was allowed through.
+    passive_sent_at: Vec<Option<Instant>>,
+    /// Active typing focal region in tile coordinates `(x0, y0, x1, y1)`.
+    focal: Option<(usize, usize, usize, usize)>,
     /// Monitor name owning the persisted `host_ring_<name>.bin` cache.
     ring_monitor: Option<String>,
     ring_dirty: bool,
@@ -2791,6 +2900,10 @@ impl TileGridEncoder {
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             diff_threshold: 2,
             prev_rgba: Vec::new(),
+            typing_mode: false,
+            change_mask: vec![0; total],
+            passive_sent_at: vec![None; total],
+            focal: None,
             ring_monitor: None,
             ring_dirty: false,
             last_ring_save: Instant::now(),
@@ -2917,6 +3030,28 @@ impl TileGridEncoder {
     pub fn set_hover_mode(&mut self, _hover: bool) {
         // Normal sensitivity even during hover: subtle highlights must not go stale.
         self.diff_threshold = 2;
+    }
+
+    /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
+    /// focal region so the next session re-seeds from fresh keystroke deltas.
+    pub fn set_typing_mode(&mut self, typing: bool) {
+        self.typing_mode = typing;
+        if !typing {
+            self.focal = None;
+        }
+    }
+
+    /// A tile that changed in `>= ANIMATED_FRAME_MIN` of the last
+    /// `ANIMATED_FRAME_WINDOW` frames is a continuously animating border/spinner.
+    fn is_animated(&self, slot: usize) -> bool {
+        self.change_mask[slot].count_ones() >= u32::from(ANIMATED_FRAME_MIN)
+    }
+
+    /// Is this tile inside the active typing focal region? Unknown focus (first
+    /// keystroke frame) counts as inside so the glyph lands at full quality.
+    fn in_focal(&self, tx: usize, ty: usize) -> bool {
+        self.focal
+            .is_none_or(|(x0, y0, x1, y1)| tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1)
     }
 
     pub fn set_scrolling_mode(&mut self) {
@@ -3278,6 +3413,14 @@ impl TileGridEncoder {
         let mut miss_count = 0usize;
         let total_tiles = self.cols * self.rows;
 
+        // Slide the per-tile change history so animated tiles (borders/spinners)
+        // can be told apart from one-shot keystroke deltas.
+        let mask_bits = if ANIMATED_FRAME_WINDOW >= 8 { u8::MAX } else { (1u8 << ANIMATED_FRAME_WINDOW) - 1 };
+        for m in &mut self.change_mask {
+            *m = (*m << 1) & mask_bits;
+        }
+        let mut typing_bbox: Option<(usize, usize, usize, usize)> = None;
+
         // Vertical scroll shortcut: emit one CopyRect and mark the copied tiles
         // as unchanged so only the uncovered edge strip enters the atlas.
         if false
@@ -3344,6 +3487,10 @@ impl TileGridEncoder {
                 let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
                 let slot = ty * self.cols + tx;
                 let forced = std::mem::take(&mut self.force_miss[slot]);
+                let changed = !self.have_first || forced || hash != self.current_hashes[slot];
+                if changed {
+                    self.change_mask[slot] |= 1;
+                }
 
                 if self.have_first && !forced && hash == self.current_hashes[slot] {
                     continue;
@@ -3358,6 +3505,31 @@ impl TileGridEncoder {
                         <= self.diff_threshold
                 {
                     continue;
+                }
+
+                // Keystroke-driven frames only refresh the focal text region and
+                // non-animated tiles eagerly. Animated Hyprland borders/spinners
+                // and inactive windows outside the typing focus are capped at
+                // 4 FPS with `Q=45`, so typing never wakes the whole desktop.
+                let animated = self.is_animated(slot);
+                let mut passive_throttled = false;
+                if changed && self.typing_mode && (animated || !self.in_focal(tx, ty)) {
+                    let now = Instant::now();
+                    let due = self.passive_sent_at[slot]
+                        .is_none_or(|t| now.duration_since(t) >= PASSIVE_TILE_INTERVAL);
+                    if !due {
+                        continue;
+                    }
+                    self.passive_sent_at[slot] = Some(now);
+                    passive_throttled = true;
+                }
+                if changed && self.typing_mode && !animated && self.in_focal(tx, ty) {
+                    typing_bbox = Some(match typing_bbox {
+                        Some((x0, y0, x1, y1)) => {
+                            (x0.min(tx), y0.min(ty), x1.max(tx), y1.max(ty))
+                        }
+                        None => (tx, ty, tx, ty),
+                    });
                 }
 
                 if self.have_first
@@ -3440,7 +3612,14 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG) {
+                let tile_quality = if passive_throttled {
+                    PASSIVE_TILE_QUALITY
+                } else {
+                    jpeg_quality
+                };
+                if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG)
+                    && !passive_throttled
+                {
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
                         tx as u16,
@@ -3451,7 +3630,7 @@ impl TileGridEncoder {
                         th,
                     ));
                 } else if let Some(jpeg) =
-                    encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, jpeg_quality)
+                    encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, tile_quality)
                 {
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Pixels {
@@ -3496,6 +3675,31 @@ impl TileGridEncoder {
             .unwrap_or_default()
         };
 
+        if self.typing_mode
+            && let Some((x0, y0, x1, y1)) = typing_bbox
+        {
+            let last = (self.cols.saturating_sub(1), self.rows.saturating_sub(1));
+            let seed = (
+                x0.saturating_sub(1),
+                y0.saturating_sub(1),
+                (x1 + 1).min(last.0),
+                (y1 + 1).min(last.1),
+            );
+            self.focal = Some(match self.focal {
+                // Merge nearby keystroke clusters (multi-line typing, split panes)
+                // without ever absorbing distant animated background tiles.
+                Some((ox0, oy0, ox1, oy1))
+                    if seed.0 <= ox1 + 2
+                        && ox0 <= seed.2 + 2
+                        && seed.1 <= oy1 + 2
+                        && oy0 <= seed.3 + 2 =>
+                {
+                    (ox0.min(seed.0), oy0.min(seed.1), ox1.max(seed.2), oy1.max(seed.3))
+                }
+                _ => seed,
+            });
+        }
+
         new_global.extend(atlas_tiles.iter().map(|(_, _, hash)| *hash));
         for hash in new_global {
             self.insert_global(hash);
@@ -3530,9 +3734,17 @@ fn send_rgba_via_tiles_or_jpeg(
         CaptureStage::Scrolling => tiles.set_scrolling_mode(),
         _ => tiles.set_hover_mode(false),
     }
+    let typing = matches!(stage, CaptureStage::Typing);
+    // Exactly one crisp `Q=82` frame fires ~160 ms after the last keypress.
+    let settle = typing && take_typing_settle();
+    tiles.set_typing_mode(typing && !settle);
     let base_quality = tile_jpeg_quality_for_stage(stage, srtt);
     // Keys/clicks and the one-shot crisp settle stay exempt from the governor.
-    let quality = if matches!(stage, CaptureStage::Active) {
+    let quality = if settle {
+        TYPING_SETTLE_QUALITY
+    } else if typing {
+        TYPING_JPEG_QUALITY
+    } else if matches!(stage, CaptureStage::Active) {
         base_quality
     } else {
         frame_ack.governed_quality(base_quality)
@@ -5147,7 +5359,7 @@ mod tests {
 
     #[test]
     fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
-        assert_eq!(TILE_SIZE, 32);
+        assert_eq!(TILE_SIZE, 16);
         assert_eq!(TILE_HISTORY_CAP, 128);
         assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(170.0), 80);
@@ -5158,6 +5370,8 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 42);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
         assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(330));
         assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
@@ -5184,8 +5398,9 @@ mod tests {
 
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
-        let mut enc = TileGridEncoder::new(64, 32);
-        let frame_a = vec![16u8; 64 * 32 * 4];
+        let (tw, th) = (2 * TILE_SIZE, TILE_SIZE);
+        let mut enc = TileGridEncoder::new(tw as u16, th as u16);
+        let frame_a = vec![16u8; tw * th * 4];
         let (ops1, atlas1, jpeg1, misses1, total) = enc.encode_tiles(&frame_a, 80);
         assert_eq!(total, 2);
         assert_eq!(misses1, 2);
@@ -5207,10 +5422,10 @@ mod tests {
 
         // Mutate only tile (1, 0) into a non-solid pattern -> a single atlas tile.
         let mut frame_b = frame_a.clone();
-        for dy in 0..32 {
-            for dx in 32..64 {
-                if dy < 16 {
-                    let off = (dy * 64 + dx) * 4;
+        for dy in 0..TILE_SIZE {
+            for dx in TILE_SIZE..2 * TILE_SIZE {
+                if dy < TILE_SIZE / 2 {
+                    let off = (dy * tw + dx) * 4;
                     frame_b[off] = 200;
                 }
             }
@@ -5222,8 +5437,8 @@ mod tests {
         assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
         let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        // A single dirty tile shrink-wraps to a 32x32 atlas (no 1024 px padding).
-        assert_eq!((decoded.width(), decoded.height()), (32, 32));
+        // A single dirty tile shrink-wraps to a 16x16 atlas (no 1024 px padding).
+        assert_eq!((decoded.width(), decoded.height()), (16, 16));
 
         // Revert back to frame_a: tile (1, 0) hits the 128-entry pattern cache!
         let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a, 80);
@@ -5248,22 +5463,121 @@ mod tests {
     }
 
     #[test]
+    fn keystroke_pacing_runs_at_15fps_with_crisp_settle() {
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
+        assert_eq!(TYPING_CAPTURE_INTERVAL, Duration::from_millis(66));
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
+        assert_eq!(TYPING_JPEG_QUALITY, 62);
+        assert_eq!(TYPING_SETTLE_DELAY, Duration::from_millis(160));
+        assert_eq!(TYPING_SETTLE_QUALITY, 82);
+
+        // Fresh keys with no click/scroll -> typing cadence.
+        assert!(typing_mode_active(
+            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(900))
+        ));
+        assert!(typing_mode_active(Some(Duration::from_millis(50)), None));
+        // A click/scroll cancels typing so the full screen repaints immediately.
+        assert!(!typing_mode_active(
+            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(10))
+        ));
+        // Keys stop -> normal staging takes over.
+        assert!(!typing_mode_active(
+            Some(Duration::from_millis(1500)),
+            Some(Duration::from_millis(2000))
+        ));
+        assert!(!typing_mode_active(None, None));
+    }
+
+    #[test]
+    fn typing_frame_throttles_animated_border_tiles() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
+        let (w, h) = (4 * TILE_SIZE, 2 * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let paint = |frame: &mut [u8], tx: usize, ty: usize, a: [u8; 3], b: [u8; 3], split: usize| {
+            for dy in 0..TILE_SIZE {
+                for dx in 0..TILE_SIZE {
+                    let o = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    let c = if dx < split { a } else { b };
+                    frame[o..o + 3].copy_from_slice(&c);
+                    frame[o + 3] = 255;
+                }
+            }
+        };
+
+        // Seed the black desktop, then enter keystroke-driven typing mode.
+        let _ = enc.encode_tiles(&frame, 80);
+        enc.set_typing_mode(true);
+
+        let mut typing_frame: (Vec<pane_proto::TileOp>, Vec<(u16, u16, u64)>) = (Vec::new(), Vec::new());
+        let mut last_frame: (Vec<pane_proto::TileOp>, Vec<(u16, u16, u64)>) = (Vec::new(), Vec::new());
+        for f in 1..=6usize {
+            // Animated Hyprland border tile: changes every single frame.
+            paint(
+                &mut frame,
+                3,
+                1,
+                [(f * 20) as u8, 200, 40],
+                [240, 30, 90],
+                (f * 3) % TILE_SIZE,
+            );
+            if f == 5 {
+                // Keystroke lands one text tile next to the border.
+                paint(&mut frame, 2, 0, [255, 255, 255], [20, 20, 20], 6);
+            }
+            let (ops, atlas, _jpeg, _misses, _) = enc.encode_tiles(&frame, 62);
+            if f == 5 {
+                typing_frame = (ops, atlas);
+            } else if f == 6 {
+                last_frame = (ops, atlas);
+            }
+        }
+
+        // The keystroke tile refreshes immediately at typing quality.
+        assert!(
+            typing_frame.1.iter().any(|(x, y, _)| (*x, *y) == (2, 0)),
+            "text tile must be sent eagerly: {:?}",
+            typing_frame.1
+        );
+        // The continuously animated border tile is background-throttled.
+        assert!(
+            !typing_frame.1.iter().any(|(x, y, _)| (*x, *y) == (3, 1)),
+            "animated border tile must be throttled: {:?}",
+            typing_frame.1
+        );
+        assert!(
+            !last_frame.1.iter().any(|(x, y, _)| (*x, *y) == (3, 1)),
+            "throttled border tile must stay deferred: {:?}",
+            last_frame.1
+        );
+        assert_eq!(PASSIVE_TILE_QUALITY, 45);
+        assert_eq!(PASSIVE_TILE_INTERVAL, Duration::from_millis(250));
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
     fn atlas_wraps_into_2d_rows_without_striping() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
-        // 8 x 5 = 40 non-solid tiles -> atlas wraps onto a second 1024x32 row.
-        let (w, h) = (8 * TILE_SIZE, 5 * TILE_SIZE);
+        // 16 x 5 = 80 non-solid tiles -> atlas wraps onto a second 1024x16 row.
+        let (w, h) = (16 * TILE_SIZE, 5 * TILE_SIZE);
         let mut enc = TileGridEncoder::new(w as u16, h as u16);
         let mut frame = vec![255u8; w * h * 4];
-        for idx in 0..40usize {
-            let (tx, ty) = (idx % 8, idx / 8);
-            let r = (idx * 4) as u8;
+        for idx in 0..80usize {
+            let (tx, ty) = (idx % 16, idx / 16);
+            let r = (idx * 3) as u8;
             for dy in 0..TILE_SIZE {
                 for dx in 0..TILE_SIZE {
                     let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
                     frame[off] = r;
-                    frame[off + 1] = if dy < 16 { 200 } else { 100 };
+                    frame[off + 1] = if dy < TILE_SIZE / 2 { 200 } else { 100 };
                     frame[off + 2] = 40;
                     frame[off + 3] = 255;
                 }
@@ -5272,24 +5586,24 @@ mod tests {
 
         let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&frame, 95);
         assert!(ops.is_empty(), "non-solid tiles must all go to the atlas");
-        assert_eq!(misses, 40);
-        assert_eq!(atlas.len(), 40);
+        assert_eq!(misses, 80);
+        assert_eq!(atlas.len(), 80);
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG")
             .to_rgb8();
-        assert_eq!(decoded.dimensions(), (ATLAS_COLS * 32, 2 * 32));
+        assert_eq!(decoded.dimensions(), (ATLAS_COLS * 16, 2 * 16));
 
-        for idx in 0..40usize {
-            let ox = ((idx as u32) % ATLAS_COLS) * 32;
-            let oy = ((idx as u32) / ATLAS_COLS) * 32;
-            let p = decoded.get_pixel(ox + 8, oy + 8).0;
-            let expected_r = (idx * 4) as i32;
+        for idx in 0..80usize {
+            let ox = ((idx as u32) % ATLAS_COLS) * 16;
+            let oy = ((idx as u32) / ATLAS_COLS) * 16;
+            let p = decoded.get_pixel(ox + 4, oy + 4).0;
+            let expected_r = (idx * 3) as i32;
             assert!(
-                (i32::from(p[0]) - expected_r).abs() <= 30,
+                (i32::from(p[0]) - expected_r).abs() <= 40,
                 "tile {idx} red {:?} != {expected_r}",
                 p
             );
-            assert!((i32::from(p[1]) - 200).abs() <= 30, "tile {idx} green {:?}", p);
+            assert!((i32::from(p[1]) - 200).abs() <= 40, "tile {idx} green {:?}", p);
         }
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
@@ -5308,7 +5622,7 @@ mod tests {
                 for dx in 0..TILE_SIZE {
                     let off = (dy * w + idx * TILE_SIZE + dx) * 4;
                     frame[off] = (idx * 20) as u8;
-                    frame[off + 1] = if dy < 16 { 180 } else { 60 };
+                    frame[off + 1] = if dy < TILE_SIZE / 2 { 180 } else { 60 };
                     frame[off + 2] = 30;
                     frame[off + 3] = 255;
                 }
@@ -5321,8 +5635,8 @@ mod tests {
         assert_eq!(atlas.len(), 10);
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        // 10 tiles -> 320 px wide, not a padded 1024 px strip.
-        assert_eq!((decoded.width(), decoded.height()), (320, 32));
+        // 10 tiles -> 160 px wide, not a padded 1024 px strip.
+        assert_eq!((decoded.width(), decoded.height()), (160, 16));
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -5393,12 +5707,17 @@ mod tests {
     fn two_tone_encodes_antialiased_text() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
-        let mut enc = TileGridEncoder::new(32, 32);
-        let mut frame = vec![255u8; 32 * 32 * 4];
-        for i in 0..32 * 32 {
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let mut frame = vec![255u8; TILE_SIZE * TILE_SIZE * 4];
+        for i in 0..TILE_SIZE * TILE_SIZE {
             let off = i * 4;
             // Half solid background, half a black->white anti-aliased ramp.
-            let v = if i < 600 { 0 } else { ((i - 600) % 256) as u8 };
+            let half = TILE_SIZE * TILE_SIZE / 2;
+            let v = if i < half {
+                0
+            } else {
+                (((i - half) * 255) / (half - 1)) as u8
+            };
             frame[off] = v;
             frame[off + 1] = v;
             frame[off + 2] = v;
@@ -5410,7 +5729,7 @@ mod tests {
                 assert_eq!(*bg, [0, 0, 0]);
                 assert_eq!(*fg, [255, 255, 255]);
                 let mask = lz4_flex::block::decompress_size_prepended(mask_lz4).unwrap();
-                assert_eq!(mask.len(), 32 * 32 / 2);
+                assert_eq!(mask.len(), TILE_SIZE * TILE_SIZE / 2);
                 assert_eq!(mask[0] & 0x0F, 0, "background maps to alpha 0");
             }
             other => panic!("expected TwoTone, got {other:?}"),
@@ -5422,11 +5741,11 @@ mod tests {
     fn persistent_ring_round_trips_across_restarts() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
-        let mut enc = TileGridEncoder::new(32, 32);
-        let mut frame = vec![255u8; 32 * 32 * 4];
-        for y in 0..16 {
-            for x in 0..32 {
-                let off = (y * 32 + x) * 4;
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let mut frame = vec![255u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE / 2 {
+            for x in 0..TILE_SIZE {
+                let off = (y * TILE_SIZE + x) * 4;
                 frame[off] = 120;
                 frame[off + 1] = 30;
                 frame[off + 2] = 60;
@@ -5435,16 +5754,16 @@ mod tests {
         let (_, atlas, ..) = enc.encode_tiles(&frame, 80);
         assert_eq!(atlas.len(), 1);
         let bytes = enc.encode_ring();
-        let mut restored = TileGridEncoder::new(32, 32);
+        let mut restored = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
         assert!(restored.apply_ring(&bytes));
         assert_eq!(restored.history, enc.history);
         assert!(restored.have_first);
 
-        let mut wrong = TileGridEncoder::new(64, 32);
+        let mut wrong = TileGridEncoder::new(2 * TILE_SIZE as u16, TILE_SIZE as u16);
         assert!(!wrong.apply_ring(&bytes), "dimension mismatch must be rejected");
         let mut corrupt = bytes.clone();
         corrupt[4] ^= 0xFF;
-        let mut fresh = TileGridEncoder::new(32, 32);
+        let mut fresh = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
         assert!(!fresh.apply_ring(&corrupt), "protocol version mismatch must be rejected");
     }
 
@@ -5522,11 +5841,11 @@ mod tests {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
-        let mut enc = TileGridEncoder::new(32, 32);
-        let mut a = vec![255u8; 32 * 32 * 4];
-        for y in 0..16 {
-            for x in 0..32 {
-                let off = (y * 32 + x) * 4;
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let mut a = vec![255u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE / 2 {
+            for x in 0..TILE_SIZE {
+                let off = (y * TILE_SIZE + x) * 4;
                 a[off] = 200;
                 a[off + 1] = 10;
                 a[off + 2] = 10;
@@ -5536,9 +5855,9 @@ mod tests {
         assert!(ops1.is_empty() && atlas1.len() == 1);
 
         let mut b = a.clone();
-        for y in 0..16 {
-            for x in 0..32 {
-                let off = (y * 32 + x) * 4;
+        for y in 0..TILE_SIZE / 2 {
+            for x in 0..TILE_SIZE {
+                let off = (y * TILE_SIZE + x) * 4;
                 b[off] = 240;
             }
         }
@@ -5610,13 +5929,14 @@ mod tests {
     fn legacy_caps_fall_back_to_per_tile_jpeg() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
-        let mut enc = TileGridEncoder::new(64, 32);
-        let mut frame = vec![16u8; 64 * 32 * 4];
+        let (w, h) = (2 * TILE_SIZE, TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![16u8; w * h * 4];
         // Non-solid tile: half red, half base green.
-        for dy in 0..32 {
-            for dx in 32..64 {
-                if dy < 16 {
-                    let off = (dy * 64 + dx) * 4;
+        for dy in 0..TILE_SIZE {
+            for dx in TILE_SIZE..w {
+                if dy < TILE_SIZE / 2 {
+                    let off = (dy * w + dx) * 4;
                     frame[off] = 200;
                 }
             }

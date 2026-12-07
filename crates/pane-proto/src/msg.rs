@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::diff::DirtyRow;
 
-/// Bumped whenever the wire format changes.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Bumped whenever the wire format changes (`3`: tile grid is now `16x16`).
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Capability bitmask negotiated during the `Hello` handshake.
 pub type Caps = u64;
@@ -202,11 +202,12 @@ pub enum HostMsg {
     GuiWindowDamage { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, rgba_lz4: Vec<u8> },
     /// JPEG-encoded pixel patch (or full frame) for a streamed desktop / GUI window.
     GuiFrameJpeg { win_id: u32, frame_id: u64, x: u16, y: u16, width: u16, height: u16, jpeg: Vec<u8> },
-    /// Batched 32x32 dirty-tile update for Live Desktop.
+    /// Batched 16x16 dirty-tile update for Live Desktop.
     ///
     /// New dirty tiles that are not solid colors are packed left-to-right into a
-    /// single `(atlas_tiles.len() * 32) x 32` JPEG strip (`atlas_jpeg`), avoiding
-    /// per-tile JPEG header overhead.
+    /// single 2D `JPEG` atlas (`atlas_jpeg`), avoiding per-tile JPEG header
+    /// overhead. Text glyphs and cursors fit one tile and travel as
+    /// `TileOp::TwoTone` instead.
     GuiTileFrame {
         frame_id: u64,
         screen_w: u32,
@@ -214,7 +215,7 @@ pub enum HostMsg {
         ops: Vec<TileOp>,
         /// `(tile_x, tile_y, hash)` for each new dirty tile in strip order.
         atlas_tiles: Vec<(u16, u16, u64)>,
-        /// Single JPEG encoding of all `atlas_tiles` as an `(N * 32) x 32` RGB strip.
+        /// Single JPEG encoding of all `atlas_tiles`, wrapped into a 2D atlas grid.
         /// Empty when `atlas_tiles` is empty.
         atlas_jpeg: Vec<u8>,
     },
@@ -246,8 +247,12 @@ pub enum RemoteCursorShape {
     Hidden,
 }
 
-/// Spatial tile edge length (`32x32` pixels) for [`HostMsg::GuiTileFrame`].
-pub const TILE_SIZE: usize = 32;
+/// Spatial tile edge length (`16x16` pixels) for [`HostMsg::GuiTileFrame`].
+///
+/// `16x16 = 256 px` keeps a single glyph or terminal cursor inside one tile, so
+/// `TileOp::TwoTone` (4-bit nibble mask + LZ4) covers keystroke deltas without
+/// paying a per-tile JPEG header.
+pub const TILE_SIZE: usize = 16;
 /// Per-tile temporal pattern ring capacity (`128` entries = >4s at 30 FPS).
 pub const TILE_CACHE_CAP: usize = 128;
 
@@ -259,7 +264,7 @@ const TILE_OP_COPY_RECT: u8 = 4;
 const TILE_OP_TWO_TONE: u8 = 5;
 const TILE_OP_CACHED_GLOBAL: u8 = 6;
 
-/// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
+/// One 16x16 tile update inside [`HostMsg::GuiTileFrame`].
 ///
 /// Wire format per item: `[u8 tag][u16_le payload_len][payload]`. Unknown future
 /// tags are surfaced as [`TileOp::Unknown`] after consuming their payload, so
@@ -272,7 +277,7 @@ pub enum TileOp {
     CachedSlot { tile_idx: u16, slot: u8 },
     /// Uniform-color tile (all pixels within `±2` of `rgb` per channel).
     Solid { tile_x: u16, tile_y: u16, hash: u64, rgb: [u8; 3] },
-    /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
+    /// New JPEG-compressed RGB tile pixels (`<= 16x16`).
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
     /// Vertical scroll blit: copy an already-rendered region on the client.
     CopyRect { src_x: u16, src_y: u16, dst_x: u16, dst_y: u16, w: u16, h: u16 },
@@ -558,6 +563,16 @@ mod tests {
             let wire = postcard::to_allocvec(&msg).unwrap();
             assert_eq!(postcard::from_bytes::<HostMsg>(&wire).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn tile_grid_is_16px_so_glyphs_fit_one_two_tone_tile() {
+        assert_eq!(TILE_SIZE, 16);
+        // 256 px -> 128 nibbles -> 64 packed mask bytes before LZ4.
+        assert_eq!(TILE_SIZE * TILE_SIZE, 256);
+        assert_eq!(TILE_SIZE * TILE_SIZE / 2, 128);
+        // 64 atlas columns of 16 px stay at 1024 px, under JPEG's u16 row limit.
+        assert_eq!(64 * TILE_SIZE, 1024);
     }
 
     #[test]
