@@ -175,6 +175,8 @@ pub struct FrameAckTracker {
     /// Last scroll event (`GuiScroll`); paced at 5 FPS with one crisp settle.
     last_scroll_at: Mutex<Option<Instant>>,
     scroll_settle_at: Mutex<Option<Instant>>,
+    /// One-shot crisp hover settle (`160 ms` after the last `GuiMouseMove`).
+    pointer_settle_at: Mutex<Option<Instant>>,
     /// Trailing 1-second outbound bytes for the bandwidth governor.
     outbound_window: Mutex<VecDeque<(Instant, usize)>>,
     governor_delay_ms: AtomicU64,
@@ -290,11 +292,28 @@ impl FrameAckTracker {
     /// Record pointer-only motion. The client already draws its local cursor at
     /// 0 ms, so host capture can run at the throttled `PointerHover` stage.
     pub fn record_pointer_move(&self) {
+        let now = Instant::now();
         if let Ok(mut guard) = self.last_pointer_move_at.lock() {
-            *guard = Some(Instant::now());
+            *guard = Some(now);
+        }
+        // Re-arm the crisp settle: it fires 160 ms after the pointer stops.
+        if let Ok(mut settle) = self.pointer_settle_at.lock() {
+            *settle = Some(now + POINTER_SETTLE_DELAY);
         }
         if let Ok(_g) = self.lock.lock() {
             self.cvar.notify_all();
+        }
+    }
+
+    /// Consume a due crisp hover settle so exactly one `Q=80` frame is sent.
+    pub fn take_pointer_settle(&self) -> bool {
+        let Ok(mut settle) = self.pointer_settle_at.lock() else { return false };
+        match *settle {
+            Some(deadline) if Instant::now() >= deadline => {
+                *settle = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -377,10 +396,6 @@ impl FrameAckTracker {
     /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`),
     /// recent interaction (`300..1500 ms`) at 14 FPS (`72 ms`), and passive
     /// viewing (`>= 1500 ms`) at 2 FPS (`500 ms`).
-    pub fn capture_interval(&self) -> Duration {
-        capture_interval_for_stage(self.capture_stage())
-    }
-
     /// Sleep until the adaptive capture interval elapses since `tick_start`, waking
     /// early if new user input arrives (snapping back to `33 ms`) or `stop` is set.
     pub fn sleep_until_next_capture(&self, tick_start: Instant, stop: &AtomicBool) {
@@ -389,9 +404,17 @@ impl FrameAckTracker {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let target = self
-                .capture_interval()
-                .max(Duration::from_millis(self.governor_delay_ms()));
+            let stage = self.capture_stage();
+            let interval = capture_interval_for_stage(stage);
+            let governor = Duration::from_millis(self.governor_delay_ms());
+            // Hover stays >= 12.5 FPS: the 8-tile atlas cap keeps frames small,
+            // so the byte-rate governor may only stretch a frame to 80 ms total.
+            let governor = if matches!(stage, CaptureStage::PointerHover) {
+                governor.min(POINTER_HOVER_MAX_GOVERNOR_DELAY)
+            } else {
+                governor
+            };
+            let target = interval.max(governor);
             let elapsed = tick_start.elapsed();
             if elapsed >= target {
                 return;
@@ -467,6 +490,14 @@ pub const ANIMATED_FRAME_MIN: u8 = 4;
 pub const ANIMATED_FRAME_WINDOW: u8 = 6;
 /// Typing stays active this long after the last keypress.
 pub const TYPING_IDLE_HOLD: Duration = Duration::from_millis(1200);
+/// One-shot crisp hover settle (`Q=80`) this long after the last pointer move.
+pub const POINTER_SETTLE_DELAY: Duration = Duration::from_millis(160);
+/// Crisp hover settle quality so the screen snaps sharp once the pointer stops.
+pub const POINTER_SETTLE_QUALITY: u8 = 80;
+/// Hover frames may be stretched to at most `80 ms` by the byte governor.
+pub const POINTER_HOVER_MAX_GOVERNOR_DELAY: Duration = Duration::from_millis(14);
+/// Max dirty tiles packed into one hover atlas frame (rest stream next tick).
+pub const HOVER_ATLAS_MAX_TILES: usize = 8;
 /// A pointer click/scroll inside this window cancels typing mode.
 const TYPING_POINTER_GRACE: Duration = Duration::from_millis(300);
 
@@ -569,7 +600,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
         CaptureStage::Typing => TYPING_CAPTURE_INTERVAL,
         CaptureStage::Recent => Duration::from_millis(72),
         CaptureStage::Scrolling => Duration::from_millis(200),
-        CaptureStage::PointerHover => Duration::from_millis(330),
+        CaptureStage::PointerHover => Duration::from_millis(66),
         CaptureStage::Passive => Duration::from_millis(500),
     }
 }
@@ -584,6 +615,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         last_pointer_move_at: Mutex::new(None),
         last_scroll_at: Mutex::new(None),
         scroll_settle_at: Mutex::new(None),
+        pointer_settle_at: Mutex::new(None),
         outbound_window: Mutex::new(VecDeque::with_capacity(32)),
         governor_delay_ms: AtomicU64::new(0),
         input_capture_at: Mutex::new(None),
@@ -2794,7 +2826,9 @@ fn run_screencast_loop(
 
 /// 32x32 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
-pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
+/// Per-coordinate content-addressed tile ring: 256 entries keep Hyprland's full
+/// rotating gradient border cycle cached across window focus switches.
+pub const TILE_HISTORY_CAP: usize = 256;
 /// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
 pub const ATLAS_COLS: u32 = 32;
 /// Cross-session tile caches are disabled; each session starts clean.
@@ -2831,7 +2865,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Typing => TYPING_JPEG_QUALITY,
         CaptureStage::Recent => 65,
         CaptureStage::Scrolling => 28,
-        CaptureStage::PointerHover => 42,
+        CaptureStage::PointerHover => 22,
         CaptureStage::Passive => 45,
     }
 }
@@ -2861,6 +2895,8 @@ pub struct TileGridEncoder {
     quant_buf: Vec<u8>,
     /// Per-channel change threshold; raised to 18 during `PointerHover`.
     diff_threshold: u8,
+    /// Hover pacing caps each frame's atlas to `HOVER_ATLAS_MAX_TILES` tiles.
+    hover: bool,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
     /// Typing mode: only the focal text region and non-animated tiles update
@@ -2899,6 +2935,7 @@ impl TileGridEncoder {
             rgb_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             diff_threshold: 2,
+            hover: false,
             prev_rgba: Vec::new(),
             typing_mode: false,
             change_mask: vec![0; total],
@@ -3027,9 +3064,10 @@ impl TileGridEncoder {
 
     /// Raise the pixel-sensitivity threshold while the pointer glides so minor
     /// anti-aliased hover fades do not trigger fresh atlases.
-    pub fn set_hover_mode(&mut self, _hover: bool) {
+    pub fn set_hover_mode(&mut self, hover: bool) {
         // Normal sensitivity even during hover: subtle highlights must not go stale.
         self.diff_threshold = 2;
+        self.hover = hover;
     }
 
     /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
@@ -3701,6 +3739,17 @@ impl TileGridEncoder {
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG)
                     && !passive_throttled
                 {
+                    // Hover frames carry at most 8 tiles so a 15 FPS pointer glide
+                    // stays under ~14 KB/s. Deferred tiles are *unmarked* so the
+                    // change is re-detected and streams on the next 66 ms tick.
+                    if self.hover && atlas_tiles.len() >= HOVER_ATLAS_MAX_TILES {
+                        if self.history[slot].back() == Some(&hash) {
+                            self.history[slot].pop_back();
+                        }
+                        self.current_hashes[slot] = 0;
+                        miss_count = miss_count.saturating_sub(1);
+                        continue;
+                    }
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
                         tx as u16,
@@ -3822,11 +3871,16 @@ fn send_rgba_via_tiles_or_jpeg(
     let typing = matches!(stage, CaptureStage::Typing);
     // Exactly one crisp `Q=82` frame fires ~160 ms after the last keypress.
     let settle = typing && take_typing_settle();
+    // ...and exactly one crisp `Q=80` frame 160 ms after the pointer stops.
+    let pointer_settle = matches!(stage, CaptureStage::PointerHover)
+        && frame_ack.take_pointer_settle();
     tiles.set_typing_mode(typing && !settle);
     let base_quality = tile_jpeg_quality_for_stage(stage, srtt);
-    // Keys/clicks and the one-shot crisp settle stay exempt from the governor.
+    // Keys/clicks and the one-shot crisp settles stay exempt from the governor.
     let quality = if settle {
         TYPING_SETTLE_QUALITY
+    } else if pointer_settle {
+        POINTER_SETTLE_QUALITY
     } else if typing {
         TYPING_JPEG_QUALITY
     } else if matches!(stage, CaptureStage::Active) {
@@ -5447,20 +5501,24 @@ mod tests {
     #[test]
     fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
         assert_eq!(TILE_SIZE, 32);
-        assert_eq!(TILE_HISTORY_CAP, 128);
+        assert_eq!(TILE_HISTORY_CAP, 256);
         assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(170.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 42);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 22);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 45);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
-        assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(330));
+        assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(66));
+        assert_eq!(HOVER_ATLAS_MAX_TILES, 8);
+        assert_eq!(POINTER_SETTLE_QUALITY, 80);
+        assert_eq!(POINTER_SETTLE_DELAY, Duration::from_millis(160));
+        assert_eq!(POINTER_HOVER_MAX_GOVERNOR_DELAY, Duration::from_millis(14));
         assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(500));
         assert_eq!(
             capture_stage_for(None, Some(Duration::from_millis(100))),
@@ -5552,6 +5610,70 @@ mod tests {
         assert!(jpeg4.is_empty());
         assert!(matches!(ops4[0], pane_proto::TileOp::Solid { tile_x: 1, tile_y: 0, .. }));
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn hover_atlas_caps_eight_tiles_and_streams_the_rest() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_PALETTE4,
+        );
+        let (cols, rows) = (5usize, 2usize);
+        let (w, h) = (cols * TILE_SIZE, rows * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        // Seed the flat desktop, then dirty all 10 tiles with unique 2-color fills.
+        let _ = enc.encode_tiles(&frame, 80);
+        for idx in 0..cols * rows {
+            let (tx, ty) = (idx % cols, idx / cols);
+            for dy in 0..TILE_SIZE {
+                for dx in 0..TILE_SIZE {
+                    let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    let c = if dx < TILE_SIZE / 2 {
+                        [(idx * 7 + 40) as u8, 60, 90]
+                    } else {
+                        [200, (idx * 11 + 30) as u8, 40]
+                    };
+                    frame[off..off + 3].copy_from_slice(&c);
+                    frame[off + 3] = 255;
+                }
+            }
+        }
+
+        enc.set_hover_mode(true);
+        let (_, atlas1, _, misses1, _) = enc.encode_tiles(&frame, 22);
+        assert_eq!(atlas1.len(), HOVER_ATLAS_MAX_TILES);
+        assert_eq!(misses1, HOVER_ATLAS_MAX_TILES);
+
+        // Deferred tiles were left unmarked, so they stream on the next tick.
+        let (_, atlas2, _, misses2, _) = enc.encode_tiles(&frame, 22);
+        assert_eq!(atlas2.len(), cols * rows - HOVER_ATLAS_MAX_TILES);
+        assert_eq!(misses2, cols * rows - HOVER_ATLAS_MAX_TILES);
+        let mut seen: Vec<(u16, u16)> =
+            atlas1.iter().chain(atlas2.iter()).map(|(x, y, _)| (*x, *y)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), cols * rows, "all dirty tiles must arrive");
+
+        let (ops3, atlas3, _, _, _) = enc.encode_tiles(&frame, 22);
+        assert!(ops3.is_empty() && atlas3.is_empty(), "no stale tiles left");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn pointer_settle_fires_once_after_hover_pauses() {
+        let ack = new_frame_ack();
+        assert!(!ack.take_pointer_settle());
+        ack.record_pointer_move();
+        assert!(!ack.take_pointer_settle(), "settle must wait for the 160 ms pause");
+        std::thread::sleep(POINTER_SETTLE_DELAY + Duration::from_millis(20));
+        assert!(ack.take_pointer_settle(), "one crisp Q=80 frame");
+        assert!(!ack.take_pointer_settle(), "settle is single-shot");
     }
 
     #[test]

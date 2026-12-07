@@ -18,10 +18,14 @@ use std::time::{Duration, Instant};
 
 use egui::{ CentralPanel, Color32, Event, Frame, Key, LayerId, Margin, Panel, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextWrapMode, Vec2, Window };
 use pane_proto::{
-    ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TILE_CACHE_CAP, TILE_SIZE, TileOp,
+    ClientMsg, HostMsg, MonitorInfo, PROTOCOL_VERSION, TILE_SIZE, TileOp,
     WAYLAND_DESKTOP_WIN_ID,
 };
 use pane_proto::msg::RemoteCursorShape;
+
+/// Per-coordinate content-addressed tile ring. Matches the host's 256-entry ring
+/// so full rotating gradient border cycles hit `CachedRefBatch` across focus switches.
+const TILE_CACHE_CAP: usize = 256;
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
@@ -3595,6 +3599,7 @@ impl PaneApp {
             img.paint_at(ui, image_rect);
         }
         // Immediate local cursor feedback so mouse movement feels zero-latency even at 300ms RTT.
+        // The icon is applied unconditionally on every frame the viewport is hovered.
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
             && image_rect.contains(pos)
         {
@@ -4314,6 +4319,14 @@ mod tests {
         }
         let ci = crop_atlas_tile(&small, 9, TILE_SIZE, TILE_SIZE).expect("small atlas cell");
         assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
+    }
+
+    #[test]
+    fn tile_cache_ring_holds_256_entries() {
+        assert_eq!(TILE_CACHE_CAP, 256);
+        // The ring must outlive a full rotating Hyprland border cycle so those
+        // frames hit `CachedRefBatch` instead of re-encoding JPEG atlases.
+        assert!(TILE_CACHE_CAP >= 256);
     }
 
     #[test]
