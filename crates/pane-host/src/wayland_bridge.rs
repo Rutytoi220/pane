@@ -286,6 +286,17 @@ impl FrameAckTracker {
             .unwrap_or(0)
     }
 
+    /// Hover/passive wire-byte ceiling: over `14 KB/s`, delay the next frame to
+    /// `((bytes * 1000) / 14_000).clamp(66, 300)` ms.
+    pub fn wire_governor_delay_ms(&self) -> u64 {
+        let total = self.outbound_bytes_1s();
+        if total > WIRE_BYTE_BUDGET {
+            ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 300)
+        } else {
+            0
+        }
+    }
+
     /// Arm the one-shot passive settle: called after a passive frame delivered
     /// changes, so the deadline slides forward while a TUI keeps generating.
     pub fn arm_passive_settle(&self) {
@@ -451,7 +462,16 @@ impl FrameAckTracker {
             } else {
                 governor
             };
-            let target = interval.max(governor);
+            // The true 14 KB/s wire ceiling overrides the hover 80 ms soft cap.
+            let wire_governor = if matches!(
+                stage,
+                CaptureStage::PointerHover | CaptureStage::Passive
+            ) {
+                Duration::from_millis(self.wire_governor_delay_ms())
+            } else {
+                Duration::ZERO
+            };
+            let target = interval.max(governor).max(wire_governor);
             let elapsed = tick_start.elapsed();
             if elapsed >= target {
                 return;
@@ -533,8 +553,11 @@ pub const POINTER_SETTLE_DELAY: Duration = Duration::from_millis(160);
 pub const POINTER_SETTLE_QUALITY: u8 = 80;
 /// Hover frames may be stretched to at most `80 ms` by the byte governor.
 pub const POINTER_HOVER_MAX_GOVERNOR_DELAY: Duration = Duration::from_millis(14);
-/// Max dirty tiles packed into one hover atlas frame (rest stream next tick).
-pub const HOVER_ATLAS_MAX_TILES: usize = 8;
+/// Hover: at most 10 newly encoded pixel tiles per frame, ≤ 6 in `atlas_jpeg`.
+pub const HOVER_ENCODED_TILE_BUDGET: usize = 10;
+pub const HOVER_ATLAS_MAX_TILES: usize = 6;
+/// True serialized wire-byte ceiling for hover/passive frames.
+pub const WIRE_BYTE_BUDGET: usize = 14_000;
 /// Passive (streaming TUI) pacing: 4 FPS at `Q=28`.
 pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 pub const PASSIVE_JPEG_QUALITY: u8 = 28;
@@ -542,7 +565,8 @@ pub const PASSIVE_JPEG_QUALITY: u8 = 28;
 pub const PASSIVE_BYTE_BUDGET: usize = 18_000;
 pub const PASSIVE_GOVERNOR_QUALITY: u8 = 22;
 pub const PASSIVE_GOVERNOR_INTERVAL: Duration = Duration::from_millis(400);
-/// Max dirty tiles packed into one passive atlas frame (rest drain next tick).
+/// Passive: at most 16 newly encoded pixel tiles per frame (any tile type).
+pub const PASSIVE_ENCODED_TILE_BUDGET: usize = 16;
 pub const PASSIVE_ATLAS_MAX_TILES: usize = 16;
 /// One-shot crisp passive settle this long after the last changing frame.
 pub const PASSIVE_SETTLE_DELAY: Duration = Duration::from_millis(250);
@@ -3128,14 +3152,13 @@ impl TileGridEncoder {
         self.passive_mode = passive;
     }
 
-    fn atlas_tile_cap(&self) -> Option<usize> {
-        if self.hover {
-            Some(HOVER_ATLAS_MAX_TILES)
-        } else if self.passive_mode {
-            Some(PASSIVE_ATLAS_MAX_TILES)
-        } else {
-            None
+    /// Un-mark a deferred tile so the change is re-detected on the next tick
+    /// instead of going stale (its pixel data was never sent).
+    fn defer_tile(&mut self, slot: usize, hash: u64) {
+        if self.history[slot].back() == Some(&hash) {
+            self.history[slot].pop_back();
         }
+        self.current_hashes[slot] = 0;
     }
 
     /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
@@ -3625,6 +3648,16 @@ impl TileGridEncoder {
         let batch_refs = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_BATCH_REF);
         let palette4 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE4);
         let palette8 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE8);
+        // Combined budget for *all* newly encoded pixel-carrying tiles. Solids and
+        // `CachedRefBatch` hits stay uncapped so fills/duplicates clear instantly.
+        let (encoded_budget, atlas_cap) = if self.hover {
+            (HOVER_ENCODED_TILE_BUDGET, HOVER_ATLAS_MAX_TILES)
+        } else if self.passive_mode {
+            (PASSIVE_ENCODED_TILE_BUDGET, PASSIVE_ATLAS_MAX_TILES)
+        } else {
+            (usize::MAX, usize::MAX)
+        };
+        let mut encoded_tiles = 0usize;
         let mut ops = Vec::new();
         // Content-addressed hits folded into one `CachedRefBatch` op (10 B / hit).
         let mut cached_batch: Vec<(u16, u64)> = Vec::new();
@@ -3826,9 +3859,17 @@ impl TileGridEncoder {
                     continue;
                 }
 
+                // Per-frame budget for every pixel-carrying tile type.
+                if encoded_tiles >= encoded_budget {
+                    self.defer_tile(slot, hash);
+                    miss_count = miss_count.saturating_sub(1);
+                    continue;
+                }
+
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_TWO_TONE)
                     && let Some((bg, fg, mask_lz4)) = self.encode_two_tone(tw, th)
                 {
+                    encoded_tiles += 1;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::TwoTone {
                         tile_x: tx as u16,
@@ -3846,6 +3887,7 @@ impl TileGridEncoder {
                 if palette4
                     && let Some((palette, indices_lz4)) = self.encode_palette4(tw, th)
                 {
+                    encoded_tiles += 1;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette4 {
                         tile_x: tx as u16,
@@ -3861,6 +3903,7 @@ impl TileGridEncoder {
                 if palette8
                     && let Some((palette, indices_lz4)) = self.encode_palette8(tw, th)
                 {
+                    encoded_tiles += 1;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette8 {
                         tile_x: tx as u16,
@@ -3880,19 +3923,15 @@ impl TileGridEncoder {
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG)
                     && !passive_throttled
                 {
-                    // Hover frames carry at most 8 tiles (15 FPS glide <= 14 KB/s) and
-                    // passive TUI frames at most 16 (4 FPS drain <= 15 KB/s). Deferred
-                    // tiles are *unmarked* so the change is re-detected next tick.
-                    if let Some(cap) = self.atlas_tile_cap()
-                        && atlas_tiles.len() >= cap
-                    {
-                        if self.history[slot].back() == Some(&hash) {
-                            self.history[slot].pop_back();
-                        }
-                        self.current_hashes[slot] = 0;
+                    // Hover: <= 6 atlas tiles / frame (and <= 10 encoded total), so a
+                    // 15 FPS glide stays well under the 14 KB/s wire ceiling. Deferred
+                    // tiles are unmarked and drain on the next tick.
+                    if atlas_tiles.len() >= atlas_cap {
+                        self.defer_tile(slot, hash);
                         miss_count = miss_count.saturating_sub(1);
                         continue;
                     }
+                    encoded_tiles += 1;
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
                         tx as u16,
@@ -4032,8 +4071,9 @@ fn send_rgba_via_tiles_or_jpeg(
         PASSIVE_SETTLE_QUALITY
     } else if typing {
         TYPING_JPEG_QUALITY
-    } else if passive {
-        if frame_ack.outbound_bytes_1s() > PASSIVE_BYTE_BUDGET {
+    } else if matches!(stage, CaptureStage::PointerHover | CaptureStage::Passive) {
+        // True wire-byte ceiling: hover *and* passive drop to Q22 over 14 KB/s.
+        if frame_ack.outbound_bytes_1s() > WIRE_BYTE_BUDGET {
             PASSIVE_GOVERNOR_QUALITY
         } else {
             base_quality
@@ -4073,18 +4113,25 @@ fn send_rgba_via_tiles_or_jpeg(
 
     let fid = *next_frame_id;
     frame_ack.record_sent(fid);
-    let sent_ok = outbox.send_bulk(HostMsg::GuiTileFrame {
+    let msg = HostMsg::GuiTileFrame {
         frame_id: fid,
         screen_w: u32::from(width),
         screen_h: u32::from(height),
         ops,
         atlas_tiles,
         atlas_jpeg,
-    });
+    };
+    // Meter the *actual serialized* frame (header + every op + atlas JPEG), not
+    // an estimate, so the 14 KB/s governor cannot be fooled by Palette8 etc.
+    let wire_bytes = {
+        let mut buf = Vec::with_capacity(frame_bytes + 16);
+        pane_proto::write_frame(&mut buf, &msg).unwrap_or(frame_bytes)
+    };
+    let sent_ok = outbox.send_bulk(msg);
 
     if sent_ok {
         *next_frame_id += 1;
-        frame_ack.record_outbound(frame_bytes);
+        frame_ack.record_outbound(wire_bytes);
     }
     sent_ok
 }
@@ -5682,7 +5729,10 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
         assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(66));
-        assert_eq!(HOVER_ATLAS_MAX_TILES, 8);
+        assert_eq!(HOVER_ATLAS_MAX_TILES, 6);
+        assert_eq!(HOVER_ENCODED_TILE_BUDGET, 10);
+        assert_eq!(PASSIVE_ENCODED_TILE_BUDGET, 16);
+        assert_eq!(WIRE_BYTE_BUDGET, 14_000);
         assert_eq!(POINTER_SETTLE_QUALITY, 80);
         assert_eq!(POINTER_SETTLE_DELAY, Duration::from_millis(160));
         assert_eq!(POINTER_HOVER_MAX_GOVERNOR_DELAY, Duration::from_millis(14));
@@ -5884,7 +5934,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_atlas_caps_eight_tiles_and_streams_the_rest() {
+    fn hover_atlas_caps_six_tiles_and_streams_the_rest() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(
             pane_proto::msg::CAP_ALL
@@ -5934,6 +5984,140 @@ mod tests {
         let (ops3, atlas3, _, _, _) = enc.encode_tiles(&frame, 22);
         assert!(ops3.is_empty() && atlas3.is_empty(), "no stale tiles left");
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn hover_combined_budget_caps_all_pixel_tile_types() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let (cols, rows) = (4usize, 3usize);
+        let (w, h) = (cols * TILE_SIZE, rows * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let paint_bands = |frame: &mut [u8], tx: usize, ty: usize, colors: &[[u8; 3]]| {
+            for dy in 0..TILE_SIZE {
+                let band = (dy * colors.len() / TILE_SIZE).min(colors.len() - 1);
+                for dx in 0..TILE_SIZE {
+                    let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    frame[off..off + 3].copy_from_slice(&colors[band]);
+                    frame[off + 3] = 255;
+                }
+            }
+        };
+        let paint_grad = |frame: &mut [u8], tx: usize, ty: usize, base: u8| {
+            for dy in 0..TILE_SIZE {
+                let v = (base as usize + dy * 7).min(255) as u8;
+                for dx in 0..TILE_SIZE {
+                    let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    frame[off..off + 3].copy_from_slice(&[v, v, v]);
+                    frame[off + 3] = 255;
+                }
+            }
+        };
+
+        // 0-1: atlas (12 distinct colors), 2-5: TwoTone ramps,
+        // 6-8: Palette4 (4 colors), 9-11: Palette8 (6 colors).
+        let atlas_colors: Vec<[u8; 3]> =
+            (0..12u8).map(|i| [i * 20 + 5, 255 - i * 20, i * 13 + 7]).collect();
+        let p4_colors = [[10u8, 10, 10], [200, 40, 40], [40, 200, 40], [60, 60, 220]];
+        let p8_colors = [
+            [15u8, 15, 15],
+            [210, 30, 30],
+            [30, 210, 30],
+            [40, 40, 220],
+            [220, 210, 40],
+            [210, 40, 210],
+        ];
+        for idx in 0..12usize {
+            let (tx, ty) = (idx % cols, idx / cols);
+            match idx {
+                0 | 1 => paint_bands(&mut frame, tx, ty, &atlas_colors),
+                2..=5 => paint_grad(&mut frame, tx, ty, (idx * 9) as u8),
+                6..=8 => paint_bands(&mut frame, tx, ty, &p4_colors),
+                _ => paint_bands(&mut frame, tx, ty, &p8_colors),
+            }
+        }
+        // Seed the desktop so everything above is new.
+        let mut base = vec![0u8; w * h * 4];
+        for px in base.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let _ = enc.encode_tiles(&base, 80);
+
+        let count_pixel_tiles = |ops: &[pane_proto::TileOp], atlas: &[(u16, u16, u64)]| {
+            let ops = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        pane_proto::TileOp::TwoTone { .. }
+                            | pane_proto::TileOp::Palette4 { .. }
+                            | pane_proto::TileOp::Palette8 { .. }
+                    )
+                })
+                .count();
+            ops + atlas.len()
+        };
+
+        enc.set_hover_mode(true);
+        let (ops1, atlas1, _, _, _) = enc.encode_tiles(&frame, 22);
+        let total1 = count_pixel_tiles(&ops1, &atlas1);
+        assert!(total1 <= HOVER_ENCODED_TILE_BUDGET, "frame1 total {total1}");
+        assert_eq!(total1, HOVER_ENCODED_TILE_BUDGET, "budget must be fully used");
+        assert!(atlas1.len() <= HOVER_ATLAS_MAX_TILES, "atlas {}", atlas1.len());
+        assert!(ops1.iter().any(|op| matches!(op, pane_proto::TileOp::TwoTone { .. })));
+        assert!(ops1.iter().any(|op| matches!(op, pane_proto::TileOp::Palette4 { .. })));
+        assert!(ops1.iter().any(|op| matches!(op, pane_proto::TileOp::Palette8 { .. })));
+
+        // Remaining two Palette8 tiles stream on the next 66 ms tick.
+        let (ops2, atlas2, _, _, _) = enc.encode_tiles(&frame, 22);
+        let total2 = count_pixel_tiles(&ops2, &atlas2);
+        assert_eq!(total2, 2, "leftover {total2}");
+        let (ops3, atlas3, _, _, _) = enc.encode_tiles(&frame, 22);
+        assert_eq!(count_pixel_tiles(&ops3, &atlas3), 0, "no stale tiles");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn wire_byte_governor_caps_hover_and_passive_at_14kbps() {
+        assert_eq!(WIRE_BYTE_BUDGET, 14_000);
+        let ack = new_frame_ack();
+        assert_eq!(ack.wire_governor_delay_ms(), 0);
+        ack.record_outbound(WIRE_BYTE_BUDGET / 2);
+        assert_eq!(ack.wire_governor_delay_ms(), 0, "under budget: no delay");
+        ack.record_outbound(WIRE_BYTE_BUDGET / 2 + 1);
+        assert_eq!(ack.outbound_bytes_1s(), WIRE_BYTE_BUDGET + 1);
+        let delay = ack.wire_governor_delay_ms();
+        assert_eq!(delay, 300, "over budget clamps the next frame to 300 ms");
+        assert!((66..=300).contains(&delay));
+    }
+
+    #[test]
+    fn gui_tile_frame_wire_bytes_are_metered_exactly() {
+        let msg = HostMsg::GuiTileFrame {
+            frame_id: 7,
+            screen_w: 64,
+            screen_h: 64,
+            ops: vec![
+                pane_proto::TileOp::Palette8 {
+                    tile_x: 0,
+                    tile_y: 0,
+                    hash: 1,
+                    palette: [[0u8; 3]; 8],
+                    indices_lz4: vec![1, 2, 3],
+                },
+                pane_proto::TileOp::CachedRefBatch { entries: vec![(1, 2), (3, 4)] },
+            ],
+            atlas_tiles: Vec::new(),
+            atlas_jpeg: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        let n = pane_proto::write_frame(&mut buf, &msg).expect("serialize");
+        assert_eq!(n, buf.len(), "governor meters the real wire length");
+        assert!(n > 40, "frame envelope + ops, got {n}");
     }
 
     #[test]
