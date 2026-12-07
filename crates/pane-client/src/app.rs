@@ -184,6 +184,12 @@ fn reconstruct_palette4(
     Some(egui::ColorImage::from_rgb([w, h], &rgb))
 }
 
+/// Leading-edge pointer flush: the first move after >= 40 ms of stillness is
+/// sent immediately so hover-to-focus matches click-to-focus latency.
+fn pointer_leading_edge(last_motion: Option<Instant>, now: Instant) -> bool {
+    last_motion.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(40))
+}
+
 /// Rebuild a `Palette8` tile from 3-bit palette indices (8 px / 3 bytes, LZ4).
 fn reconstruct_palette8(
     palette: [[u8; 3]; 8],
@@ -477,6 +483,8 @@ pub struct PaneApp {
     /// Latest pointer position awaiting the 30 Hz `GuiMouseMove` flush.
     pending_pointer: Option<(i16, i16)>,
     last_pointer_move_sent: Option<Instant>,
+    /// Time of the last physical pointer movement (leading-edge flush gate).
+    last_pointer_motion_at: Option<Instant>,
     /// Coalesced scroll delta + last send time (max 30 Hz).
     pending_scroll: i16,
     last_scroll_sent: Option<Instant>,
@@ -605,6 +613,7 @@ impl PaneApp {
             last_pointer_uv: None,
             pending_pointer: None,
             last_pointer_move_sent: None,
+            last_pointer_motion_at: None,
             pending_scroll: 0,
             last_scroll_sent: None,
             remote_cursor_shape: RemoteCursorShape::Default,
@@ -3717,11 +3726,18 @@ impl PaneApp {
             return;
         }
         if let Some((x, y)) = self.map_pointer_to_stream(p) {
+            let now = Instant::now();
+            // Leading edge: the first move after >= 40 ms of stillness goes out
+            // immediately (hover-to-focus feels like a click); sustained motion
+            // still coalesces at 30 Hz.
+            let leading_edge = pointer_leading_edge(self.last_pointer_motion_at, now);
+            self.last_pointer_motion_at = Some(now);
             self.last_pointer_uv = Some((u, v));
             self.pending_pointer = Some((x, y));
-            let due = self
-                .last_pointer_move_sent
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+            let due = leading_edge
+                || self
+                    .last_pointer_move_sent
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
             if due {
                 self.flush_pending_pointer();
             }
@@ -4376,6 +4392,29 @@ mod tests {
         }
         let ci = crop_atlas_tile(&small, 9, TILE_SIZE, TILE_SIZE).expect("small atlas cell");
         assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
+    }
+
+    #[test]
+    fn pointer_first_move_after_stillness_flushes_immediately() {
+        let now = Instant::now();
+        assert!(pointer_leading_edge(None, now), "first ever move flushes");
+        assert!(pointer_leading_edge(
+            Some(now - Duration::from_millis(40)),
+            now
+        ));
+        assert!(pointer_leading_edge(
+            Some(now - Duration::from_millis(250)),
+            now
+        ));
+        // Sustained motion keeps coalescing at 30 Hz.
+        assert!(!pointer_leading_edge(
+            Some(now - Duration::from_millis(8)),
+            now
+        ));
+        assert!(!pointer_leading_edge(
+            Some(now - Duration::from_millis(39)),
+            now
+        ));
     }
 
     #[test]

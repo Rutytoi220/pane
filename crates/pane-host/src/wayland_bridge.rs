@@ -182,6 +182,8 @@ pub struct FrameAckTracker {
     /// Trailing 1-second outbound bytes for the bandwidth governor.
     outbound_window: Mutex<VecDeque<(Instant, usize)>>,
     governor_delay_ms: AtomicU64,
+    /// One frame after a focus-swap burst skips the 14 KB/s wire governor.
+    focus_burst_exempt: AtomicBool,
     /// Render-sync deadline: capture ~6 ms after the last input injection.
     input_capture_at: Mutex<Option<Instant>>,
     lock: Mutex<()>,
@@ -295,6 +297,16 @@ impl FrameAckTracker {
         } else {
             0
         }
+    }
+
+    /// Mark the next sleep as burst-exempt (`0 ms` extra governor delay).
+    pub fn note_focus_burst_sent(&self) {
+        self.focus_burst_exempt.store(true, Ordering::Relaxed);
+    }
+
+    /// Consume the one-frame focus-burst governor exemption.
+    pub fn take_focus_burst_exempt(&self) -> bool {
+        self.focus_burst_exempt.swap(false, Ordering::Relaxed)
     }
 
     /// Arm the one-shot passive settle: called after a passive frame delivered
@@ -466,7 +478,8 @@ impl FrameAckTracker {
             let wire_governor = if matches!(
                 stage,
                 CaptureStage::PointerHover | CaptureStage::Passive
-            ) {
+            ) && !self.take_focus_burst_exempt()
+            {
                 Duration::from_millis(self.wire_governor_delay_ms())
             } else {
                 Duration::ZERO
@@ -558,6 +571,13 @@ pub const HOVER_ENCODED_TILE_BUDGET: usize = 10;
 pub const HOVER_ATLAS_MAX_TILES: usize = 6;
 /// True serialized wire-byte ceiling for hover/passive frames.
 pub const WIRE_BYTE_BUDGET: usize = 14_000;
+/// One-shot hover focus-swap burst: >= 24 dirty tiles after a 450 ms lull.
+pub const FOCUS_BURST_DIRTY_TILES: usize = 24;
+pub const FOCUS_BURST_COOLDOWN: Duration = Duration::from_millis(450);
+pub const FOCUS_BURST_WIRE_LIMIT: usize = 18_000;
+pub const FOCUS_BURST_TILE_BUDGET: usize = 64;
+pub const FOCUS_BURST_ATLAS_TILES: usize = 24;
+pub const FOCUS_BURST_QUALITY: u8 = 32;
 /// Passive (streaming TUI) pacing: 4 FPS at `Q=28`.
 pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 pub const PASSIVE_JPEG_QUALITY: u8 = 28;
@@ -692,6 +712,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         passive_settle_at: Mutex::new(None),
         outbound_window: Mutex::new(VecDeque::with_capacity(32)),
         governor_delay_ms: AtomicU64::new(0),
+        focus_burst_exempt: AtomicBool::new(false),
         input_capture_at: Mutex::new(None),
         lock: Mutex::new(()),
         cvar: Condvar::new(),
@@ -2973,6 +2994,10 @@ pub struct TileGridEncoder {
     hover: bool,
     /// Passive streaming-TUI pacing caps the atlas to `PASSIVE_ATLAS_MAX_TILES`.
     passive_mode: bool,
+    /// Last one-shot hover focus-swap burst (cooldown gate).
+    last_focus_burst_at: Option<Instant>,
+    /// The next `encode_tiles` call may use the widened focus-burst budget.
+    burst_this_frame: bool,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
     /// Typing mode: only the focal text region and non-animated tiles update
@@ -3013,6 +3038,8 @@ impl TileGridEncoder {
             diff_threshold: 2,
             hover: false,
             passive_mode: false,
+            last_focus_burst_at: None,
+            burst_this_frame: false,
             prev_rgba: Vec::new(),
             typing_mode: false,
             change_mask: vec![0; total],
@@ -3150,6 +3177,61 @@ impl TileGridEncoder {
     /// Passive streaming-TUI mode: spread large TUI updates over several ticks.
     pub fn set_passive_mode(&mut self, passive: bool) {
         self.passive_mode = passive;
+    }
+
+    /// A one-shot focus-swap burst is allowed only after a 450 ms lull.
+    pub fn focus_burst_allowed(&self) -> bool {
+        self.last_focus_burst_at
+            .is_none_or(|t| t.elapsed() >= FOCUS_BURST_COOLDOWN)
+    }
+
+    /// Arm/disarm the widened budget for the next `encode_tiles` call.
+    pub fn mark_focus_burst(&mut self, burst: bool) {
+        self.burst_this_frame = burst;
+        if burst {
+            self.last_focus_burst_at = Some(Instant::now());
+        }
+    }
+
+    /// Cheap pre-pass that counts dirty tiles up to `limit` (used to detect a
+    /// sudden Hyprland window-focus border swap before choosing the budget).
+    pub fn dirty_tile_count(&self, rgba: &[u8], limit: usize) -> usize {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if rgba.len() < stride * h {
+            return 0;
+        }
+        let mut buf = Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3);
+        let mut n = 0usize;
+        for ty in 0..self.rows {
+            let py = ty * TILE_SIZE;
+            let th = (h - py).min(TILE_SIZE);
+            for tx in 0..self.cols {
+                let px = tx * TILE_SIZE;
+                let tw = (w - px).min(TILE_SIZE);
+                let slot = ty * self.cols + tx;
+                let dirty = if !self.have_first || self.force_miss[slot] {
+                    true
+                } else {
+                    buf.clear();
+                    for dy in 0..th {
+                        let off = (py + dy) * stride + px * 4;
+                        for px_rgba in rgba[off..off + tw * 4].chunks_exact(4) {
+                            buf.extend_from_slice(&[px_rgba[0], px_rgba[1], px_rgba[2]]);
+                        }
+                    }
+                    twox_hash::XxHash64::oneshot(0, &buf) != self.current_hashes[slot]
+                };
+                if dirty {
+                    n += 1;
+                    if n >= limit {
+                        return n;
+                    }
+                }
+            }
+        }
+        n
     }
 
     /// Un-mark a deferred tile so the change is re-detected on the next tick
@@ -3650,7 +3732,11 @@ impl TileGridEncoder {
         let palette8 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE8);
         // Combined budget for *all* newly encoded pixel-carrying tiles. Solids and
         // `CachedRefBatch` hits stay uncapped so fills/duplicates clear instantly.
-        let (encoded_budget, atlas_cap) = if self.hover {
+        let burst_frame = self.burst_this_frame;
+        self.burst_this_frame = false;
+        let (encoded_budget, atlas_cap) = if burst_frame {
+            (FOCUS_BURST_TILE_BUDGET, FOCUS_BURST_ATLAS_TILES)
+        } else if self.hover {
             (HOVER_ENCODED_TILE_BUDGET, HOVER_ATLAS_MAX_TILES)
         } else if self.passive_mode {
             (PASSIVE_ENCODED_TILE_BUDGET, PASSIVE_ATLAS_MAX_TILES)
@@ -4061,6 +4147,18 @@ fn send_rgba_via_tiles_or_jpeg(
     let passive_settle = passive && frame_ack.take_passive_settle();
     tiles.set_typing_mode(typing && !settle);
     tiles.set_passive_mode(passive && !passive_settle);
+    // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
+    // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
+    // inside the cooldown keeps the strict 10-tile cap and 14 KB/s governor.
+    let mut focus_burst = false;
+    if matches!(stage, CaptureStage::PointerHover)
+        && tiles.focus_burst_allowed()
+        && frame_ack.outbound_bytes_1s() < FOCUS_BURST_WIRE_LIMIT
+        && tiles.dirty_tile_count(rgba, FOCUS_BURST_DIRTY_TILES) >= FOCUS_BURST_DIRTY_TILES
+    {
+        focus_burst = true;
+        tiles.mark_focus_burst(true);
+    }
     let base_quality = tile_jpeg_quality_for_stage(stage, srtt);
     // Keys/clicks and the one-shot crisp settles stay exempt from the governor.
     let quality = if settle {
@@ -4069,6 +4167,8 @@ fn send_rgba_via_tiles_or_jpeg(
         POINTER_SETTLE_QUALITY
     } else if passive_settle {
         PASSIVE_SETTLE_QUALITY
+    } else if focus_burst {
+        FOCUS_BURST_QUALITY
     } else if typing {
         TYPING_JPEG_QUALITY
     } else if matches!(stage, CaptureStage::PointerHover | CaptureStage::Passive) {
@@ -4091,6 +4191,10 @@ fn send_rgba_via_tiles_or_jpeg(
     if passive {
         // Push the settle deadline forward while the TUI keeps generating.
         frame_ack.arm_passive_settle();
+    }
+    if focus_burst {
+        // No extra governor delay for the one-shot burst frame.
+        frame_ack.note_focus_burst_sent();
     }
 
     let op_bytes: usize = ops
@@ -5983,6 +6087,78 @@ mod tests {
 
         let (ops3, atlas3, _, _, _) = enc.encode_tiles(&frame, 22);
         assert!(ops3.is_empty() && atlas3.is_empty(), "no stale tiles left");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn hover_focus_swap_bursts_once_then_keeps_strict_cap() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_PALETTE4
+                & !pane_proto::msg::CAP_TILE_PALETTE8,
+        );
+        assert_eq!(FOCUS_BURST_DIRTY_TILES, 24);
+        assert_eq!(FOCUS_BURST_COOLDOWN, Duration::from_millis(450));
+        assert_eq!(FOCUS_BURST_WIRE_LIMIT, 18_000);
+        assert_eq!(FOCUS_BURST_TILE_BUDGET, 64);
+        assert_eq!(FOCUS_BURST_ATLAS_TILES, 24);
+        assert_eq!(FOCUS_BURST_QUALITY, 32);
+
+        let (cols, rows) = (8usize, 5usize);
+        let (w, h) = (cols * TILE_SIZE, rows * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let _ = enc.encode_tiles(&frame, 80);
+
+        // Sudden Hyprland focus-border swap: 30 unique non-solid tiles at once.
+        let paint_swap = |frame: &mut [u8], shift: u8| {
+            for idx in 0..30usize {
+                let (tx, ty) = (idx % cols, idx / cols);
+                for dy in 0..TILE_SIZE {
+                    for dx in 0..TILE_SIZE {
+                        let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                        let c = if dx < TILE_SIZE / 2 {
+                            [(idx * 5 + 40) as u8 + shift, 60, 90]
+                        } else {
+                            [210, (idx * 7 + 30) as u8 + shift, 40]
+                        };
+                        frame[off..off + 3].copy_from_slice(&c);
+                        frame[off + 3] = 255;
+                    }
+                }
+            }
+        };
+        paint_swap(&mut frame, 0);
+        enc.set_hover_mode(true);
+
+        assert!(enc.focus_burst_allowed(), "first swap after a lull may burst");
+        assert!(enc.dirty_tile_count(&frame, FOCUS_BURST_DIRTY_TILES) >= 24);
+        enc.mark_focus_burst(true);
+        let (_, atlas_burst, _, _, _) = enc.encode_tiles(&frame, FOCUS_BURST_QUALITY);
+        assert!(
+            atlas_burst.len() > HOVER_ENCODED_TILE_BUDGET,
+            "burst lifts the 10-tile cap, got {}",
+            atlas_burst.len()
+        );
+        assert!(atlas_burst.len() <= FOCUS_BURST_ATLAS_TILES);
+        assert!(atlas_burst.len() <= FOCUS_BURST_TILE_BUDGET);
+
+        // Immediate second swap (~66 ms later) is inside the 450 ms cooldown.
+        assert!(!enc.focus_burst_allowed(), "cooldown blocks repeated bursts");
+        paint_swap(&mut frame, 7);
+        assert!(enc.dirty_tile_count(&frame, FOCUS_BURST_DIRTY_TILES) >= 24);
+        let (_, atlas_strict, _, _, _) = enc.encode_tiles(&frame, 22);
+        assert!(
+            atlas_strict.len() <= HOVER_ENCODED_TILE_BUDGET,
+            "wiggling stays on the strict 10-tile cap, got {}",
+            atlas_strict.len()
+        );
+        assert!(atlas_strict.len() <= HOVER_ATLAS_MAX_TILES);
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 
