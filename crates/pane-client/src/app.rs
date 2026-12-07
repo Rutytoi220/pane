@@ -160,6 +160,26 @@ fn reconstruct_two_tone(
     Some(egui::ColorImage::from_rgb([w, h], &rgb))
 }
 
+/// Rebuild a `Palette4` tile from 2-bit palette indices (4 px/byte, LZ4).
+fn reconstruct_palette4(
+    palette: [[u8; 3]; 4],
+    indices_lz4: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<egui::ColorImage> {
+    let packed = lz4_flex::block::decompress_size_prepended(indices_lz4).ok()?;
+    let n = w * h;
+    if packed.len() < n.div_ceil(4) {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let slot = (packed[i / 4] >> ((i % 4) * 2)) & 0x03;
+        rgb.extend_from_slice(&palette[slot as usize]);
+    }
+    Some(egui::ColorImage::from_rgb([w, h], &rgb))
+}
+
 fn encode_tile_cache_data(
     cache: &[VecDeque<(u64, egui::ColorImage)>],
     dims: (usize, usize),
@@ -1656,6 +1676,72 @@ impl PaneApp {
                             let tw = (sw - px).min(TILE_SIZE);
                             let th = (sh - py).min(TILE_SIZE);
                             let Some(ci) = reconstruct_two_tone(bg, fg, &mask_lz4, tw, th) else {
+                                missed_tiles.push((tile_x, tile_y));
+                                continue;
+                            };
+                            pending_global.push((hash, ci.clone()));
+                            let slot = ty * cols + tx;
+                            if let Some(hist) = self.tile_cache.get_mut(slot) {
+                                if let Some(pos) = hist.iter().position(|(h, _)| *h == hash) {
+                                    hist.remove(pos);
+                                } else if hist.len() >= TILE_CACHE_CAP {
+                                    hist.pop_front();
+                                }
+                                hist.push_back((hash, ci.clone()));
+                            }
+                            if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                blit_shadow(shadow, px, py, &ci);
+                            }
+                            tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                        }
+                        TileOp::CachedRefBatch { entries } => {
+                            for (tile_idx, hash) in entries {
+                                let idx = tile_idx as usize;
+                                if idx >= cols * rows {
+                                    missed_tiles
+                                        .push(((idx % cols) as u16, (idx / cols) as u16));
+                                    continue;
+                                }
+                                let (tx, ty) = (idx % cols, idx / cols);
+                                let px = tx * TILE_SIZE;
+                                let py = ty * TILE_SIZE;
+                                if px >= sw || py >= sh {
+                                    continue;
+                                }
+                                let tw = (sw - px).min(TILE_SIZE);
+                                let th = (sh - py).min(TILE_SIZE);
+                                let hit = self.tile_cache.get_mut(idx).and_then(|hist| {
+                                    let pos = hist.iter().position(|(h, c)| {
+                                        *h == hash && c.width() == tw && c.height() == th
+                                    })?;
+                                    let entry = hist.remove(pos)?;
+                                    let ci = entry.1.clone();
+                                    hist.push_back(entry);
+                                    Some(ci)
+                                });
+                                if let Some(ci) = hit {
+                                    if let Some(shadow) = self.desktop_shadow.as_mut() {
+                                        blit_shadow(shadow, px, py, &ci);
+                                    }
+                                    tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+                                } else {
+                                    missed_tiles.push((tx as u16, ty as u16));
+                                }
+                            }
+                        }
+                        TileOp::Palette4 { tile_x, tile_y, hash, palette, indices_lz4 } => {
+                            let tx = tile_x as usize;
+                            let ty = tile_y as usize;
+                            let px = tx * TILE_SIZE;
+                            let py = ty * TILE_SIZE;
+                            if px >= sw || py >= sh {
+                                continue;
+                            }
+                            let tw = (sw - px).min(TILE_SIZE);
+                            let th = (sh - py).min(TILE_SIZE);
+                            let Some(ci) =
+                                reconstruct_palette4(palette, &indices_lz4, tw, th)
+                            else {
                                 missed_tiles.push((tile_x, tile_y));
                                 continue;
                             };
@@ -4228,6 +4314,45 @@ mod tests {
         }
         let ci = crop_atlas_tile(&small, 9, TILE_SIZE, TILE_SIZE).expect("small atlas cell");
         assert_eq!(ci.pixels[0], Color32::from_rgb(81, 1, 2));
+    }
+
+    #[test]
+    fn palette4_indices_reconstruct_tile_pixels() {
+        assert_eq!(TILE_SIZE, 32);
+        let palette = [[10, 10, 14], [220, 80, 80], [80, 200, 120], [40, 40, 220]];
+        let n = TILE_SIZE * TILE_SIZE;
+        let mut idx = vec![0u8; n / 4];
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                let slot = if y < 8 {
+                    2u8
+                } else if x >= TILE_SIZE - 4 {
+                    1
+                } else if y >= TILE_SIZE - 4 {
+                    3
+                } else {
+                    0
+                };
+                let i = y * TILE_SIZE + x;
+                idx[i / 4] |= slot << ((i % 4) * 2);
+            }
+        }
+        let packed = lz4_flex::block::compress_prepend_size(&idx);
+        let ci = reconstruct_palette4(palette, &packed, TILE_SIZE, TILE_SIZE)
+            .expect("valid palette tile");
+        assert_eq!(ci.size, [TILE_SIZE, TILE_SIZE]);
+        assert_eq!(ci.pixels[0], Color32::from_rgb(80, 200, 120));
+        assert_eq!(
+            ci.pixels[12 * TILE_SIZE + TILE_SIZE - 1],
+            Color32::from_rgb(220, 80, 80)
+        );
+        assert_eq!(ci.pixels[(TILE_SIZE - 1) * TILE_SIZE], Color32::from_rgb(40, 40, 220));
+        assert_eq!(ci.pixels[TILE_SIZE * 12], Color32::from_rgb(10, 10, 14));
+
+        // Truncated or corrupt index streams must fail without panicking.
+        assert!(reconstruct_palette4(palette, &[], TILE_SIZE, TILE_SIZE).is_none());
+        let short = lz4_flex::block::compress_prepend_size(&[0u8; 4]);
+        assert!(reconstruct_palette4(palette, &short, TILE_SIZE, TILE_SIZE).is_none());
     }
 
     #[test]

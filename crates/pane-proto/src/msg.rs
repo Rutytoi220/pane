@@ -9,8 +9,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::diff::DirtyRow;
 
-/// Bumped whenever the wire format changes (`3`: tile grid is now `16x16`).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Bumped whenever the wire format changes (`4`: 32x32 grid + batched refs +
+/// 4-color palette tiles).
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Capability bitmask negotiated during the `Hello` handshake.
 pub type Caps = u64;
@@ -24,6 +25,10 @@ pub const CAP_TILE_COPY_RECT: u64 = 1 << 5;
 pub const CAP_TILE_TWO_TONE: u64 = 1 << 6;
 pub const CAP_REPEAT_FRAME: u64 = 1 << 7;
 pub const CAP_TILE_GLOBAL_CACHE: u64 = 1 << 8;
+/// Batched `TileOp::CachedRefBatch` cache hits (10 bytes per hit).
+pub const CAP_TILE_BATCH_REF: u64 = 1 << 9;
+/// 4-color LZ4 `TileOp::Palette4` tiles for syntax-highlighted text.
+pub const CAP_TILE_PALETTE4: u64 = 1 << 10;
 pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_HYPER_MOD
     | CAP_TILE_SOLID
@@ -32,7 +37,9 @@ pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_TILE_COPY_RECT
     | CAP_TILE_TWO_TONE
     | CAP_REPEAT_FRAME
-    | CAP_TILE_GLOBAL_CACHE;
+    | CAP_TILE_GLOBAL_CACHE
+    | CAP_TILE_BATCH_REF
+    | CAP_TILE_PALETTE4;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -247,12 +254,12 @@ pub enum RemoteCursorShape {
     Hidden,
 }
 
-/// Spatial tile edge length (`16x16` pixels) for [`HostMsg::GuiTileFrame`].
+/// Spatial tile edge length (`32x32` pixels) for [`HostMsg::GuiTileFrame`].
 ///
-/// `16x16 = 256 px` keeps a single glyph or terminal cursor inside one tile, so
-/// `TileOp::TwoTone` (4-bit nibble mask + LZ4) covers keystroke deltas without
-/// paying a per-tile JPEG header.
-pub const TILE_SIZE: usize = 16;
+/// `32x32 = 1024 px` makes border animations touch 4x fewer tiles than a 16x16
+/// grid, while `TileOp::TwoTone` (4-bit alpha) and `TileOp::Palette4` (2-bit
+/// palette indices) still carry text glyphs without per-tile JPEG headers.
+pub const TILE_SIZE: usize = 32;
 /// Per-tile temporal pattern ring capacity (`128` entries = >4s at 30 FPS).
 pub const TILE_CACHE_CAP: usize = 128;
 
@@ -263,8 +270,10 @@ const TILE_OP_CACHED_SLOT: u8 = 3;
 const TILE_OP_COPY_RECT: u8 = 4;
 const TILE_OP_TWO_TONE: u8 = 5;
 const TILE_OP_CACHED_GLOBAL: u8 = 6;
+const TILE_OP_CACHED_REF_BATCH: u8 = 7;
+const TILE_OP_PALETTE4: u8 = 8;
 
-/// One 16x16 tile update inside [`HostMsg::GuiTileFrame`].
+/// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
 /// Wire format per item: `[u8 tag][u16_le payload_len][payload]`. Unknown future
 /// tags are surfaced as [`TileOp::Unknown`] after consuming their payload, so
@@ -277,7 +286,7 @@ pub enum TileOp {
     CachedSlot { tile_idx: u16, slot: u8 },
     /// Uniform-color tile (all pixels within `±2` of `rgb` per channel).
     Solid { tile_x: u16, tile_y: u16, hash: u64, rgb: [u8; 3] },
-    /// New JPEG-compressed RGB tile pixels (`<= 16x16`).
+    /// New JPEG-compressed RGB tile pixels (`<= 32x32`).
     Pixels { tile_x: u16, tile_y: u16, hash: u64, jpeg: Vec<u8> },
     /// Vertical scroll blit: copy an already-rendered region on the client.
     CopyRect { src_x: u16, src_y: u16, dst_x: u16, dst_y: u16, w: u16, h: u16 },
@@ -292,6 +301,17 @@ pub enum TileOp {
     },
     /// Position-independent cache hit from the shared 2048-slot dictionary.
     CachedGlobal { tile_idx: u16, slot: u16 },
+    /// Batched content-addressed cache hits: `(tile_idx, hash)` at 10 bytes per
+    /// hit instead of 15 bytes of individual `CachedRef` framing.
+    CachedRefBatch { entries: Vec<(u16, u64)> },
+    /// 4-color palette text tile: 2-bit indices packed 4 px/byte, LZ4-compressed.
+    Palette4 {
+        tile_x: u16,
+        tile_y: u16,
+        hash: u64,
+        palette: [[u8; 3]; 4],
+        indices_lz4: Vec<u8>,
+    },
     /// Forward-compatibility sentinel for a tag this build does not understand.
     Unknown { tag: u8 },
 }
@@ -335,6 +355,24 @@ impl TileOp {
                 payload.extend_from_slice(&tile_idx.to_le_bytes());
                 payload.extend_from_slice(&slot.to_le_bytes());
                 TILE_OP_CACHED_GLOBAL
+            }
+            Self::CachedRefBatch { entries } => {
+                payload.reserve(entries.len() * 10);
+                for (tile_idx, hash) in entries {
+                    payload.extend_from_slice(&tile_idx.to_le_bytes());
+                    payload.extend_from_slice(&hash.to_le_bytes());
+                }
+                TILE_OP_CACHED_REF_BATCH
+            }
+            Self::Palette4 { tile_x, tile_y, hash, palette, indices_lz4 } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                for color in palette {
+                    payload.extend_from_slice(color);
+                }
+                payload.extend_from_slice(indices_lz4);
+                TILE_OP_PALETTE4
             }
             Self::TwoTone { tile_x, tile_y, hash, bg, fg, mask_lz4 } => {
                 payload.extend_from_slice(&tile_x.to_le_bytes());
@@ -416,6 +454,23 @@ impl<'de> Deserialize<'de> for TileOp {
             TILE_OP_CACHED_GLOBAL if len == 4 => {
                 Ok(Self::CachedGlobal { tile_idx: u16_at(0), slot: u16_at(2) })
             }
+            TILE_OP_CACHED_REF_BATCH if len % 10 == 0 => Ok(Self::CachedRefBatch {
+                entries: (0..len / 10)
+                    .map(|i| (u16_at(i * 10), u64_at(i * 10 + 2)))
+                    .collect(),
+            }),
+            TILE_OP_PALETTE4 if len >= 24 => Ok(Self::Palette4 {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+                palette: [
+                    [p[12], p[13], p[14]],
+                    [p[15], p[16], p[17]],
+                    [p[18], p[19], p[20]],
+                    [p[21], p[22], p[23]],
+                ],
+                indices_lz4: p[24..].to_vec(),
+            }),
             TILE_OP_TWO_TONE if len >= 18 => Ok(Self::TwoTone {
                 tile_x: u16_at(0),
                 tile_y: u16_at(2),
@@ -424,8 +479,15 @@ impl<'de> Deserialize<'de> for TileOp {
                 fg: [p[15], p[16], p[17]],
                 mask_lz4: p[18..].to_vec(),
             }),
-            TILE_OP_CACHED_REF | TILE_OP_CACHED_SLOT | TILE_OP_SOLID | TILE_OP_PIXELS
-            | TILE_OP_COPY_RECT | TILE_OP_TWO_TONE | TILE_OP_CACHED_GLOBAL => {
+            TILE_OP_CACHED_REF
+            | TILE_OP_CACHED_SLOT
+            | TILE_OP_SOLID
+            | TILE_OP_PIXELS
+            | TILE_OP_COPY_RECT
+            | TILE_OP_TWO_TONE
+            | TILE_OP_CACHED_GLOBAL
+            | TILE_OP_CACHED_REF_BATCH
+            | TILE_OP_PALETTE4 => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -566,13 +628,15 @@ mod tests {
     }
 
     #[test]
-    fn tile_grid_is_16px_so_glyphs_fit_one_two_tone_tile() {
-        assert_eq!(TILE_SIZE, 16);
-        // 256 px -> 128 nibbles -> 64 packed mask bytes before LZ4.
-        assert_eq!(TILE_SIZE * TILE_SIZE, 256);
-        assert_eq!(TILE_SIZE * TILE_SIZE / 2, 128);
-        // 64 atlas columns of 16 px stay at 1024 px, under JPEG's u16 row limit.
-        assert_eq!(64 * TILE_SIZE, 1024);
+    fn tile_grid_is_32px_with_compact_palette_encoding() {
+        assert_eq!(TILE_SIZE, 32);
+        // 1024 px -> 512 TwoTone nibble-mask bytes before LZ4.
+        assert_eq!(TILE_SIZE * TILE_SIZE, 1024);
+        assert_eq!(TILE_SIZE * TILE_SIZE / 2, 512);
+        // 1024 px -> 2-bit indices packed 4 px/byte = 256 bytes before LZ4.
+        assert_eq!(TILE_SIZE * TILE_SIZE / 4, 256);
+        // 32 atlas columns of 32 px stay at 1024 px, under JPEG's u16 row limit.
+        assert_eq!(32 * TILE_SIZE, 1024);
     }
 
     #[test]
@@ -591,8 +655,12 @@ mod tests {
         assert!(!has_cap(no_atlas, CAP_TILE_ATLAS_JPEG));
         assert!(has_cap(CAP_ALL, CAP_TILE_COMPACT_REF));
         assert!(has_cap(CAP_ALL, CAP_TILE_COPY_RECT));
+        assert!(has_cap(CAP_ALL, CAP_TILE_BATCH_REF));
+        assert!(has_cap(CAP_ALL, CAP_TILE_PALETTE4));
         assert!(!has_cap(legacy, CAP_TILE_COMPACT_REF));
         assert!(!has_cap(legacy, CAP_TILE_COPY_RECT));
+        assert!(!has_cap(legacy, CAP_TILE_BATCH_REF));
+        assert!(!has_cap(legacy, CAP_TILE_PALETTE4));
     }
 
     #[test]
@@ -632,8 +700,38 @@ mod tests {
                 mask_lz4: vec![1, 2, 3],
             },
             TileOp::CachedGlobal { tile_idx: 7, slot: 1234 },
+            TileOp::CachedRefBatch {
+                entries: vec![(1, 0xDEAD_BEEF_1234_5678), (7, 42), (1023, u64::MAX)],
+            },
+            TileOp::Palette4 {
+                tile_x: 5,
+                tile_y: 6,
+                hash: 0xABCD_EF01_2345_6789,
+                palette: [[0, 0, 0], [200, 40, 40], [40, 200, 40], [240, 240, 240]],
+                indices_lz4: vec![9, 8, 7, 6],
+            },
         ];
         let wire = postcard::to_allocvec(&ops).unwrap();
         assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);
+    }
+
+    #[test]
+    fn batched_refs_cost_10_bytes_per_hit() {
+        let entries: Vec<(u16, u64)> = (0..8).map(|i| (i, 1000 + u64::from(i))).collect();
+        let batch = TileOp::CachedRefBatch { entries: entries.clone() };
+        let wire = postcard::to_allocvec(&batch).unwrap();
+        // postcard seq header + tag + u16 len + 8 x (u16 idx + u64 hash)
+        assert!(wire.len() <= 4 + 3 + 80, "wire={wire:?}");
+        let singles: usize = entries
+            .iter()
+            .map(|(idx, hash)| {
+                postcard::to_allocvec(&TileOp::CachedRef { tile_x: *idx, tile_y: 0, hash: *hash })
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert!(singles > wire.len(), "singles={singles} batch={}", wire.len());
+        // tag + u16 len + 10 B/hit, plus small postcard blob framing.
+        assert!(wire.len() <= 6 + entries.len() * 10);
     }
 }

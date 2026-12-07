@@ -376,7 +376,7 @@ impl FrameAckTracker {
 
     /// Active interaction (`< 300 ms` since last input) runs at 30 FPS (`33 ms`),
     /// recent interaction (`300..1500 ms`) at 14 FPS (`72 ms`), and passive
-    /// viewing (`>= 1500 ms`) at 4 FPS (`250 ms`).
+    /// viewing (`>= 1500 ms`) at 2 FPS (`500 ms`).
     pub fn capture_interval(&self) -> Duration {
         capture_interval_for_stage(self.capture_stage())
     }
@@ -448,9 +448,9 @@ pub enum CaptureStage {
     Passive,
 }
 
-/// Keystroke cadence (`66 ms` = 15 FPS): keeps up with ~15 keys/sec while
-/// cutting the old 30 FPS typing spikes in half.
-pub const TYPING_CAPTURE_INTERVAL: Duration = Duration::from_millis(66);
+/// Keystroke cadence (`83 ms` = 12 FPS): enough for ~15 keys/sec while leaving
+/// headroom for a `160 ms` crisp settle frame once typing pauses.
+pub const TYPING_CAPTURE_INTERVAL: Duration = Duration::from_millis(83);
 /// JPEG quality for typing frames.
 pub const TYPING_JPEG_QUALITY: u8 = 62;
 /// One automatic settle frame this long after the last keypress.
@@ -459,8 +459,8 @@ pub const TYPING_SETTLE_DELAY: Duration = Duration::from_millis(160);
 pub const TYPING_SETTLE_QUALITY: u8 = 82;
 /// Throttled background tile quality (animated borders, inactive windows).
 pub const PASSIVE_TILE_QUALITY: u8 = 45;
-/// Background tiles update at most 4 FPS while typing.
-pub const PASSIVE_TILE_INTERVAL: Duration = Duration::from_millis(250);
+/// Background/border tiles update at most 2 FPS while typing.
+pub const PASSIVE_TILE_INTERVAL: Duration = Duration::from_millis(500);
 /// A tile that changed in >= this many of the last `ANIMATED_FRAME_WINDOW` frames
 /// is a continuous animation (window border / spinner) and is background-throttled.
 pub const ANIMATED_FRAME_MIN: u8 = 4;
@@ -570,7 +570,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
         CaptureStage::Recent => Duration::from_millis(72),
         CaptureStage::Scrolling => Duration::from_millis(200),
         CaptureStage::PointerHover => Duration::from_millis(330),
-        CaptureStage::Passive => Duration::from_millis(250),
+        CaptureStage::Passive => Duration::from_millis(500),
     }
 }
 
@@ -2792,11 +2792,11 @@ fn run_screencast_loop(
     result
 }
 
-/// 16x16 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
+/// 32x32 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
 pub const TILE_HISTORY_CAP: usize = pane_proto::TILE_CACHE_CAP;
-/// Tile columns per JPEG atlas row (`64 * 16 = 1024 px`, under JPEG's `u16` limit).
-pub const ATLAS_COLS: u32 = 64;
+/// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
+pub const ATLAS_COLS: u32 = 32;
 /// Cross-session tile caches are disabled; each session starts clean.
 const PERSIST_TILE_CACHE: bool = false;
 
@@ -2832,7 +2832,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Recent => 65,
         CaptureStage::Scrolling => 28,
         CaptureStage::PointerHover => 42,
-        CaptureStage::Passive => 50,
+        CaptureStage::Passive => 45,
     }
 }
 
@@ -3122,6 +3122,60 @@ impl TileGridEncoder {
         Some((bg, fg, packed))
     }
 
+    /// Encode the current `rgb_buf` tile as up to 4 palette colors with 2-bit
+    /// indices (4 px/byte, LZ4) when every pixel is within `±6` per channel of
+    /// one of them. Catches syntax-highlighted text without a JPEG header.
+    fn encode_palette4(
+        &self,
+        tw: usize,
+        th: usize,
+    ) -> Option<([[u8; 3]; 4], Vec<u8>)> {
+        const TOLERANCE: u8 = 6;
+        let mut palette: [Option<[u8; 3]>; 4] = [None; 4];
+        let mut used = 0usize;
+        let n = tw * th;
+        let mut idx = vec![0u8; n.div_ceil(4)];
+
+        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
+            let p = [px[0], px[1], px[2]];
+            let mut matched = None;
+            for (slot, entry) in palette.iter().enumerate().take(used) {
+                let c = entry.expect("filled palette entry");
+                if p[0].abs_diff(c[0]) <= TOLERANCE
+                    && p[1].abs_diff(c[1]) <= TOLERANCE
+                    && p[2].abs_diff(c[2]) <= TOLERANCE
+                {
+                    matched = Some(slot as u8);
+                    break;
+                }
+            }
+            let slot = match matched {
+                Some(slot) => slot,
+                None => {
+                    if used >= 4 {
+                        return None;
+                    }
+                    palette[used] = Some(p);
+                    used += 1;
+                    (used - 1) as u8
+                }
+            };
+            idx[i / 4] |= slot << ((i % 4) * 2);
+        }
+        if used == 0 {
+            return None;
+        }
+        // A single-color tile is cheaper as Solid and a 2-color one as TwoTone.
+        if used < 3 {
+            return None;
+        }
+        let mut colors = [[0u8; 3]; 4];
+        for (slot, entry) in palette.iter().enumerate() {
+            colors[slot] = entry.unwrap_or([0, 0, 0]);
+        }
+        Some((colors, lz4_flex::block::compress_prepend_size(&idx)))
+    }
+
     pub fn clear_all(&mut self) {
         self.current_hashes.fill(0);
         for h in &mut self.history {
@@ -3405,7 +3459,11 @@ impl TileGridEncoder {
         }
 
         let caps = effective_caps();
+        let batch_refs = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_BATCH_REF);
+        let palette4 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE4);
         let mut ops = Vec::new();
+        // Content-addressed hits folded into one `CachedRefBatch` op (10 B / hit).
+        let mut cached_batch: Vec<(u16, u64)> = Vec::new();
         let mut new_global: Vec<u64> = Vec::new();
         let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
         // `(tile_x, tile_y, hash, rgb, w, h)` for atlas cells, in strip order.
@@ -3539,11 +3597,18 @@ impl TileGridEncoder {
                     self.history[slot].remove(pos);
                     self.history[slot].push_back(hash);
                     self.current_hashes[slot] = hash;
-                    ops.push(pane_proto::TileOp::CachedRef {
-                        tile_x: tx as u16,
-                        tile_y: ty as u16,
-                        hash,
-                    });
+                    if batch_refs {
+                        // Exact `(tile_idx, content hash)` pairs: index drift can
+                        // never alias a stale tile because the client re-checks the
+                        // hash against its content-addressed slot cache.
+                        cached_batch.push((slot as u16, hash));
+                    } else {
+                        ops.push(pane_proto::TileOp::CachedRef {
+                            tile_x: tx as u16,
+                            tile_y: ty as u16,
+                            hash,
+                        });
+                    }
                     continue;
                 }
 
@@ -3612,6 +3677,22 @@ impl TileGridEncoder {
                     continue;
                 }
 
+                // Syntax-highlighted text: up to 4 dominant colors within ±6 per
+                // channel travel as 2-bit indices (~45-75 B) with no JPEG header.
+                if palette4
+                    && let Some((palette, indices_lz4)) = self.encode_palette4(tw, th)
+                {
+                    new_global.push(hash);
+                    ops.push(pane_proto::TileOp::Palette4 {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                        palette,
+                        indices_lz4,
+                    });
+                    continue;
+                }
+
                 let tile_quality = if passive_throttled {
                     PASSIVE_TILE_QUALITY
                 } else {
@@ -3674,6 +3755,10 @@ impl TileGridEncoder {
             )
             .unwrap_or_default()
         };
+
+        if !cached_batch.is_empty() {
+            ops.push(pane_proto::TileOp::CachedRefBatch { entries: cached_batch });
+        }
 
         if self.typing_mode
             && let Some((x0, y0, x1, y1)) = typing_bbox
@@ -3764,6 +3849,8 @@ fn send_rgba_via_tiles_or_jpeg(
             pane_proto::TileOp::CachedRef { .. } => 16,
             pane_proto::TileOp::CachedSlot { .. } => 8,
             pane_proto::TileOp::CachedGlobal { .. } => 9,
+            pane_proto::TileOp::CachedRefBatch { entries } => 3 + entries.len() * 10,
+            pane_proto::TileOp::Palette4 { indices_lz4, .. } => indices_lz4.len() + 27,
             pane_proto::TileOp::CopyRect { .. } => 16,
             pane_proto::TileOp::Unknown { .. } => 4,
         })
@@ -5359,7 +5446,7 @@ mod tests {
 
     #[test]
     fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
-        assert_eq!(TILE_SIZE, 16);
+        assert_eq!(TILE_SIZE, 32);
         assert_eq!(TILE_HISTORY_CAP, 128);
         assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(170.0), 80);
@@ -5368,13 +5455,13 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 42);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 50);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 45);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
-        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
         assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(330));
-        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(500));
         assert_eq!(
             capture_stage_for(None, Some(Duration::from_millis(100))),
             CaptureStage::PointerHover
@@ -5397,7 +5484,12 @@ mod tests {
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(2000))), CaptureStage::Passive);
 
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
+        // Exercise per-tile `CachedRef` framing explicitly.
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_BATCH_REF,
+        );
         let (tw, th) = (2 * TILE_SIZE, TILE_SIZE);
         let mut enc = TileGridEncoder::new(tw as u16, th as u16);
         let frame_a = vec![16u8; tw * th * 4];
@@ -5437,8 +5529,8 @@ mod tests {
         assert_eq!((atlas2[0].0, atlas2[0].1), (1, 0));
         let decoded = image::load_from_memory_with_format(&jpeg2, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        // A single dirty tile shrink-wraps to a 16x16 atlas (no 1024 px padding).
-        assert_eq!((decoded.width(), decoded.height()), (16, 16));
+        // A single dirty tile shrink-wraps to a 32x32 atlas (no 1024 px padding).
+        assert_eq!((decoded.width(), decoded.height()), (TILE_SIZE as u32, TILE_SIZE as u32));
 
         // Revert back to frame_a: tile (1, 0) hits the 128-entry pattern cache!
         let (ops3, atlas3, jpeg3, misses3, _) = enc.encode_tiles(&frame_a, 80);
@@ -5464,8 +5556,8 @@ mod tests {
 
     #[test]
     fn keystroke_pacing_runs_at_15fps_with_crisp_settle() {
-        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
-        assert_eq!(TYPING_CAPTURE_INTERVAL, Duration::from_millis(66));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
+        assert_eq!(TYPING_CAPTURE_INTERVAL, Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(TYPING_JPEG_QUALITY, 62);
         assert_eq!(TYPING_SETTLE_DELAY, Duration::from_millis(160));
@@ -5557,7 +5649,115 @@ mod tests {
             last_frame.1
         );
         assert_eq!(PASSIVE_TILE_QUALITY, 45);
-        assert_eq!(PASSIVE_TILE_INTERVAL, Duration::from_millis(250));
+        assert_eq!(PASSIVE_TILE_INTERVAL, Duration::from_millis(500));
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn palette4_encodes_four_color_syntax_tile() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        assert!(pane_proto::msg::has_cap(
+            pane_proto::msg::CAP_ALL,
+            pane_proto::msg::CAP_TILE_PALETTE4
+        ));
+
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let colors = [[10u8, 10, 14], [220, 40, 40], [40, 200, 40], [60, 60, 220]];
+        let mut frame = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE {
+            let color = if (4..8).contains(&y) {
+                colors[1]
+            } else if (12..16).contains(&y) {
+                colors[2]
+            } else if (20..24).contains(&y) {
+                colors[3]
+            } else {
+                colors[0]
+            };
+            for x in 0..TILE_SIZE {
+                let off = (y * TILE_SIZE + x) * 4;
+                frame[off..off + 3].copy_from_slice(&color);
+                frame[off + 3] = 255;
+            }
+        }
+
+        let (ops, atlas, jpeg, _, _) = enc.encode_tiles(&frame, 95);
+        assert!(atlas.is_empty() && jpeg.is_empty(), "no JPEG header for text");
+        let [op] = ops.as_slice() else { panic!("expected one op, got {ops:?}") };
+        let pane_proto::TileOp::Palette4 { palette, indices_lz4, .. } = op else {
+            panic!("expected Palette4, got {op:?}");
+        };
+        for color in colors {
+            assert!(
+                palette.contains(&color),
+                "palette {palette:?} missing {color:?}"
+            );
+        }
+        let packed = lz4_flex::block::decompress_size_prepended(indices_lz4).unwrap();
+        assert_eq!(packed.len(), TILE_SIZE * TILE_SIZE / 4);
+        assert_eq!(packed[0] & 0x03, 0, "background row maps to palette[0]");
+        assert_eq!(packed[4 * TILE_SIZE / 4] & 0x03, 1, "red band maps to palette[1]");
+        assert_eq!(packed[12 * TILE_SIZE / 4] & 0x03, 2, "green band maps to palette[2]");
+        assert_eq!(packed[20 * TILE_SIZE / 4] & 0x03, 3, "blue band maps to palette[3]");
+        assert!(indices_lz4.len() < 120, "palette tile must stay tiny");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn cached_ref_batch_groups_content_addressed_hits() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_PALETTE4,
+        );
+        let (w, h) = (2 * TILE_SIZE, TILE_SIZE);
+        let frame_a = vec![16u8; w * h * 4];
+        let mut frame_b = frame_a.clone();
+        for dy in 0..TILE_SIZE {
+            for dx in TILE_SIZE..w {
+                let off = (dy * w + dx) * 4;
+                frame_b[off] = if (dx + dy) % 2 == 0 { 200 } else { 30 };
+                frame_b[off + 1] = 90;
+            }
+        }
+
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let _ = enc.encode_tiles(&frame_a, 80);
+        let _ = enc.encode_tiles(&frame_b, 80);
+        let (ops, _, _, misses, _) = enc.encode_tiles(&frame_a, 80);
+        assert_eq!(misses, 0);
+        let batch = ops
+            .iter()
+            .find_map(|op| match op {
+                pane_proto::TileOp::CachedRefBatch { entries } => Some(entries.clone()),
+                _ => None,
+            })
+            .expect("batched cache hit expected");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, 1, "tile index must be exact");
+        assert!(
+            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedRef { .. })),
+            "individual refs must be folded into the batch"
+        );
+
+        // Without the capability each hit keeps its own 15-byte frame.
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_PALETTE4
+                & !pane_proto::msg::CAP_TILE_BATCH_REF,
+        );
+        let mut legacy = TileGridEncoder::new(w as u16, h as u16);
+        let _ = legacy.encode_tiles(&frame_a, 80);
+        let _ = legacy.encode_tiles(&frame_b, 80);
+        let (ops, _, _, _, _) = legacy.encode_tiles(&frame_a, 80);
+        assert!(
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedRef { tile_x: 1, .. })),
+            "legacy path keeps CachedRef, got {ops:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, pane_proto::TileOp::CachedRefBatch { .. })));
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 
@@ -5566,7 +5766,7 @@ mod tests {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
 
-        // 16 x 5 = 80 non-solid tiles -> atlas wraps onto a second 1024x16 row.
+        // 16 x 5 = 80 non-solid tiles -> 32-column atlas wraps onto 3 rows.
         let (w, h) = (16 * TILE_SIZE, 5 * TILE_SIZE);
         let mut enc = TileGridEncoder::new(w as u16, h as u16);
         let mut frame = vec![255u8; w * h * 4];
@@ -5591,11 +5791,13 @@ mod tests {
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG")
             .to_rgb8();
-        assert_eq!(decoded.dimensions(), (ATLAS_COLS * 16, 2 * 16));
+        let atlas_rows = 80u32.div_ceil(ATLAS_COLS);
+        let tile_px = TILE_SIZE as u32;
+        assert_eq!(decoded.dimensions(), (ATLAS_COLS * tile_px, atlas_rows * tile_px));
 
         for idx in 0..80usize {
-            let ox = ((idx as u32) % ATLAS_COLS) * 16;
-            let oy = ((idx as u32) / ATLAS_COLS) * 16;
+            let ox = ((idx as u32) % ATLAS_COLS) * tile_px;
+            let oy = ((idx as u32) / ATLAS_COLS) * tile_px;
             let p = decoded.get_pixel(ox + 4, oy + 4).0;
             let expected_r = (idx * 3) as i32;
             assert!(
@@ -5635,8 +5837,11 @@ mod tests {
         assert_eq!(atlas.len(), 10);
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .expect("valid atlas JPEG");
-        // 10 tiles -> 160 px wide, not a padded 1024 px strip.
-        assert_eq!((decoded.width(), decoded.height()), (160, 16));
+        // 10 tiles -> 320 px wide, not a padded 1024 px strip.
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (10 * TILE_SIZE as u32, TILE_SIZE as u32)
+        );
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -5839,7 +6044,11 @@ mod tests {
     #[test]
     fn compact_cached_slot_reuses_ring_entry() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_BATCH_REF,
+        );
 
         let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
         let mut a = vec![255u8; TILE_SIZE * TILE_SIZE * 4];
