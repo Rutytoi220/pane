@@ -29,6 +29,8 @@ pub const CAP_TILE_GLOBAL_CACHE: u64 = 1 << 8;
 pub const CAP_TILE_BATCH_REF: u64 = 1 << 9;
 /// 4-color LZ4 `TileOp::Palette4` tiles for syntax-highlighted text.
 pub const CAP_TILE_PALETTE4: u64 = 1 << 10;
+/// 8-color LZ4 `TileOp::Palette8` tiles for richer syntax highlighting.
+pub const CAP_TILE_PALETTE8: u64 = 1 << 11;
 pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_HYPER_MOD
     | CAP_TILE_SOLID
@@ -39,7 +41,8 @@ pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_REPEAT_FRAME
     | CAP_TILE_GLOBAL_CACHE
     | CAP_TILE_BATCH_REF
-    | CAP_TILE_PALETTE4;
+    | CAP_TILE_PALETTE4
+    | CAP_TILE_PALETTE8;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -272,6 +275,7 @@ const TILE_OP_TWO_TONE: u8 = 5;
 const TILE_OP_CACHED_GLOBAL: u8 = 6;
 const TILE_OP_CACHED_REF_BATCH: u8 = 7;
 const TILE_OP_PALETTE4: u8 = 8;
+const TILE_OP_PALETTE8: u8 = 9;
 
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
@@ -310,6 +314,14 @@ pub enum TileOp {
         tile_y: u16,
         hash: u64,
         palette: [[u8; 3]; 4],
+        indices_lz4: Vec<u8>,
+    },
+    /// 8-color palette text tile: 3-bit indices packed 8 px / 3 bytes, LZ4.
+    Palette8 {
+        tile_x: u16,
+        tile_y: u16,
+        hash: u64,
+        palette: [[u8; 3]; 8],
         indices_lz4: Vec<u8>,
     },
     /// Forward-compatibility sentinel for a tag this build does not understand.
@@ -373,6 +385,16 @@ impl TileOp {
                 }
                 payload.extend_from_slice(indices_lz4);
                 TILE_OP_PALETTE4
+            }
+            Self::Palette8 { tile_x, tile_y, hash, palette, indices_lz4 } => {
+                payload.extend_from_slice(&tile_x.to_le_bytes());
+                payload.extend_from_slice(&tile_y.to_le_bytes());
+                payload.extend_from_slice(&hash.to_le_bytes());
+                for color in palette {
+                    payload.extend_from_slice(color);
+                }
+                payload.extend_from_slice(indices_lz4);
+                TILE_OP_PALETTE8
             }
             Self::TwoTone { tile_x, tile_y, hash, bg, fg, mask_lz4 } => {
                 payload.extend_from_slice(&tile_x.to_le_bytes());
@@ -471,6 +493,22 @@ impl<'de> Deserialize<'de> for TileOp {
                 ],
                 indices_lz4: p[24..].to_vec(),
             }),
+            TILE_OP_PALETTE8 if len >= 36 => Ok(Self::Palette8 {
+                tile_x: u16_at(0),
+                tile_y: u16_at(2),
+                hash: u64_at(4),
+                palette: [
+                    [p[12], p[13], p[14]],
+                    [p[15], p[16], p[17]],
+                    [p[18], p[19], p[20]],
+                    [p[21], p[22], p[23]],
+                    [p[24], p[25], p[26]],
+                    [p[27], p[28], p[29]],
+                    [p[30], p[31], p[32]],
+                    [p[33], p[34], p[35]],
+                ],
+                indices_lz4: p[36..].to_vec(),
+            }),
             TILE_OP_TWO_TONE if len >= 18 => Ok(Self::TwoTone {
                 tile_x: u16_at(0),
                 tile_y: u16_at(2),
@@ -487,7 +525,8 @@ impl<'de> Deserialize<'de> for TileOp {
             | TILE_OP_TWO_TONE
             | TILE_OP_CACHED_GLOBAL
             | TILE_OP_CACHED_REF_BATCH
-            | TILE_OP_PALETTE4 => {
+            | TILE_OP_PALETTE4
+            | TILE_OP_PALETTE8 => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -635,6 +674,8 @@ mod tests {
         assert_eq!(TILE_SIZE * TILE_SIZE / 2, 512);
         // 1024 px -> 2-bit indices packed 4 px/byte = 256 bytes before LZ4.
         assert_eq!(TILE_SIZE * TILE_SIZE / 4, 256);
+        // 1024 px -> 3-bit indices packed 8 px / 3 bytes = 384 bytes before LZ4.
+        assert_eq!(TILE_SIZE * TILE_SIZE * 3 / 8, 384);
         // 32 atlas columns of 32 px stay at 1024 px, under JPEG's u16 row limit.
         assert_eq!(32 * TILE_SIZE, 1024);
     }
@@ -657,10 +698,12 @@ mod tests {
         assert!(has_cap(CAP_ALL, CAP_TILE_COPY_RECT));
         assert!(has_cap(CAP_ALL, CAP_TILE_BATCH_REF));
         assert!(has_cap(CAP_ALL, CAP_TILE_PALETTE4));
+        assert!(has_cap(CAP_ALL, CAP_TILE_PALETTE8));
         assert!(!has_cap(legacy, CAP_TILE_COMPACT_REF));
         assert!(!has_cap(legacy, CAP_TILE_COPY_RECT));
         assert!(!has_cap(legacy, CAP_TILE_BATCH_REF));
         assert!(!has_cap(legacy, CAP_TILE_PALETTE4));
+        assert!(!has_cap(legacy, CAP_TILE_PALETTE8));
     }
 
     #[test]
@@ -709,6 +752,22 @@ mod tests {
                 hash: 0xABCD_EF01_2345_6789,
                 palette: [[0, 0, 0], [200, 40, 40], [40, 200, 40], [240, 240, 240]],
                 indices_lz4: vec![9, 8, 7, 6],
+            },
+            TileOp::Palette8 {
+                tile_x: 9,
+                tile_y: 10,
+                hash: 0x1122_3344_5566_7788,
+                palette: [
+                    [1, 2, 3],
+                    [4, 5, 6],
+                    [7, 8, 9],
+                    [10, 11, 12],
+                    [13, 14, 15],
+                    [16, 17, 18],
+                    [19, 20, 21],
+                    [22, 23, 24],
+                ],
+                indices_lz4: vec![5, 4, 3, 2, 1],
             },
         ];
         let wire = postcard::to_allocvec(&ops).unwrap();

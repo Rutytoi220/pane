@@ -177,6 +177,8 @@ pub struct FrameAckTracker {
     scroll_settle_at: Mutex<Option<Instant>>,
     /// One-shot crisp hover settle (`160 ms` after the last `GuiMouseMove`).
     pointer_settle_at: Mutex<Option<Instant>>,
+    /// One-shot crisp passive settle (`250 ms` after streaming TUI text stops).
+    passive_settle_at: Mutex<Option<Instant>>,
     /// Trailing 1-second outbound bytes for the bandwidth governor.
     outbound_window: Mutex<VecDeque<(Instant, usize)>>,
     governor_delay_ms: AtomicU64,
@@ -274,6 +276,34 @@ impl FrameAckTracker {
             0
         };
         self.governor_delay_ms.store(delay, Ordering::Relaxed);
+    }
+
+    /// Trailing 1-second outbound byte count (bandwidth governor input).
+    pub fn outbound_bytes_1s(&self) -> usize {
+        self.outbound_window
+            .lock()
+            .map(|w| w.iter().map(|(_, n)| *n).sum())
+            .unwrap_or(0)
+    }
+
+    /// Arm the one-shot passive settle: called after a passive frame delivered
+    /// changes, so the deadline slides forward while a TUI keeps generating.
+    pub fn arm_passive_settle(&self) {
+        if let Ok(mut settle) = self.passive_settle_at.lock() {
+            *settle = Some(Instant::now() + PASSIVE_SETTLE_DELAY);
+        }
+    }
+
+    /// Consume a due passive settle so exactly one `Q=80` frame is sent.
+    pub fn take_passive_settle(&self) -> bool {
+        let Ok(mut settle) = self.passive_settle_at.lock() else { return false };
+        match *settle {
+            Some(deadline) if Instant::now() >= deadline => {
+                *settle = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn governed_quality(&self, base: u8) -> u8 {
@@ -405,7 +435,14 @@ impl FrameAckTracker {
                 return;
             }
             let stage = self.capture_stage();
-            let interval = capture_interval_for_stage(stage);
+            let interval = if matches!(stage, CaptureStage::Passive)
+                && self.outbound_bytes_1s() > PASSIVE_BYTE_BUDGET
+            {
+                // Streaming TUI over budget: stretch to at most 2.5 FPS.
+                PASSIVE_GOVERNOR_INTERVAL
+            } else {
+                capture_interval_for_stage(stage)
+            };
             let governor = Duration::from_millis(self.governor_delay_ms());
             // Hover stays >= 12.5 FPS: the 8-tile atlas cap keeps frames small,
             // so the byte-rate governor may only stretch a frame to 80 ms total.
@@ -498,6 +535,18 @@ pub const POINTER_SETTLE_QUALITY: u8 = 80;
 pub const POINTER_HOVER_MAX_GOVERNOR_DELAY: Duration = Duration::from_millis(14);
 /// Max dirty tiles packed into one hover atlas frame (rest stream next tick).
 pub const HOVER_ATLAS_MAX_TILES: usize = 8;
+/// Passive (streaming TUI) pacing: 4 FPS at `Q=28`.
+pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
+pub const PASSIVE_JPEG_QUALITY: u8 = 28;
+/// Passive governor: over `18 KB/s`, drop to `Q=22` and stretch to `400 ms`.
+pub const PASSIVE_BYTE_BUDGET: usize = 18_000;
+pub const PASSIVE_GOVERNOR_QUALITY: u8 = 22;
+pub const PASSIVE_GOVERNOR_INTERVAL: Duration = Duration::from_millis(400);
+/// Max dirty tiles packed into one passive atlas frame (rest drain next tick).
+pub const PASSIVE_ATLAS_MAX_TILES: usize = 16;
+/// One-shot crisp passive settle this long after the last changing frame.
+pub const PASSIVE_SETTLE_DELAY: Duration = Duration::from_millis(250);
+pub const PASSIVE_SETTLE_QUALITY: u8 = 80;
 /// A pointer click/scroll inside this window cancels typing mode.
 const TYPING_POINTER_GRACE: Duration = Duration::from_millis(300);
 
@@ -601,7 +650,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
         CaptureStage::Recent => Duration::from_millis(72),
         CaptureStage::Scrolling => Duration::from_millis(200),
         CaptureStage::PointerHover => Duration::from_millis(66),
-        CaptureStage::Passive => Duration::from_millis(500),
+        CaptureStage::Passive => PASSIVE_CAPTURE_INTERVAL,
     }
 }
 
@@ -616,6 +665,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         last_scroll_at: Mutex::new(None),
         scroll_settle_at: Mutex::new(None),
         pointer_settle_at: Mutex::new(None),
+        passive_settle_at: Mutex::new(None),
         outbound_window: Mutex::new(VecDeque::with_capacity(32)),
         governor_delay_ms: AtomicU64::new(0),
         input_capture_at: Mutex::new(None),
@@ -2866,7 +2916,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Recent => 65,
         CaptureStage::Scrolling => 28,
         CaptureStage::PointerHover => 22,
-        CaptureStage::Passive => 45,
+        CaptureStage::Passive => PASSIVE_JPEG_QUALITY,
     }
 }
 
@@ -2897,6 +2947,8 @@ pub struct TileGridEncoder {
     diff_threshold: u8,
     /// Hover pacing caps each frame's atlas to `HOVER_ATLAS_MAX_TILES` tiles.
     hover: bool,
+    /// Passive streaming-TUI pacing caps the atlas to `PASSIVE_ATLAS_MAX_TILES`.
+    passive_mode: bool,
     /// Previous frame RGBA for vertical-scroll (`CopyRect`) detection.
     prev_rgba: Vec<u8>,
     /// Typing mode: only the focal text region and non-animated tiles update
@@ -2936,6 +2988,7 @@ impl TileGridEncoder {
             quant_buf: Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3),
             diff_threshold: 2,
             hover: false,
+            passive_mode: false,
             prev_rgba: Vec::new(),
             typing_mode: false,
             change_mask: vec![0; total],
@@ -3068,6 +3121,21 @@ impl TileGridEncoder {
         // Normal sensitivity even during hover: subtle highlights must not go stale.
         self.diff_threshold = 2;
         self.hover = hover;
+    }
+
+    /// Passive streaming-TUI mode: spread large TUI updates over several ticks.
+    pub fn set_passive_mode(&mut self, passive: bool) {
+        self.passive_mode = passive;
+    }
+
+    fn atlas_tile_cap(&self) -> Option<usize> {
+        if self.hover {
+            Some(HOVER_ATLAS_MAX_TILES)
+        } else if self.passive_mode {
+            Some(PASSIVE_ATLAS_MAX_TILES)
+        } else {
+            None
+        }
     }
 
     /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
@@ -3208,6 +3276,63 @@ impl TileGridEncoder {
             return None;
         }
         let mut colors = [[0u8; 3]; 4];
+        for (slot, entry) in palette.iter().enumerate() {
+            colors[slot] = entry.unwrap_or([0, 0, 0]);
+        }
+        Some((colors, lz4_flex::block::compress_prepend_size(&idx)))
+    }
+
+    /// Encode the current `rgb_buf` tile as up to 8 palette colors with 3-bit
+    /// indices (8 px / 3 bytes, LZ4) when every pixel is within `±14` per
+    /// channel of one of them. Richer syntax highlighting, still no JPEG header.
+    fn encode_palette8(
+        &self,
+        tw: usize,
+        th: usize,
+    ) -> Option<([[u8; 3]; 8], Vec<u8>)> {
+        const TOLERANCE: u8 = 14;
+        let mut palette: [Option<[u8; 3]>; 8] = [None; 8];
+        let mut used = 0usize;
+        let n = tw * th;
+        let mut idx = vec![0u8; (n * 3).div_ceil(8)];
+
+        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
+            let p = [px[0], px[1], px[2]];
+            let mut matched = None;
+            for (slot, entry) in palette.iter().enumerate().take(used) {
+                let c = entry.expect("filled palette entry");
+                if p[0].abs_diff(c[0]) <= TOLERANCE
+                    && p[1].abs_diff(c[1]) <= TOLERANCE
+                    && p[2].abs_diff(c[2]) <= TOLERANCE
+                {
+                    matched = Some(slot as u8);
+                    break;
+                }
+            }
+            let slot = match matched {
+                Some(slot) => slot,
+                None => {
+                    if used >= 8 {
+                        return None;
+                    }
+                    palette[used] = Some(p);
+                    used += 1;
+                    (used - 1) as u8
+                }
+            };
+            // 3-bit little-endian bitstream: 8 pixels exactly fill 3 bytes.
+            let bit = i * 3;
+            let byte = bit / 8;
+            let shift = bit % 8;
+            idx[byte] |= slot << shift;
+            if shift > 5 {
+                idx[byte + 1] |= slot >> (8 - shift);
+            }
+        }
+        if used < 3 {
+            return None;
+        }
+        let mut colors = [[0u8; 3]; 8];
         for (slot, entry) in palette.iter().enumerate() {
             colors[slot] = entry.unwrap_or([0, 0, 0]);
         }
@@ -3499,6 +3624,7 @@ impl TileGridEncoder {
         let caps = effective_caps();
         let batch_refs = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_BATCH_REF);
         let palette4 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE4);
+        let palette8 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE8);
         let mut ops = Vec::new();
         // Content-addressed hits folded into one `CachedRefBatch` op (10 B / hit).
         let mut cached_batch: Vec<(u16, u64)> = Vec::new();
@@ -3731,6 +3857,21 @@ impl TileGridEncoder {
                     continue;
                 }
 
+                // 8-color syntax highlighting: still ~70-110 B, no JPEG header.
+                if palette8
+                    && let Some((palette, indices_lz4)) = self.encode_palette8(tw, th)
+                {
+                    new_global.push(hash);
+                    ops.push(pane_proto::TileOp::Palette8 {
+                        tile_x: tx as u16,
+                        tile_y: ty as u16,
+                        hash,
+                        palette,
+                        indices_lz4,
+                    });
+                    continue;
+                }
+
                 let tile_quality = if passive_throttled {
                     PASSIVE_TILE_QUALITY
                 } else {
@@ -3739,10 +3880,12 @@ impl TileGridEncoder {
                 if pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_ATLAS_JPEG)
                     && !passive_throttled
                 {
-                    // Hover frames carry at most 8 tiles so a 15 FPS pointer glide
-                    // stays under ~14 KB/s. Deferred tiles are *unmarked* so the
-                    // change is re-detected and streams on the next 66 ms tick.
-                    if self.hover && atlas_tiles.len() >= HOVER_ATLAS_MAX_TILES {
+                    // Hover frames carry at most 8 tiles (15 FPS glide <= 14 KB/s) and
+                    // passive TUI frames at most 16 (4 FPS drain <= 15 KB/s). Deferred
+                    // tiles are *unmarked* so the change is re-detected next tick.
+                    if let Some(cap) = self.atlas_tile_cap()
+                        && atlas_tiles.len() >= cap
+                    {
                         if self.history[slot].back() == Some(&hash) {
                             self.history[slot].pop_back();
                         }
@@ -3874,15 +4017,27 @@ fn send_rgba_via_tiles_or_jpeg(
     // ...and exactly one crisp `Q=80` frame 160 ms after the pointer stops.
     let pointer_settle = matches!(stage, CaptureStage::PointerHover)
         && frame_ack.take_pointer_settle();
+    let passive = matches!(stage, CaptureStage::Passive);
+    // ...and one crisp `Q=80` frame 250 ms after a streaming TUI stops changing.
+    let passive_settle = passive && frame_ack.take_passive_settle();
     tiles.set_typing_mode(typing && !settle);
+    tiles.set_passive_mode(passive && !passive_settle);
     let base_quality = tile_jpeg_quality_for_stage(stage, srtt);
     // Keys/clicks and the one-shot crisp settles stay exempt from the governor.
     let quality = if settle {
         TYPING_SETTLE_QUALITY
     } else if pointer_settle {
         POINTER_SETTLE_QUALITY
+    } else if passive_settle {
+        PASSIVE_SETTLE_QUALITY
     } else if typing {
         TYPING_JPEG_QUALITY
+    } else if passive {
+        if frame_ack.outbound_bytes_1s() > PASSIVE_BYTE_BUDGET {
+            PASSIVE_GOVERNOR_QUALITY
+        } else {
+            base_quality
+        }
     } else if matches!(stage, CaptureStage::Active) {
         base_quality
     } else {
@@ -3892,6 +4047,10 @@ fn send_rgba_via_tiles_or_jpeg(
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
         return true;
+    }
+    if passive {
+        // Push the settle deadline forward while the TUI keeps generating.
+        frame_ack.arm_passive_settle();
     }
 
     let op_bytes: usize = ops
@@ -3905,6 +4064,7 @@ fn send_rgba_via_tiles_or_jpeg(
             pane_proto::TileOp::CachedGlobal { .. } => 9,
             pane_proto::TileOp::CachedRefBatch { entries } => 3 + entries.len() * 10,
             pane_proto::TileOp::Palette4 { indices_lz4, .. } => indices_lz4.len() + 27,
+            pane_proto::TileOp::Palette8 { indices_lz4, .. } => indices_lz4.len() + 39,
             pane_proto::TileOp::CopyRect { .. } => 16,
             pane_proto::TileOp::Unknown { .. } => 4,
         })
@@ -5509,7 +5669,14 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 22);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 45);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 28);
+        assert_eq!(PASSIVE_JPEG_QUALITY, 28);
+        assert_eq!(PASSIVE_GOVERNOR_QUALITY, 22);
+        assert_eq!(PASSIVE_BYTE_BUDGET, 18_000);
+        assert_eq!(PASSIVE_GOVERNOR_INTERVAL, Duration::from_millis(400));
+        assert_eq!(PASSIVE_ATLAS_MAX_TILES, 16);
+        assert_eq!(PASSIVE_SETTLE_DELAY, Duration::from_millis(250));
+        assert_eq!(PASSIVE_SETTLE_QUALITY, 80);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
@@ -5519,7 +5686,8 @@ mod tests {
         assert_eq!(POINTER_SETTLE_QUALITY, 80);
         assert_eq!(POINTER_SETTLE_DELAY, Duration::from_millis(160));
         assert_eq!(POINTER_HOVER_MAX_GOVERNOR_DELAY, Duration::from_millis(14));
-        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(500));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Passive), Duration::from_millis(250));
+        assert_eq!(PASSIVE_CAPTURE_INTERVAL, Duration::from_millis(250));
         assert_eq!(
             capture_stage_for(None, Some(Duration::from_millis(100))),
             CaptureStage::PointerHover
@@ -5610,6 +5778,109 @@ mod tests {
         assert!(jpeg4.is_empty());
         assert!(matches!(ops4[0], pane_proto::TileOp::Solid { tile_x: 1, tile_y: 0, .. }));
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn palette8_encodes_rich_syntax_tile() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        assert!(pane_proto::msg::has_cap(
+            pane_proto::msg::CAP_ALL,
+            pane_proto::msg::CAP_TILE_PALETTE8
+        ));
+
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let colors = [
+            [20u8, 20, 20],
+            [200, 40, 40],
+            [40, 200, 40],
+            [60, 60, 220],
+            [220, 200, 40],
+            [200, 60, 200],
+            [40, 200, 200],
+        ];
+        let mut frame = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE {
+            let band = (y / 4).min(colors.len() - 1);
+            for x in 0..TILE_SIZE {
+                let off = (y * TILE_SIZE + x) * 4;
+                frame[off..off + 3].copy_from_slice(&colors[band]);
+                frame[off + 3] = 255;
+            }
+        }
+
+        let (ops, atlas, jpeg, _, _) = enc.encode_tiles(&frame, 95);
+        assert!(atlas.is_empty() && jpeg.is_empty(), "no JPEG header for text");
+        let [op] = ops.as_slice() else { panic!("expected one op, got {ops:?}") };
+        let pane_proto::TileOp::Palette8 { palette, indices_lz4, .. } = op else {
+            panic!("expected Palette8, got {op:?}");
+        };
+        for color in colors {
+            assert!(palette.contains(&color), "palette {palette:?} missing {color:?}");
+        }
+        let packed = lz4_flex::block::decompress_size_prepended(indices_lz4).unwrap();
+        assert_eq!(packed.len(), TILE_SIZE * TILE_SIZE * 3 / 8);
+        assert_eq!(packed[0] & 0x07, 0, "background rows map to palette[0]");
+        // Pixel (y=4, x=0) starts group 4 -> byte 12, bit 0.
+        assert_eq!(packed[4 * TILE_SIZE * 3 / 8] & 0x07, 1);
+        assert!(indices_lz4.len() < 140, "palette8 tile must stay tiny: {}", indices_lz4.len());
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn passive_atlas_caps_sixteen_tiles_and_drains_next_tick() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(
+            pane_proto::msg::CAP_ALL
+                & !pane_proto::msg::CAP_TILE_TWO_TONE
+                & !pane_proto::msg::CAP_TILE_PALETTE4
+                & !pane_proto::msg::CAP_TILE_PALETTE8,
+        );
+        let (cols, rows) = (6usize, 3usize);
+        let (w, h) = (cols * TILE_SIZE, rows * TILE_SIZE);
+        let mut enc = TileGridEncoder::new(w as u16, h as u16);
+        let mut frame = vec![0u8; w * h * 4];
+        for px in frame.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let _ = enc.encode_tiles(&frame, 80);
+        for idx in 0..cols * rows {
+            let (tx, ty) = (idx % cols, idx / cols);
+            for dy in 0..TILE_SIZE {
+                for dx in 0..TILE_SIZE {
+                    let off = ((ty * TILE_SIZE + dy) * w + tx * TILE_SIZE + dx) * 4;
+                    let c = if dx < TILE_SIZE / 2 {
+                        [(idx * 9 + 30) as u8, 50, 80]
+                    } else {
+                        [210, (idx * 13 + 20) as u8, 30]
+                    };
+                    frame[off..off + 3].copy_from_slice(&c);
+                    frame[off + 3] = 255;
+                }
+            }
+        }
+
+        enc.set_passive_mode(true);
+        let (_, atlas1, _, misses1, _) = enc.encode_tiles(&frame, 28);
+        assert_eq!(atlas1.len(), PASSIVE_ATLAS_MAX_TILES);
+        assert_eq!(misses1, PASSIVE_ATLAS_MAX_TILES);
+        let (_, atlas2, _, misses2, _) = enc.encode_tiles(&frame, 28);
+        assert_eq!(atlas2.len(), cols * rows - PASSIVE_ATLAS_MAX_TILES);
+        assert_eq!(misses2, cols * rows - PASSIVE_ATLAS_MAX_TILES);
+        let (_, atlas3, _, _, _) = enc.encode_tiles(&frame, 28);
+        assert!(atlas3.is_empty(), "all dirty tiles must drain without artifacts");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn passive_settle_fires_once_after_streaming_stops() {
+        let ack = new_frame_ack();
+        assert!(!ack.take_passive_settle());
+        ack.arm_passive_settle();
+        assert!(!ack.take_passive_settle(), "settle must wait 250 ms");
+        std::thread::sleep(PASSIVE_SETTLE_DELAY + Duration::from_millis(30));
+        assert!(ack.take_passive_settle(), "one crisp Q=80 frame");
+        assert!(!ack.take_passive_settle(), "settle is single-shot");
     }
 
     #[test]
