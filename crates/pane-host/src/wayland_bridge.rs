@@ -635,6 +635,18 @@ fn typing_pointer_idle() -> Option<Duration> {
     Some(Duration::from_millis(typing_now_ms().saturating_sub(last)))
 }
 
+/// True when a key/click/scroll landed within `grace` (chronic-animation gate).
+fn recent_user_input_within(grace: Duration) -> bool {
+    let now = typing_now_ms();
+    let grace_ms = grace.as_millis() as u64;
+    [&TYPING_LAST_KEY_MS, &TYPING_LAST_POINTER_MS]
+        .into_iter()
+        .any(|clock| {
+            let last = clock.load(Ordering::Relaxed);
+            last != 0 && now.saturating_sub(last) < grace_ms
+        })
+}
+
 /// Typing is active only while keys are recent and no click/scroll intervened.
 pub fn typing_mode_active(key_age: Option<Duration>, pointer_idle: Option<Duration>) -> bool {
     let Some(key_age) = key_age else { return false };
@@ -1489,6 +1501,195 @@ fn hyprland_ipc(socket_path: &Path, cmd: &str) -> Result<String, String> {
         .read_to_string(&mut resp)
         .map_err(|e| format!("hyprland ipc read: {e}"))?;
     Ok(resp)
+}
+
+/// Saved Hyprland `borderangle` animation config (`hyprctl -j animations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorderAngleAnim {
+    pub enabled: bool,
+    pub speed: String,
+    pub bezier: String,
+    pub style: String,
+}
+
+impl BorderAngleAnim {
+    /// Exact `hyprctl keyword animation <rule>` value for this config.
+    pub fn rule(&self) -> String {
+        self.rule_with_enabled(self.enabled)
+    }
+
+    /// Same rule with the enabled bit overridden (`false` disables the animation).
+    pub fn rule_with_enabled(&self, enabled: bool) -> String {
+        format!(
+            "borderangle,{},{},{},{}",
+            u8::from(enabled),
+            self.speed,
+            self.bezier,
+            self.style
+        )
+    }
+}
+
+/// Extract the `borderangle` entry out of `hyprctl -j animations` JSON.
+///
+/// The object layout is `{ "name": "borderangle", "enabled": true,
+/// "speed": 8.0, "bezier": "default", "style": "loop" }`; missing optional
+/// fields fall back to Hyprland's own defaults.
+pub fn parse_borderangle_animation(json: &str) -> Option<BorderAngleAnim> {
+    fn value_after<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+        let pat = format!("\"{key}\"");
+        let pos = obj.find(&pat)?;
+        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
+        Some(rest)
+    }
+    fn extract_str(obj: &str, key: &str) -> Option<String> {
+        let rest = value_after(obj, key)?.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_owned())
+    }
+    fn extract_bool(obj: &str, key: &str) -> Option<bool> {
+        let rest = value_after(obj, key)?;
+        if rest.starts_with("true") {
+            Some(true)
+        } else if rest.starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    fn extract_f64_text(obj: &str, key: &str) -> Option<String> {
+        let rest = value_after(obj, key)?;
+        let num: String = rest
+            .chars()
+            .take_while(|c| *c == '-' || *c == '+' || *c == '.' || c.is_ascii_digit())
+            .collect();
+        if num.is_empty() { None } else { Some(num) }
+    }
+
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in json.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    let obj = &json[start..=idx];
+                    if extract_str(obj, "name").as_deref() != Some("borderangle") {
+                        continue;
+                    }
+                    return Some(BorderAngleAnim {
+                        enabled: extract_bool(obj, "enabled").unwrap_or(true),
+                        speed: extract_f64_text(obj, "speed").unwrap_or_else(|| "8".to_owned()),
+                        bezier: extract_str(obj, "bezier").unwrap_or_else(|| "default".to_owned()),
+                        style: extract_str(obj, "style").unwrap_or_else(|| "loop".to_owned()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Send `keyword animation <rule>` via the Hyprland IPC socket, falling back to
+/// the `hyprctl` binary. Failures are logged, never fatal.
+fn apply_hyprland_animation_rule(rule: &str) {
+    if let Some(sock) = find_hyprland_socket()
+        && hyprland_ipc(&sock, &format!("keyword animation {rule}")).is_ok()
+    {
+        return;
+    }
+    let status = Command::new("hyprctl")
+        .args(["keyword", "animation", rule])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        log!("failed to apply Hyprland animation rule {rule:?}");
+    }
+}
+
+fn query_hyprland_animations() -> Option<String> {
+    if let Some(sock) = find_hyprland_socket()
+        && let Ok(resp) = hyprland_ipc(&sock, "j/animations")
+        && !resp.trim().is_empty()
+    {
+        return Some(resp);
+    }
+    let out = Command::new("hyprctl")
+        .args(["animations", "-j"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Drop guard that restores the saved Hyprland `borderangle` rule on exit.
+pub struct BorderAngleGuard {
+    restore: Option<BorderAngleAnim>,
+}
+
+impl BorderAngleGuard {
+    /// No-op guard (animation kept, or no Hyprland session to touch).
+    pub fn inactive() -> Self {
+        Self { restore: None }
+    }
+}
+
+impl Drop for BorderAngleGuard {
+    fn drop(&mut self) {
+        let Some(saved) = self.restore.take() else { return };
+        let rule = saved.rule();
+        apply_hyprland_animation_rule(&rule);
+        log!("restored Hyprland animation {rule:?}");
+    }
+}
+
+/// Disable Hyprland's chronic `borderangle` gradient animation while a
+/// `pane-host` client is attached, returning a guard that restores the exact
+/// saved rule (enabled state, speed, bezier, style) on exit. Requires
+/// `HYPRLAND_INSTANCE_SIGNATURE`; otherwise it is a no-op.
+pub fn pause_borderangle_animation() -> BorderAngleGuard {
+    if !std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.is_empty()) {
+        return BorderAngleGuard::inactive();
+    }
+    let Some(saved) = query_hyprland_animations()
+        .as_deref()
+        .and_then(parse_borderangle_animation)
+    else {
+        return BorderAngleGuard::inactive();
+    };
+    if !saved.enabled {
+        return BorderAngleGuard::inactive();
+    }
+    apply_hyprland_animation_rule(&saved.rule_with_enabled(false));
+    log!("paused Hyprland borderangle animation (saved rule {:?})", saved.rule());
+    BorderAngleGuard { restore: Some(saved) }
 }
 
 /// True when Hyprland's focused window is a terminal/editor (text cursor context).
@@ -2919,11 +3120,19 @@ fn run_screencast_loop(
     result
 }
 
-/// 32x32 dirty-tile grid with a 128-entry 4-bit quantized RGB pattern hash ring per tile slot.
+/// 32x32 dirty-tile grid with a 1,024-entry 4-bit quantized RGB pattern hash ring per tile slot.
 pub const TILE_SIZE: usize = pane_proto::TILE_SIZE;
-/// Per-coordinate content-addressed tile ring: 256 entries keep Hyprland's full
-/// rotating gradient border cycle cached across window focus switches.
-pub const TILE_HISTORY_CAP: usize = 256;
+/// Per-coordinate content-addressed tile ring: 1,024 entries keep a full 8-10 s
+/// Hyprland `borderangle` rotation cached (`1024 * 8 B = 8 KB` per active tile)
+/// so later cycles collapse into a ~10 B/tile `CachedRefBatch`.
+pub const TILE_HISTORY_CAP: usize = 1_024;
+/// A tile that changed on this many consecutive captures is a chronic animation
+/// (rotating `borderangle` gradient, idle spinner) rather than user activity.
+pub const CHRONIC_CHANGE_MIN: u8 = 5;
+/// Chronic-animation tiles refresh at most once per second (`1 FPS`).
+pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Any key/click/scroll inside this window lifts the chronic-animation throttle.
+pub const CHRONIC_INPUT_GRACE: Duration = Duration::from_millis(400);
 /// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
 pub const ATLAS_COLS: u32 = 32;
 /// Cross-session tile caches are disabled; each session starts clean.
@@ -3005,8 +3214,12 @@ pub struct TileGridEncoder {
     typing_mode: bool,
     /// Per-tile bitmask of which of the last `ANIMATED_FRAME_WINDOW` frames changed.
     change_mask: Vec<u8>,
+    /// Consecutive captures in which this tile's content hash changed.
+    consecutive_changes: Vec<u8>,
     /// Last time a background-throttled tile was allowed through.
     passive_sent_at: Vec<Option<Instant>>,
+    /// Last time a chronic-animation tile was re-emitted (`1 FPS` throttle).
+    chronic_sent_at: Vec<Option<Instant>>,
     /// Active typing focal region in tile coordinates `(x0, y0, x1, y1)`.
     focal: Option<(usize, usize, usize, usize)>,
     /// Monitor name owning the persisted `host_ring_<name>.bin` cache.
@@ -3043,7 +3256,9 @@ impl TileGridEncoder {
             prev_rgba: Vec::new(),
             typing_mode: false,
             change_mask: vec![0; total],
+            consecutive_changes: vec![0; total],
             passive_sent_at: vec![None; total],
+            chronic_sent_at: vec![None; total],
             focal: None,
             ring_monitor: None,
             ring_dirty: false,
@@ -3241,6 +3456,9 @@ impl TileGridEncoder {
             self.history[slot].pop_back();
         }
         self.current_hashes[slot] = 0;
+        // The capture that incremented the counter never reached the wire, so
+        // budget deferrals must not masquerade as a chronic animation.
+        self.consecutive_changes[slot] = self.consecutive_changes[slot].saturating_sub(1);
     }
 
     /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
@@ -3256,6 +3474,12 @@ impl TileGridEncoder {
     /// `ANIMATED_FRAME_WINDOW` frames is a continuously animating border/spinner.
     fn is_animated(&self, slot: usize) -> bool {
         self.change_mask[slot].count_ones() >= u32::from(ANIMATED_FRAME_MIN)
+    }
+
+    /// A tile whose hash changed on `CHRONIC_CHANGE_MIN` or more consecutive
+    /// captures is looping on its own (Hyprland `borderangle`, idle spinner).
+    fn is_chronic_animation(&self, slot: usize) -> bool {
+        self.consecutive_changes[slot] >= CHRONIC_CHANGE_MIN
     }
 
     /// Is this tile inside the active typing focal region? Unknown focus (first
@@ -3831,6 +4055,14 @@ impl TileGridEncoder {
                 let changed = !self.have_first || forced || hash != self.current_hashes[slot];
                 if changed {
                     self.change_mask[slot] |= 1;
+                    // The first capture only seeds the tile; it has no previous
+                    // frame to differ from and must not count as an animation.
+                    if self.have_first {
+                        self.consecutive_changes[slot] =
+                            self.consecutive_changes[slot].saturating_add(1);
+                    }
+                } else {
+                    self.consecutive_changes[slot] = 0;
                 }
 
                 if self.have_first && !forced && hash == self.current_hashes[slot] {
@@ -3846,6 +4078,24 @@ impl TileGridEncoder {
                         <= self.diff_threshold
                 {
                     continue;
+                }
+
+                // Chronic animations (Hyprland `borderangle` gradient, idle
+                // spinner) changed on 5+ consecutive captures. While the user is
+                // idle, re-capture/emit them at most once per second (`1 FPS`).
+                // The skipped frame keeps its old hash, so the due capture lands
+                // within 1 s and usually hits the `CachedRefBatch` ring.
+                if !forced
+                    && self.is_chronic_animation(slot)
+                    && !recent_user_input_within(CHRONIC_INPUT_GRACE)
+                {
+                    let now = Instant::now();
+                    let due = self.chronic_sent_at[slot]
+                        .is_none_or(|t| now.duration_since(t) >= CHRONIC_TILE_INTERVAL);
+                    if !due {
+                        continue;
+                    }
+                    self.chronic_sent_at[slot] = Some(now);
                 }
 
                 // Keystroke-driven frames only refresh the focal text region and
@@ -5812,7 +6062,7 @@ mod tests {
     #[test]
     fn tile_grid_detects_unchanged_cached_and_missed_tiles() {
         assert_eq!(TILE_SIZE, 32);
-        assert_eq!(TILE_HISTORY_CAP, 256);
+        assert_eq!(TILE_HISTORY_CAP, 1_024);
         assert_eq!(adaptive_tile_jpeg_quality(40.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(170.0), 80);
         assert_eq!(adaptive_tile_jpeg_quality(300.0), 62);
@@ -6404,6 +6654,134 @@ mod tests {
         assert_eq!(PASSIVE_TILE_QUALITY, 45);
         assert_eq!(PASSIVE_TILE_INTERVAL, Duration::from_millis(500));
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn chronic_animation_throttles_to_one_fps_after_five_changes() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Tests must start from an idle-input state regardless of test ordering.
+        TYPING_LAST_KEY_MS.store(0, Ordering::Relaxed);
+        TYPING_LAST_POINTER_MS.store(0, Ordering::Relaxed);
+        set_effective_caps(pane_proto::msg::CAP_ALL & !pane_proto::msg::CAP_TILE_TWO_TONE);
+
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let render = |v: u8| {
+            let mut frame = vec![255u8; TILE_SIZE * TILE_SIZE * 4];
+            for px in frame.chunks_exact_mut(4) {
+                px[0] = v;
+                px[1] = 40;
+                px[2] = 90;
+            }
+            frame
+        };
+
+        // Seed capture, then rotate the tile once per capture (borderangle/spinner).
+        let _ = enc.encode_tiles(&render(0), 80);
+        for f in 1..=5u8 {
+            let (ops, atlas, _jpeg, _misses, _) = enc.encode_tiles(&render(f * 10), 80);
+            assert!(
+                !ops.is_empty() || !atlas.is_empty(),
+                "frame {f} must reach the wire before the chronic threshold"
+            );
+        }
+        assert_eq!(enc.consecutive_changes[0], CHRONIC_CHANGE_MIN);
+        assert!(enc.is_chronic_animation(0));
+
+        // Idle user: subsequent 4 FPS captures inside the 1 s window are skipped.
+        for _ in 0..3 {
+            let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&render(99), 80);
+            assert!(ops.is_empty() && atlas.is_empty() && jpeg.is_empty());
+            assert_eq!(misses, 0, "a throttled chronic tile is not a cache miss");
+        }
+
+        // A fresh key/click/scroll lifts the throttle immediately.
+        note_typing_pointer();
+        let (ops_live, atlas_live, ..) = enc.encode_tiles(&render(99), 80);
+        assert!(
+            !ops_live.is_empty() || !atlas_live.is_empty(),
+            "user input must bypass the chronic throttle"
+        );
+
+        // Once the input grace expires, the 1 s per-tile interval applies again.
+        TYPING_LAST_POINTER_MS.store(0, Ordering::Relaxed);
+        enc.chronic_sent_at[0] = Some(Instant::now() - CHRONIC_TILE_INTERVAL);
+        let (ops_due, atlas_due, ..) = enc.encode_tiles(&render(120), 80);
+        assert!(
+            !ops_due.is_empty() || !atlas_due.is_empty(),
+            "the tile re-emits once the 1000 ms interval elapses"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn tile_ring_retains_1024_distinct_versions() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+        assert_eq!(TILE_HISTORY_CAP, 1_024);
+
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let render = |n: usize| {
+            let mut frame = vec![40u8; TILE_SIZE * TILE_SIZE * 4];
+            for px in frame.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            let lo = (n & 0xFF) as u8;
+            let hi = ((n >> 8) & 0xFF) as u8;
+            frame[0] = lo;
+            frame[1] = hi;
+            frame[2] = 255u8.wrapping_sub(lo);
+            frame
+        };
+
+        let _ = enc.encode_tiles(&render(0), 80);
+        let first_hash = enc.current_hashes[0];
+        let mut last_hash = first_hash;
+        for n in 1..=(TILE_HISTORY_CAP + 40) {
+            // Keep the chronic throttle out of this ring-size measurement.
+            enc.consecutive_changes[0] = 0;
+            let _ = enc.encode_tiles(&render(n), 80);
+            last_hash = enc.current_hashes[0];
+        }
+
+        let ring = &enc.history[0];
+        assert_eq!(ring.len(), TILE_HISTORY_CAP);
+        assert_eq!(ring.back(), Some(&last_hash));
+        assert!(
+            !ring.contains(&first_hash),
+            "the oldest of 1,064 distinct versions must be evicted"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn parses_and_restores_borderangle_animation_rule() {
+        let json = r#"[
+            {"name":"windows","enabled":true,"speed":7.0,"bezier":"default","style":"popin 80%"},
+            {"name":"borderangle","overridden":false,"bezier":"myBezier","enabled":true,"speed":30.0,"style":"loop"}
+        ]"#;
+        let anim = parse_borderangle_animation(json).expect("borderangle entry");
+        assert!(anim.enabled);
+        assert_eq!(anim.speed, "30.0");
+        assert_eq!(anim.bezier, "myBezier");
+        assert_eq!(anim.style, "loop");
+        // Restore uses the exact saved enabled state/speed/bezier/style.
+        assert_eq!(anim.rule(), "borderangle,1,30.0,myBezier,loop");
+        // Pausing flips only the enabled bit.
+        assert_eq!(anim.rule_with_enabled(false), "borderangle,0,30.0,myBezier,loop");
+    }
+
+    #[test]
+    fn borderangle_parse_handles_missing_entries_and_defaults() {
+        assert!(parse_borderangle_animation("[]").is_none());
+        assert!(parse_borderangle_animation(r#"[{"name":"windows","enabled":true}]"#).is_none());
+
+        let disabled = r#"[{"name":"borderangle","enabled":false,"speed":8.0}]"#;
+        let anim = parse_borderangle_animation(disabled).expect("disabled entry parses");
+        assert!(!anim.enabled);
+        assert_eq!(anim.speed, "8.0");
+        assert_eq!(anim.bezier, "default");
+        assert_eq!(anim.style, "loop");
+        assert_eq!(anim.rule(), "borderangle,0,8.0,default,loop");
     }
 
     #[test]

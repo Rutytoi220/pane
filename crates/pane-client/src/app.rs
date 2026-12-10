@@ -23,9 +23,10 @@ use pane_proto::{
 };
 use pane_proto::msg::RemoteCursorShape;
 
-/// Per-coordinate content-addressed tile ring. Matches the host's 256-entry ring
-/// so full rotating gradient border cycles hit `CachedRefBatch` across focus switches.
-const TILE_CACHE_CAP: usize = 256;
+/// Per-coordinate content-addressed tile ring. Matches the host's 1,024-entry
+/// ring (`1024 * 8 B = 8 KB` per active tile) so a full 8-10 s Hyprland
+/// `borderangle` rotation stays cached and hits `CachedRefBatch` (~10 B/tile).
+const TILE_CACHE_CAP: usize = 1_024;
 
 use crate::files_view::FileExplorer;
 use crate::gui_window_view::{
@@ -4418,11 +4419,11 @@ mod tests {
     }
 
     #[test]
-    fn tile_cache_ring_holds_256_entries() {
-        assert_eq!(TILE_CACHE_CAP, 256);
-        // The ring must outlive a full rotating Hyprland border cycle so those
-        // frames hit `CachedRefBatch` instead of re-encoding JPEG atlases.
-        assert!(TILE_CACHE_CAP >= 256);
+    fn tile_cache_ring_holds_1024_entries() {
+        assert_eq!(TILE_CACHE_CAP, 1_024);
+        // The ring must outlive a full 8-10 s rotating Hyprland border cycle so
+        // those frames hit `CachedRefBatch` instead of re-encoding JPEG atlases.
+        assert!(TILE_CACHE_CAP >= 1_024);
     }
 
     #[test]
