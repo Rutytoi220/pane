@@ -614,7 +614,7 @@ pub const TYPING_SETTLE_DELAY: Duration = Duration::from_millis(160);
 /// Crisp settle-frame quality so multi-color UI snaps sharp once typing pauses.
 pub const TYPING_SETTLE_QUALITY: u8 = 82;
 /// Throttled background tile quality (animated borders, inactive windows).
-pub const PASSIVE_TILE_QUALITY: u8 = 45;
+pub const PASSIVE_TILE_QUALITY: u8 = 52;
 /// Background/border tiles update at most 2 FPS while typing.
 pub const PASSIVE_TILE_INTERVAL: Duration = Duration::from_millis(500);
 /// A tile that changed in >= this many of the last `ANIMATED_FRAME_WINDOW` frames
@@ -640,13 +640,16 @@ pub const FOCUS_BURST_COOLDOWN: Duration = Duration::from_millis(450);
 pub const FOCUS_BURST_WIRE_LIMIT: usize = 18_000;
 pub const FOCUS_BURST_TILE_BUDGET: usize = 64;
 pub const FOCUS_BURST_ATLAS_TILES: usize = 24;
-pub const FOCUS_BURST_QUALITY: u8 = 32;
-/// Passive (streaming TUI) pacing: 4 FPS at `Q=26`.
+pub const FOCUS_BURST_QUALITY: u8 = 52;
+/// Hard JPEG quality floor. Near-black YCbCr luma elevation at low quality
+/// washes dark UI out, so every lossy tile/atlas uses at least `Q=52`.
+pub const MIN_JPEG_QUALITY: u8 = 52;
+/// Passive (streaming TUI) pacing: 4 FPS at `Q=52`.
 pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
-pub const PASSIVE_JPEG_QUALITY: u8 = 26;
+pub const PASSIVE_JPEG_QUALITY: u8 = MIN_JPEG_QUALITY;
 /// Passive governor: over `18 KB/s`, stretch up to 2 s (never clamp to 300 ms).
 pub const PASSIVE_BYTE_BUDGET: usize = 18_000;
-pub const PASSIVE_GOVERNOR_QUALITY: u8 = 22;
+pub const PASSIVE_GOVERNOR_QUALITY: u8 = MIN_JPEG_QUALITY;
 pub const PASSIVE_GOVERNOR_INTERVAL: Duration = Duration::from_millis(400);
 /// Passive: at most 16 newly encoded pixel tiles per frame (any tile type).
 pub const PASSIVE_ENCODED_TILE_BUDGET: usize = 16;
@@ -3050,8 +3053,8 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Active => adaptive_tile_jpeg_quality(srtt_ms),
         CaptureStage::Typing => TYPING_JPEG_QUALITY,
         CaptureStage::Recent => 65,
-        CaptureStage::Scrolling => 28,
-        CaptureStage::PointerHover => 22,
+        CaptureStage::Scrolling => MIN_JPEG_QUALITY,
+        CaptureStage::PointerHover => MIN_JPEG_QUALITY,
         CaptureStage::Passive => PASSIVE_JPEG_QUALITY,
         CaptureStage::DeepIdle => PASSIVE_JPEG_QUALITY,
     }
@@ -3061,6 +3064,9 @@ fn encode_rgb_tile_jpeg(rgb: &[u8], tw: u32, th: u32, quality: u8) -> Option<Vec
     use image::ImageEncoder;
     use image::codecs::jpeg::JpegEncoder;
 
+    // Never drop below the floor: low-Q near-black YCbCr luma elevation is what
+    // makes dark containers look washed out.
+    let quality = quality.max(MIN_JPEG_QUALITY);
     let mut out = Vec::with_capacity(768);
     let encoder = JpegEncoder::new_with_quality(&mut out, quality);
     encoder
@@ -3099,6 +3105,9 @@ pub struct TileGridEncoder {
     passive_mode: bool,
     /// Focused-idle pacing caps the atlas to `DEEP_IDLE_ATLAS_MAX_TILES`.
     deep_idle: bool,
+    /// This capture is the one-shot `650 ms` passive settle: re-encode only the
+    /// lossy atlas tiles that still need a crisp pass.
+    crisp_settle: bool,
     /// Last one-shot hover focus-swap burst (cooldown gate).
     last_focus_burst_at: Option<Instant>,
     /// The next `encode_tiles` call may use the widened focus-burst budget.
@@ -3112,6 +3121,9 @@ pub struct TileGridEncoder {
     change_mask: Vec<u8>,
     /// Consecutive captures in which this tile's content hash changed.
     consecutive_changes: Vec<u8>,
+    /// True when this tile's last emitted pixels came from lossy `atlas_jpeg`
+    /// at `Q < 78`; only these are re-encoded on the crisp settle tick.
+    needs_crisp_settle: Vec<bool>,
     /// Last time a background-throttled tile was allowed through.
     passive_sent_at: Vec<Option<Instant>>,
     /// Last time a chronic-animation tile was re-emitted (`1 FPS` throttle).
@@ -3154,12 +3166,14 @@ impl TileGridEncoder {
             hover: false,
             passive_mode: false,
             deep_idle: false,
+            crisp_settle: false,
             last_focus_burst_at: None,
             burst_this_frame: false,
             prev_rgba: Vec::new(),
             typing_mode: false,
             change_mask: vec![0; total],
             consecutive_changes: vec![0; total],
+            needs_crisp_settle: vec![false; total],
             passive_sent_at: vec![None; total],
             chronic_sent_at: vec![None; total],
             focal: None,
@@ -3305,6 +3319,12 @@ impl TileGridEncoder {
     /// Focused-idle mode: 1 FPS with at most 4 encoded tiles per frame.
     pub fn set_deep_idle_mode(&mut self, deep_idle: bool) {
         self.deep_idle = deep_idle;
+    }
+
+    /// Arm the one-shot crisp settle: only tiles flagged `needs_crisp_settle`
+    /// are re-encoded, so lossless palette tiles never blink.
+    pub fn set_crisp_settle(&mut self, crisp_settle: bool) {
+        self.crisp_settle = crisp_settle;
     }
 
     /// Record one captured hash and, when the negotiated capability exists,
@@ -3568,9 +3588,9 @@ impl TileGridEncoder {
                 i32::from(bg[1]) + (t * d[1] as f32).round() as i32,
                 i32::from(bg[2]) + (t * d[2] as f32).round() as i32,
             ];
-            if (i32::from(px[0]) - pred[0]).abs() > 5
-                || (i32::from(px[1]) - pred[1]).abs() > 5
-                || (i32::from(px[2]) - pred[2]).abs() > 5
+            if (i32::from(px[0]) - pred[0]).abs() > 3
+                || (i32::from(px[1]) - pred[1]).abs() > 3
+                || (i32::from(px[2]) - pred[2]).abs() > 3
             {
                 return None;
             }
@@ -3587,115 +3607,155 @@ impl TileGridEncoder {
         Some((bg, fg, packed))
     }
 
+    fn rgb_dist2(a: [u8; 3], b: [u8; 3]) -> i32 {
+        let dr = i32::from(a[0]) - i32::from(b[0]);
+        let dg = i32::from(a[1]) - i32::from(b[1]);
+        let db = i32::from(a[2]) - i32::from(b[2]);
+        dr * dr + dg * dg + db * db
+    }
+
+    fn channels_within(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+        a[0].abs_diff(b[0]) <= tolerance
+            && a[1].abs_diff(b[1]) <= tolerance
+            && a[2].abs_diff(b[2]) <= tolerance
+    }
+
+    /// Farthest-first palette selection: start with the most frequent pixel
+    /// color, then repeatedly add the color with the largest squared distance
+    /// from every chosen entry (skipping colors already covered within
+    /// `tolerance`). This guarantees close-but-distinct dark greys (`#16161a`
+    /// vs `#1e1e23`) get separate palette slots instead of snapping together.
+    fn farthest_first_palette(
+        counts: &HashMap<[u8; 3], usize>,
+        max_colors: usize,
+        tolerance: u8,
+    ) -> Vec<[u8; 3]> {
+        let Some((&first, _)) =
+            counts.iter().max_by_key(|&(&color, &count)| (count, std::cmp::Reverse(color)))
+        else {
+            return Vec::new();
+        };
+        let mut palette = vec![first];
+        while palette.len() < max_colors {
+            let mut best: Option<([u8; 3], i32)> = None;
+            for &color in counts.keys() {
+                if palette
+                    .iter()
+                    .any(|&p| Self::channels_within(color, p, tolerance))
+                {
+                    continue;
+                }
+                let nearest = palette
+                    .iter()
+                    .map(|&p| Self::rgb_dist2(color, p))
+                    .min()
+                    .unwrap_or(0);
+                let replace = match best {
+                    None => true,
+                    Some((best_color, best_dist)) => {
+                        nearest > best_dist || (nearest == best_dist && color < best_color)
+                    }
+                };
+                if replace {
+                    best = Some((color, nearest));
+                }
+            }
+            match best {
+                Some((color, _)) => palette.push(color),
+                None => break,
+            }
+        }
+        palette
+    }
+
+    /// Encode the current `rgb_buf` tile as up to `max_colors` palette entries
+    /// with `bits` index bits per pixel, LZ4-packed. Every pixel must be within
+    /// `tolerance` per RGB channel of its *nearest* palette entry.
+    fn encode_indexed_palette(
+        &self,
+        tw: usize,
+        th: usize,
+        max_colors: usize,
+        bits: usize,
+        tolerance: u8,
+    ) -> Option<(Vec<[u8; 3]>, Vec<u8>)> {
+        let n = tw * th;
+        let mut counts: HashMap<[u8; 3], usize> = HashMap::with_capacity(n);
+        for px in self.rgb_buf.chunks_exact(3) {
+            *counts.entry([px[0], px[1], px[2]]).or_insert(0) += 1;
+        }
+        let palette = Self::farthest_first_palette(&counts, max_colors, tolerance);
+        if palette.len() < 2 {
+            return None;
+        }
+        let mut idx = vec![0u8; (n * bits).div_ceil(8)];
+        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
+            let p = [px[0], px[1], px[2]];
+            let mut slot = 0usize;
+            let mut color = palette[0];
+            let mut best = Self::rgb_dist2(p, color);
+            for (candidate, &entry) in palette.iter().enumerate().skip(1) {
+                let dist = Self::rgb_dist2(p, entry);
+                if dist < best {
+                    best = dist;
+                    slot = candidate;
+                    color = entry;
+                }
+            }
+            if !Self::channels_within(p, color, tolerance) {
+                return None;
+            }
+            let bit = i * bits;
+            let byte = bit / 8;
+            let shift = bit % 8;
+            let slot = slot as u8;
+            idx[byte] |= slot << shift;
+            if shift + bits > 8 {
+                idx[byte + 1] |= slot >> (8 - shift);
+            }
+        }
+        Some((palette, lz4_flex::block::compress_prepend_size(&idx)))
+    }
+
     /// Encode the current `rgb_buf` tile as up to 4 palette colors with 2-bit
-    /// indices (4 px/byte, LZ4) when every pixel is within `±6` per channel of
+    /// indices (4 px/byte, LZ4) when every pixel is within `±3` per channel of
     /// one of them. Catches syntax-highlighted text without a JPEG header.
     fn encode_palette4(
         &self,
         tw: usize,
         th: usize,
     ) -> Option<([[u8; 3]; 4], Vec<u8>)> {
-        const TOLERANCE: u8 = 6;
-        let mut palette: [Option<[u8; 3]>; 4] = [None; 4];
-        let mut used = 0usize;
-        let n = tw * th;
-        let mut idx = vec![0u8; n.div_ceil(4)];
-
-        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
-            let p = [px[0], px[1], px[2]];
-            let mut matched = None;
-            for (slot, entry) in palette.iter().enumerate().take(used) {
-                let c = entry.expect("filled palette entry");
-                if p[0].abs_diff(c[0]) <= TOLERANCE
-                    && p[1].abs_diff(c[1]) <= TOLERANCE
-                    && p[2].abs_diff(c[2]) <= TOLERANCE
-                {
-                    matched = Some(slot as u8);
-                    break;
-                }
-            }
-            let slot = match matched {
-                Some(slot) => slot,
-                None => {
-                    if used >= 4 {
-                        return None;
-                    }
-                    palette[used] = Some(p);
-                    used += 1;
-                    (used - 1) as u8
-                }
-            };
-            idx[i / 4] |= slot << ((i % 4) * 2);
-        }
-        if used == 0 {
-            return None;
-        }
+        const TOLERANCE: u8 = 3;
+        let (palette, idx) = self.encode_indexed_palette(tw, th, 4, 2, TOLERANCE)?;
         // A single-color tile is cheaper as Solid and a 2-color one as TwoTone.
-        if used < 3 {
+        if palette.len() < 3 {
             return None;
         }
         let mut colors = [[0u8; 3]; 4];
         for (slot, entry) in palette.iter().enumerate() {
-            colors[slot] = entry.unwrap_or([0, 0, 0]);
+            colors[slot] = *entry;
         }
-        Some((colors, lz4_flex::block::compress_prepend_size(&idx)))
+        Some((colors, idx))
     }
 
     /// Encode the current `rgb_buf` tile as up to 8 palette colors with 3-bit
-    /// indices (8 px / 3 bytes, LZ4) when every pixel is within `±14` per
+    /// indices (8 px / 3 bytes, LZ4) when every pixel is within `±3` per
     /// channel of one of them. Richer syntax highlighting, still no JPEG header.
     fn encode_palette8(
         &self,
         tw: usize,
         th: usize,
     ) -> Option<([[u8; 3]; 8], Vec<u8>)> {
-        const TOLERANCE: u8 = 14;
-        let mut palette: [Option<[u8; 3]>; 8] = [None; 8];
-        let mut used = 0usize;
-        let n = tw * th;
-        let mut idx = vec![0u8; (n * 3).div_ceil(8)];
-
-        for (i, px) in self.rgb_buf.chunks_exact(3).enumerate() {
-            let p = [px[0], px[1], px[2]];
-            let mut matched = None;
-            for (slot, entry) in palette.iter().enumerate().take(used) {
-                let c = entry.expect("filled palette entry");
-                if p[0].abs_diff(c[0]) <= TOLERANCE
-                    && p[1].abs_diff(c[1]) <= TOLERANCE
-                    && p[2].abs_diff(c[2]) <= TOLERANCE
-                {
-                    matched = Some(slot as u8);
-                    break;
-                }
-            }
-            let slot = match matched {
-                Some(slot) => slot,
-                None => {
-                    if used >= 8 {
-                        return None;
-                    }
-                    palette[used] = Some(p);
-                    used += 1;
-                    (used - 1) as u8
-                }
-            };
-            // 3-bit little-endian bitstream: 8 pixels exactly fill 3 bytes.
-            let bit = i * 3;
-            let byte = bit / 8;
-            let shift = bit % 8;
-            idx[byte] |= slot << shift;
-            if shift > 5 {
-                idx[byte + 1] |= slot >> (8 - shift);
-            }
-        }
-        if used < 3 {
+        const TOLERANCE: u8 = 3;
+        let (palette, idx) = self.encode_indexed_palette(tw, th, 8, 3, TOLERANCE)?;
+        if palette.len() < 3 {
             return None;
         }
         let mut colors = [[0u8; 3]; 8];
         for (slot, entry) in palette.iter().enumerate() {
-            colors[slot] = entry.unwrap_or([0, 0, 0]);
+            colors[slot] = *entry;
         }
-        Some((colors, lz4_flex::block::compress_prepend_size(&idx)))
+        Some((colors, idx))
     }
 
     pub fn clear_all(&mut self) {
@@ -3708,6 +3768,7 @@ impl TileGridEncoder {
         }
         self.loop_cycle.fill(None);
         self.loop_phase.fill(0);
+        self.needs_crisp_settle.fill(false);
         self.force_miss.fill(false);
         self.have_first = false;
         self.prev_rgba.clear();
@@ -3969,6 +4030,7 @@ impl TileGridEncoder {
             self.sample_hashes[slot].clear();
             self.loop_cycle[slot] = None;
             self.loop_phase[slot] = 0;
+            self.needs_crisp_settle[slot] = false;
             self.force_miss[slot] = true;
         }
     }
@@ -3981,6 +4043,7 @@ impl TileGridEncoder {
         rgba: &[u8],
         jpeg_quality: u8,
     ) -> (Vec<pane_proto::TileOp>, Vec<(u16, u16, u64)>, Vec<u8>, usize, usize) {
+        let jpeg_quality = jpeg_quality.max(MIN_JPEG_QUALITY);
         let w = self.width as usize;
         let h = self.height as usize;
         let stride = w * 4;
@@ -4095,6 +4158,9 @@ impl TileGridEncoder {
                 let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
                 let slot = ty * self.cols + tx;
                 let forced = std::mem::take(&mut self.force_miss[slot]);
+                // Crisp settle only re-encodes tiles whose last wire pixels came
+                // from a low-quality lossy atlas pass.
+                let crisp_due = self.crisp_settle && self.needs_crisp_settle[slot];
                 // Autonomous loop detector: a repeating tile is replayed by the
                 // client and costs zero wire bytes until its cycle breaks.
                 let loop_step = self.update_tile_loop(
@@ -4123,7 +4189,7 @@ impl TileGridEncoder {
                     self.consecutive_changes[slot] = 0;
                 }
 
-                if self.have_first && !forced && hash == self.current_hashes[slot] {
+                if self.have_first && !forced && !crisp_due && hash == self.current_hashes[slot] {
                     continue;
                 }
 
@@ -4131,6 +4197,7 @@ impl TileGridEncoder {
                 if self.diff_threshold > 2
                     && self.have_first
                     && !forced
+                    && !crisp_due
                     && self.prev_rgba.len() == rgba.len()
                     && self.tile_max_channel_diff(rgba, px, py, tw, th, stride)
                         <= self.diff_threshold
@@ -4144,6 +4211,7 @@ impl TileGridEncoder {
                 // The skipped frame keeps its old hash, so the due capture lands
                 // within 1 s and usually hits the `CachedRefBatch` ring.
                 if !forced
+                    && !crisp_due
                     && self.is_chronic_animation(slot)
                     && !recent_user_input_within(CHRONIC_INPUT_GRACE)
                 {
@@ -4181,7 +4249,8 @@ impl TileGridEncoder {
                     });
                 }
 
-                if self.have_first
+                if !crisp_due
+                    && self.have_first
                     && !forced
                     && let Some(pos) = self.history[slot].iter().position(|&h_entry| h_entry == hash)
                 {
@@ -4224,12 +4293,14 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                // A tile whose pixels all stay within ±2 per channel of its
-                // top-left pixel is a flat fill: send 3 bytes instead of JPEG data.
+                // A tile whose pixels all stay within ±1 per channel of its
+                // top-left pixel is a flat fill: send 3 bytes instead of JPEG
+                // data. ±1 keeps subtle dark container edges (~8 RGB units)
+                // from being flattened into one color.
                 let [r0, g0, b0] = [self.rgb_buf[0], self.rgb_buf[1], self.rgb_buf[2]];
                 let solid = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_SOLID)
                     && self.rgb_buf.chunks_exact(3).all(|p| {
-                        p[0].abs_diff(r0) <= 2 && p[1].abs_diff(g0) <= 2 && p[2].abs_diff(b0) <= 2
+                        p[0].abs_diff(r0) <= 1 && p[1].abs_diff(g0) <= 1 && p[2].abs_diff(b0) <= 1
                     });
 
                 let hist = &mut self.history[slot];
@@ -4243,6 +4314,7 @@ impl TileGridEncoder {
                 miss_count += 1;
 
                 if solid {
+                    self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Solid {
                         tile_x: tx as u16,
@@ -4264,6 +4336,7 @@ impl TileGridEncoder {
                     && let Some((bg, fg, mask_lz4)) = self.encode_two_tone(tw, th)
                 {
                     encoded_tiles += 1;
+                    self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::TwoTone {
                         tile_x: tx as u16,
@@ -4282,6 +4355,7 @@ impl TileGridEncoder {
                     && let Some((palette, indices_lz4)) = self.encode_palette4(tw, th)
                 {
                     encoded_tiles += 1;
+                    self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette4 {
                         tile_x: tx as u16,
@@ -4298,6 +4372,7 @@ impl TileGridEncoder {
                     && let Some((palette, indices_lz4)) = self.encode_palette8(tw, th)
                 {
                     encoded_tiles += 1;
+                    self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette8 {
                         tile_x: tx as u16,
@@ -4326,6 +4401,7 @@ impl TileGridEncoder {
                         continue;
                     }
                     encoded_tiles += 1;
+                    self.needs_crisp_settle[slot] = jpeg_quality < 78;
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
                         tx as u16,
@@ -4338,6 +4414,7 @@ impl TileGridEncoder {
                 } else if let Some(jpeg) =
                     encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, tile_quality)
                 {
+                    self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Pixels {
                         tile_x: tx as u16,
@@ -4468,6 +4545,7 @@ fn send_rgba_via_tiles_or_jpeg(
     tiles.set_typing_mode(typing && !settle);
     tiles.set_passive_mode(passive && !passive_settle);
     tiles.set_deep_idle_mode(deep_idle);
+    tiles.set_crisp_settle(passive_settle);
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
     // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
     // inside the cooldown keeps the strict 10-tile cap and 14 KB/s governor.
@@ -6180,10 +6258,11 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 22);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 26);
-        assert_eq!(PASSIVE_JPEG_QUALITY, 26);
-        assert_eq!(PASSIVE_GOVERNOR_QUALITY, 22);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 52);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 52);
+        assert_eq!(PASSIVE_JPEG_QUALITY, 52);
+        assert_eq!(PASSIVE_GOVERNOR_QUALITY, 52);
+        assert_eq!(MIN_JPEG_QUALITY, 52);
         assert_eq!(PASSIVE_BYTE_BUDGET, 18_000);
         assert_eq!(PASSIVE_GOVERNOR_INTERVAL, Duration::from_millis(400));
         assert_eq!(PASSIVE_ATLAS_MAX_TILES, 16);
@@ -6194,7 +6273,7 @@ mod tests {
         assert_eq!(DEEP_IDLE_ATLAS_MAX_TILES, 4);
         assert_eq!(DEEP_IDLE_BYTE_BUDGET, 4_500);
         assert_eq!(capture_interval_for_stage(CaptureStage::DeepIdle), Duration::from_millis(1_000));
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 26);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 52);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
@@ -6345,9 +6424,10 @@ mod tests {
         }
         let packed = lz4_flex::block::decompress_size_prepended(indices_lz4).unwrap();
         assert_eq!(packed.len(), TILE_SIZE * TILE_SIZE * 3 / 8);
-        assert_eq!(packed[0] & 0x07, 0, "background rows map to palette[0]");
+        let slot = |c: [u8; 3]| palette.iter().position(|p| *p == c).unwrap() as u8;
+        assert_eq!(packed[0] & 0x07, slot(colors[0]), "background rows map to their slot");
         // Pixel (y=4, x=0) starts group 4 -> byte 12, bit 0.
-        assert_eq!(packed[4 * TILE_SIZE * 3 / 8] & 0x07, 1);
+        assert_eq!(packed[4 * TILE_SIZE * 3 / 8] & 0x07, slot(colors[1]));
         assert!(indices_lz4.len() < 140, "palette8 tile must stay tiny: {}", indices_lz4.len());
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -6475,7 +6555,7 @@ mod tests {
         assert_eq!(FOCUS_BURST_WIRE_LIMIT, 18_000);
         assert_eq!(FOCUS_BURST_TILE_BUDGET, 64);
         assert_eq!(FOCUS_BURST_ATLAS_TILES, 24);
-        assert_eq!(FOCUS_BURST_QUALITY, 32);
+        assert_eq!(FOCUS_BURST_QUALITY, 52);
 
         let (cols, rows) = (8usize, 5usize);
         let (w, h) = (cols * TILE_SIZE, rows * TILE_SIZE);
@@ -6772,7 +6852,7 @@ mod tests {
             "throttled border tile must stay deferred: {:?}",
             last_frame.1
         );
-        assert_eq!(PASSIVE_TILE_QUALITY, 45);
+        assert_eq!(PASSIVE_TILE_QUALITY, 52);
         assert_eq!(PASSIVE_TILE_INTERVAL, Duration::from_millis(500));
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -6917,10 +6997,11 @@ mod tests {
         }
         let packed = lz4_flex::block::decompress_size_prepended(indices_lz4).unwrap();
         assert_eq!(packed.len(), TILE_SIZE * TILE_SIZE / 4);
-        assert_eq!(packed[0] & 0x03, 0, "background row maps to palette[0]");
-        assert_eq!(packed[4 * TILE_SIZE / 4] & 0x03, 1, "red band maps to palette[1]");
-        assert_eq!(packed[12 * TILE_SIZE / 4] & 0x03, 2, "green band maps to palette[2]");
-        assert_eq!(packed[20 * TILE_SIZE / 4] & 0x03, 3, "blue band maps to palette[3]");
+        let slot = |c: [u8; 3]| palette.iter().position(|p| *p == c).unwrap() as u8;
+        assert_eq!(packed[0] & 0x03, slot(colors[0]), "background row maps to its slot");
+        assert_eq!(packed[4 * TILE_SIZE / 4] & 0x03, slot(colors[1]), "red band");
+        assert_eq!(packed[12 * TILE_SIZE / 4] & 0x03, slot(colors[2]), "green band");
+        assert_eq!(packed[20 * TILE_SIZE / 4] & 0x03, slot(colors[3]), "blue band");
         assert!(indices_lz4.len() < 120, "palette tile must stay tiny");
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -7526,5 +7607,63 @@ mod tests {
         let ack = new_frame_ack();
         ack.record_outbound(9_000);
         assert_eq!(ack.deep_idle_governor_delay_ms(), 2_000);
+    }
+
+    #[test]
+    fn dark_grey_pair_survives_palette8_without_merging() {
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        enc.rgb_buf.clear();
+        // `#16161a` and `#1e1e23`: only 8 RGB units apart, but visibly distinct.
+        let dark = [22u8, 22, 26];
+        let lighter = [30u8, 30, 35];
+        let accent = [200u8, 30, 40];
+        let colors = [dark, lighter, accent];
+        for i in 0..TILE_SIZE * TILE_SIZE {
+            enc.rgb_buf.extend_from_slice(&colors[i % 3]);
+        }
+        let (palette, _indices) = enc
+            .encode_palette8(TILE_SIZE, TILE_SIZE)
+            .expect("two dark greys must stay in Palette8");
+        assert!(palette.iter().any(|c| *c == dark), "palette lost {dark:?}");
+        assert!(palette.iter().any(|c| *c == lighter), "palette lost {lighter:?}");
+        assert_ne!(palette[0], palette[1], "the two dark greys must not merge");
+    }
+
+    #[test]
+    fn lossy_atlas_tiles_only_reencode_on_crisp_settle() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let mut frame = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                let i = (y * TILE_SIZE + x) * 4;
+                // A many-color gradient: too many distinct colors for palette8.
+                frame[i] = (x * 7) as u8;
+                frame[i + 1] = (y * 11) as u8;
+                frame[i + 2] = ((x + y) * 3) as u8;
+                frame[i + 3] = 255;
+            }
+        }
+        let (_, atlas, _, _, _) = enc.encode_tiles(&frame, 52);
+        assert_eq!(atlas.len(), 1, "gradient must travel via lossy atlas");
+        assert!(enc.needs_crisp_settle[0], "lossy atlas tile needs a crisp pass");
+
+        // Unchanged frame without a settle: zero bytes, flag stays armed.
+        let (ops, atlas, jpeg, _, _) = enc.encode_tiles(&frame, 52);
+        assert!(ops.is_empty() && atlas.is_empty() && jpeg.is_empty());
+        assert!(enc.needs_crisp_settle[0]);
+
+        // Crisp settle re-encodes exactly that lossy tile once at Q>=78.
+        enc.set_crisp_settle(true);
+        let (_, atlas, jpeg, _, _) = enc.encode_tiles(&frame, 80);
+        assert_eq!(atlas.len(), 1, "settle must re-encode the lossy tile");
+        assert!(!jpeg.is_empty());
+        assert!(!enc.needs_crisp_settle[0], "crisp pass clears the flag");
+
+        enc.set_crisp_settle(false);
+        let (ops, atlas, _, _, _) = enc.encode_tiles(&frame, 80);
+        assert!(ops.is_empty() && atlas.is_empty(), "settle is one-shot");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 }
