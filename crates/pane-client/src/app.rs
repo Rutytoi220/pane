@@ -364,6 +364,41 @@ enum ConnectAction {
     Retry,
 }
 
+/// Client-side replay state for one autonomously looping tile (Hyprland border,
+/// spinner). Played back from the content-addressed tile cache at `0 B/s`.
+#[derive(Debug, Clone)]
+struct ActiveTileLoop {
+    hashes: Vec<u64>,
+    interval_ms: u16,
+    step_idx: usize,
+    next_tick: Instant,
+}
+
+/// Advance every replay tick that is due at `now`, returning the ordered hashes
+/// to blit and the wait until the next tick. A long stall is collapsed to one
+/// frame so a suspended laptop never replay-storms on resume.
+fn advance_loop_ticks(lp: &mut ActiveTileLoop, now: Instant) -> (Vec<u64>, Duration) {
+    let mut due = Vec::new();
+    if lp.hashes.is_empty() {
+        return (due, Duration::from_millis(1));
+    }
+    let len = lp.hashes.len();
+    let interval = Duration::from_millis(u64::from(lp.interval_ms.max(1)));
+    // Process at most 32 due ticks, then snap forward: a laptop resumed after
+    // hours must not replay thousands of frames in one UI pass.
+    let mut ticks = 0;
+    while now >= lp.next_tick && ticks < 32 {
+        due.push(lp.hashes[lp.step_idx % len]);
+        lp.step_idx = (lp.step_idx + 1) % len;
+        lp.next_tick += interval;
+        ticks += 1;
+    }
+    if lp.next_tick <= now {
+        lp.next_tick = now + interval;
+    }
+    (due, lp.next_tick.saturating_duration_since(now))
+}
+
 pub struct PaneApp {
     mode: Option<LaunchMode>,
     ssh_host_bin: String,
@@ -473,6 +508,10 @@ pub struct PaneApp {
     tile_cache_dirty: bool,
     tile_cache_saved_at: Instant,
     pending_keyframe: bool,
+    /// Autonomous client-side tile replay loops keyed by `(tile_x, tile_y)`.
+    active_loops: HashMap<(u16, u16), ActiveTileLoop>,
+    /// Last viewport focus value reported to the host (`None` until first tick).
+    reported_focus: Option<bool>,
     /// 32-entry whole-frame LTR ring of LZ4-compressed shadow framebuffers.
     frame_ring: Vec<Vec<u8>>,
     frame_ring_next: usize,
@@ -607,6 +646,8 @@ impl PaneApp {
             tile_cache_dirty: false,
             tile_cache_saved_at: Instant::now(),
             pending_keyframe: false,
+            active_loops: HashMap::new(),
+            reported_focus: None,
             frame_ring: vec![Vec::new(); 32],
             frame_ring_next: 0,
             global_tiles: vec![None; 2048],
@@ -666,6 +707,8 @@ impl PaneApp {
         self.tile_cache.clear();
         self.tile_cache_dims = (0, 0);
         self.tiles_persist_loaded = None;
+        self.active_loops.clear();
+        self.reported_focus = None;
         self.tile_cache_dirty = false;
         self.frame_ring = vec![Vec::new(); 32];
         self.frame_ring_next = 0;
@@ -786,6 +829,89 @@ impl PaneApp {
     fn send(&self, msg: ClientMsg) {
         if let Some(t) = &self.transport {
             t.send(msg);
+        }
+    }
+
+    /// Report local viewport focus only when it changes so an unfocused `pane`
+    /// window pauses host capture (`0.1 KB/s` keepalive only).
+    fn report_viewport_focus(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if self.reported_focus != Some(focused) {
+            self.reported_focus = Some(focused);
+            self.send(ClientMsg::WindowFocus { focused });
+        }
+    }
+
+    /// Play due autonomous tile loops entirely from the local tile cache
+    /// (`0 B/s` wire cost), then schedule the next repaint so Hyprland borders
+    /// keep animating smoothly.
+    fn advance_tile_loops(&mut self, ctx: &egui::Context) {
+        if self.active_loops.is_empty() {
+            return;
+        }
+        let Some((sw, sh)) = self.stream_size else { return };
+        let (sw, sh) = (sw as usize, sh as usize);
+        let (cols, rows) = self.tile_cache_dims;
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let Some(mut tex) = self.desktop_tex.clone() else { return };
+        let now = Instant::now();
+        let mut due: Vec<(u16, u16, u64)> = Vec::new();
+        let mut broken: Vec<(u16, u16)> = Vec::new();
+        let mut next_wake: Option<Duration> = None;
+        for (&(tx, ty), lp) in self.active_loops.iter_mut() {
+            if lp.hashes.is_empty() {
+                broken.push((tx, ty));
+                continue;
+            }
+            let (mut hashes, wait) = advance_loop_ticks(lp, now);
+            for hash in hashes.drain(..) {
+                due.push((tx, ty, hash));
+            }
+            next_wake = Some(next_wake.map_or(wait, |w| w.min(wait)));
+        }
+        let mut missed: Vec<(u16, u16)> = Vec::new();
+        for (tx, ty, hash) in due {
+            let (txu, tyu) = (tx as usize, ty as usize);
+            let px = txu * TILE_SIZE;
+            let py = tyu * TILE_SIZE;
+            if px >= sw || py >= sh {
+                continue;
+            }
+            let tw = (sw - px).min(TILE_SIZE);
+            let th = (sh - py).min(TILE_SIZE);
+            let idx = tyu * cols + txu;
+            let hit = self.tile_cache.get_mut(idx).and_then(|hist| {
+                let pos = hist
+                    .iter()
+                    .position(|(h, c)| *h == hash && c.width() == tw && c.height() == th)?;
+                let entry = hist.remove(pos)?;
+                let ci = entry.1.clone();
+                hist.push_back(entry);
+                Some(ci)
+            });
+            if let Some(ci) = hit {
+                if let Some(shadow) = self.desktop_shadow.as_mut() {
+                    blit_shadow(shadow, px, py, &ci);
+                }
+                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
+            } else {
+                // The client evicted a cycle hash: stop looping and ask the host
+                // to re-seed this tile (prevents a permanently frozen frame).
+                missed.push((tx, ty));
+                broken.push((tx, ty));
+            }
+        }
+        for coord in broken {
+            self.active_loops.remove(&coord);
+        }
+        if !missed.is_empty() {
+            self.send(ClientMsg::TileCacheMiss { tiles: missed });
+            ctx.request_repaint();
+        }
+        if let Some(wait) = next_wake {
+            ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
         }
     }
 
@@ -1525,6 +1651,7 @@ impl PaneApp {
                     self.tile_cache.clear();
                     self.tile_cache_dims = (0, 0);
                     self.tiles_persist_loaded = None;
+                    self.active_loops.clear();
                 }
                 let cols = sw.div_ceil(TILE_SIZE);
                 let rows = sh.div_ceil(TILE_SIZE);
@@ -1832,6 +1959,29 @@ impl PaneApp {
                             tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                         }
                         TileOp::Unknown { .. } => {}
+                        TileOp::SetTileLoop { interval_ms, entries } => {
+                            let interval = Duration::from_millis(u64::from(interval_ms.max(1)));
+                            let now = Instant::now();
+                            for entry in entries {
+                                if entry.hashes.is_empty() {
+                                    continue;
+                                }
+                                self.active_loops.insert(
+                                    (entry.tile_x, entry.tile_y),
+                                    ActiveTileLoop {
+                                        hashes: entry.hashes,
+                                        interval_ms: interval_ms.max(1),
+                                        step_idx: 0,
+                                        next_tick: now + interval,
+                                    },
+                                );
+                            }
+                        }
+                        TileOp::ClearTileLoop { coords } => {
+                            for coord in coords {
+                                self.active_loops.remove(&coord);
+                            }
+                        }
                         TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
@@ -2992,8 +3142,11 @@ impl eframe::App for PaneApp {
         let ctx = ui.ctx().clone();
         self.poll_transport(&ctx);
         self.handle_global_shortcuts(&ctx);
+        self.report_viewport_focus(&ctx);
+        self.advance_tile_loops(&ctx);
         if self.pending_keyframe {
             self.pending_keyframe = false;
+            self.active_loops.clear();
             self.send(ClientMsg::RequestKeyframe);
         }
 
@@ -4317,6 +4470,35 @@ fn paint_canvas_grid(ui: &egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_tile_loop_playback_cycles_hashes_in_order() {
+        let start = Instant::now();
+        let mut lp = ActiveTileLoop {
+            hashes: vec![11, 22, 33],
+            interval_ms: 250,
+            step_idx: 0,
+            next_tick: start,
+        };
+        let (due, wait) = advance_loop_ticks(&mut lp, start);
+        assert_eq!(due, vec![11]);
+        assert_eq!(lp.step_idx, 1);
+        assert_eq!(wait, Duration::from_millis(250));
+
+        let (due, wait) = advance_loop_ticks(&mut lp, start + Duration::from_millis(260));
+        assert_eq!(due, vec![22]);
+        assert_eq!(wait, Duration::from_millis(240));
+
+        let (due, wait) = advance_loop_ticks(&mut lp, start + Duration::from_millis(1_000));
+        assert_eq!(due, vec![33, 11, 22], "catch-up preserves cycle order");
+        assert_eq!(wait, Duration::from_millis(250));
+
+        // `RequestKeyframe` / `ClearTileLoop` simply drop the map entry.
+        let mut loops: HashMap<(u16, u16), ActiveTileLoop> = HashMap::new();
+        loops.insert((4, 5), lp);
+        assert!(loops.remove(&(4, 5)).is_some());
+        assert!(loops.is_empty());
+    }
 
     #[test]
     fn tile_layout_divides_central_panel_evenly() {

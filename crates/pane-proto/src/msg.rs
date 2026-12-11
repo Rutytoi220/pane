@@ -31,6 +31,8 @@ pub const CAP_TILE_BATCH_REF: u64 = 1 << 9;
 pub const CAP_TILE_PALETTE4: u64 = 1 << 10;
 /// 8-color LZ4 `TileOp::Palette8` tiles for richer syntax highlighting.
 pub const CAP_TILE_PALETTE8: u64 = 1 << 11;
+/// Autonomous client-side tile loops (`TileOp::SetTileLoop` / `ClearTileLoop`).
+pub const CAP_TILE_LOOP: u64 = 1 << 12;
 pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_HYPER_MOD
     | CAP_TILE_SOLID
@@ -42,7 +44,8 @@ pub const CAP_ALL: u64 = CAP_FRAME_ACK
     | CAP_TILE_GLOBAL_CACHE
     | CAP_TILE_BATCH_REF
     | CAP_TILE_PALETTE4
-    | CAP_TILE_PALETTE8;
+    | CAP_TILE_PALETTE8
+    | CAP_TILE_LOOP;
 
 /// Capabilities understood by clients predating the `Hello` capability handshake.
 pub const CAP_LEGACY: u64 = CAP_FRAME_ACK | CAP_HYPER_MOD;
@@ -126,6 +129,8 @@ pub enum ClientMsg {
     TileCacheMiss { tiles: Vec<(u16, u16)> },
     /// Force a clean full-screen keyframe (host clears its pattern ring).
     RequestKeyframe,
+    /// Local viewport focus changed; an unfocused `pane` window pauses capture.
+    WindowFocus { focused: bool },
 }
 
 /// Messages sent from the remote headless host to the local GPU client.
@@ -276,6 +281,17 @@ const TILE_OP_CACHED_GLOBAL: u8 = 6;
 const TILE_OP_CACHED_REF_BATCH: u8 = 7;
 const TILE_OP_PALETTE4: u8 = 8;
 const TILE_OP_PALETTE8: u8 = 9;
+const TILE_OP_SET_TILE_LOOP: u8 = 10;
+const TILE_OP_CLEAR_TILE_LOOP: u8 = 11;
+
+/// One autonomous client-side replay loop: the ordered content hashes of a
+/// tile's period, encoded once and then blitted locally at `interval_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileLoopEntry {
+    pub tile_x: u16,
+    pub tile_y: u16,
+    pub hashes: Vec<u64>,
+}
 
 /// One 32x32 tile update inside [`HostMsg::GuiTileFrame`].
 ///
@@ -324,6 +340,10 @@ pub enum TileOp {
         palette: [[u8; 3]; 8],
         indices_lz4: Vec<u8>,
     },
+    /// Start autonomous client-side replay for these tiles at `interval_ms`.
+    SetTileLoop { interval_ms: u16, entries: Vec<TileLoopEntry> },
+    /// Stop autonomous replay for these tile coordinates.
+    ClearTileLoop { coords: Vec<(u16, u16)> },
     /// Forward-compatibility sentinel for a tag this build does not understand.
     Unknown { tag: u8 },
 }
@@ -404,6 +424,27 @@ impl TileOp {
                 payload.extend_from_slice(fg);
                 payload.extend_from_slice(mask_lz4);
                 TILE_OP_TWO_TONE
+            }
+            Self::SetTileLoop { interval_ms, entries } => {
+                payload.extend_from_slice(&interval_ms.to_le_bytes());
+                payload.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                for entry in entries {
+                    payload.extend_from_slice(&entry.tile_x.to_le_bytes());
+                    payload.extend_from_slice(&entry.tile_y.to_le_bytes());
+                    payload.extend_from_slice(&(entry.hashes.len() as u16).to_le_bytes());
+                    for hash in &entry.hashes {
+                        payload.extend_from_slice(&hash.to_le_bytes());
+                    }
+                }
+                TILE_OP_SET_TILE_LOOP
+            }
+            Self::ClearTileLoop { coords } => {
+                payload.extend_from_slice(&(coords.len() as u16).to_le_bytes());
+                for (tile_x, tile_y) in coords {
+                    payload.extend_from_slice(&tile_x.to_le_bytes());
+                    payload.extend_from_slice(&tile_y.to_le_bytes());
+                }
+                TILE_OP_CLEAR_TILE_LOOP
             }
             Self::Unknown { tag } => {
                 let tag = *tag;
@@ -517,6 +558,49 @@ impl<'de> Deserialize<'de> for TileOp {
                 fg: [p[15], p[16], p[17]],
                 mask_lz4: p[18..].to_vec(),
             }),
+            TILE_OP_SET_TILE_LOOP if len >= 4 => {
+                let interval_ms = u16_at(0);
+                let count = u16_at(2) as usize;
+                let mut pos = 4usize;
+                let mut entries = Vec::with_capacity(count.min(64));
+                let mut ok = true;
+                for _ in 0..count {
+                    if pos + 6 > len {
+                        ok = false;
+                        break;
+                    }
+                    let tile_x = u16_at(pos);
+                    let tile_y = u16_at(pos + 2);
+                    let n = u16_at(pos + 4) as usize;
+                    pos += 6;
+                    if pos + n * 8 > len {
+                        ok = false;
+                        break;
+                    }
+                    let mut hashes = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        hashes.push(u64_at(pos));
+                        pos += 8;
+                    }
+                    entries.push(TileLoopEntry { tile_x, tile_y, hashes });
+                }
+                if ok && pos == len {
+                    Ok(Self::SetTileLoop { interval_ms, entries })
+                } else {
+                    Err(D::Error::custom("malformed SetTileLoop payload"))
+                }
+            }
+            TILE_OP_CLEAR_TILE_LOOP if len >= 2 && (len - 2) % 4 == 0 => {
+                let count = u16_at(0) as usize;
+                if 2 + count * 4 != len {
+                    return Err(D::Error::custom("malformed ClearTileLoop payload"));
+                }
+                Ok(Self::ClearTileLoop {
+                    coords: (0..count)
+                        .map(|i| (u16_at(2 + i * 4), u16_at(4 + i * 4)))
+                        .collect(),
+                })
+            }
             TILE_OP_CACHED_REF
             | TILE_OP_CACHED_SLOT
             | TILE_OP_SOLID
@@ -526,7 +610,9 @@ impl<'de> Deserialize<'de> for TileOp {
             | TILE_OP_CACHED_GLOBAL
             | TILE_OP_CACHED_REF_BATCH
             | TILE_OP_PALETTE4
-            | TILE_OP_PALETTE8 => {
+            | TILE_OP_PALETTE8
+            | TILE_OP_SET_TILE_LOOP
+            | TILE_OP_CLEAR_TILE_LOOP => {
                 Err(D::Error::custom("malformed known TileOp payload"))
             }
             _ => Ok(Self::Unknown { tag }),
@@ -699,11 +785,40 @@ mod tests {
         assert!(has_cap(CAP_ALL, CAP_TILE_BATCH_REF));
         assert!(has_cap(CAP_ALL, CAP_TILE_PALETTE4));
         assert!(has_cap(CAP_ALL, CAP_TILE_PALETTE8));
+        assert!(has_cap(CAP_ALL, CAP_TILE_LOOP));
         assert!(!has_cap(legacy, CAP_TILE_COMPACT_REF));
         assert!(!has_cap(legacy, CAP_TILE_COPY_RECT));
         assert!(!has_cap(legacy, CAP_TILE_BATCH_REF));
         assert!(!has_cap(legacy, CAP_TILE_PALETTE4));
         assert!(!has_cap(legacy, CAP_TILE_PALETTE8));
+    }
+
+    #[test]
+    fn tile_loop_ops_round_trip_through_postcard() {
+        let set = TileOp::SetTileLoop {
+            interval_ms: 250,
+            entries: vec![
+                TileLoopEntry { tile_x: 3, tile_y: 4, hashes: vec![10, 20, 30, 10] },
+                TileLoopEntry { tile_x: 7, tile_y: 0, hashes: vec![u64::MAX, 0, 1] },
+            ],
+        };
+        let clear = TileOp::ClearTileLoop { coords: vec![(3, 4), (7, 0), (65535, 65535)] };
+        let ops = vec![set, clear];
+        let wire = postcard::to_allocvec(&ops).unwrap();
+        assert_eq!(postcard::from_bytes::<Vec<TileOp>>(&wire).unwrap(), ops);
+        // 16 B of hashes + 6 B header per entry, plus loop interval/count and
+        // postcard's small blob-length prefix.
+        let encoded = postcard::to_allocvec(&ops[0]).unwrap();
+        assert!(encoded.len() < 90, "encoded={}", encoded.len());
+    }
+
+    #[test]
+    fn window_focus_client_message_round_trips() {
+        for focused in [true, false] {
+            let msg = ClientMsg::WindowFocus { focused };
+            let wire = postcard::to_allocvec(&msg).unwrap();
+            assert_eq!(postcard::from_bytes::<ClientMsg>(&wire).unwrap(), msg);
+        }
     }
 
     #[test]

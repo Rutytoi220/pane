@@ -231,6 +231,23 @@ impl FrameAckTracker {
         self.last_acked.load(Ordering::Acquire)
     }
 
+    /// Wake any capture-loop sleep immediately (focus regained, new input).
+    pub fn wake_capture(&self) {
+        if let Ok(_g) = self.lock.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Sleep while the `pane` window is unfocused: bounded 100 ms poll, but
+    /// wakes instantly when `set_client_focused(true)` notifies the condvar.
+    pub fn idle_wait(&self) {
+        let Ok(guard) = self.lock.lock() else {
+            thread::sleep(Duration::from_millis(100));
+            return;
+        };
+        let _ = self.cvar.wait_timeout(guard, Duration::from_millis(100));
+    }
+
     pub fn srtt_ms(&self) -> f64 {
         self.srtt_ms.lock().ok().and_then(|g| *g).unwrap_or(40.0)
     }
@@ -294,6 +311,30 @@ impl FrameAckTracker {
         let total = self.outbound_bytes_1s();
         if total > WIRE_BYTE_BUDGET {
             ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 300)
+        } else {
+            0
+        }
+    }
+
+    /// Streaming-TUI (`CaptureStage::Passive`) strict `18 KB/s` trailing-1s
+    /// governor. Unlike the hover ceiling this is deliberately *not* clamped to
+    /// `300 ms`: a burst above budget stretches the next capture out to at most
+    /// `2 s` (`((bytes * 1000) / 18_000).clamp(120, 2000)`).
+    pub fn passive_governor_delay_ms(&self) -> u64 {
+        let total = self.outbound_bytes_1s();
+        if total > PASSIVE_BYTE_BUDGET {
+            ((total as u64 * 1000) / PASSIVE_BYTE_BUDGET as u64).clamp(120, 2_000)
+        } else {
+            0
+        }
+    }
+
+    /// Focused-idle (`CaptureStage::DeepIdle`) `4_500 B/s` ceiling: stretches the
+    /// next 1 FPS capture so background timers/avatars never exceed `5 KB/s`.
+    pub fn deep_idle_governor_delay_ms(&self) -> u64 {
+        let total = self.outbound_bytes_1s();
+        if total > DEEP_IDLE_BYTE_BUDGET {
+            ((total as u64 * 1000) / DEEP_IDLE_BYTE_BUDGET as u64).clamp(1_000, 4_000)
         } else {
             0
         }
@@ -474,15 +515,29 @@ impl FrameAckTracker {
             } else {
                 governor
             };
-            // The true 14 KB/s wire ceiling overrides the hover 80 ms soft cap.
-            let wire_governor = if matches!(
+            // The true wire ceiling overrides the per-stage soft caps. Passive is
+            // allowed to stretch all the way to 2 s so the OpenCode token stream
+            // can never regress to the old 150 KB/s burst rate.
+            let governed = matches!(
                 stage,
-                CaptureStage::PointerHover | CaptureStage::Passive
-            ) && !self.take_focus_burst_exempt()
-            {
-                Duration::from_millis(self.wire_governor_delay_ms())
-            } else {
+                CaptureStage::PointerHover | CaptureStage::Passive | CaptureStage::DeepIdle
+            );
+            let exempt = governed && self.take_focus_burst_exempt();
+            let wire_governor = if exempt {
                 Duration::ZERO
+            } else {
+                match stage {
+                    CaptureStage::DeepIdle => {
+                        Duration::from_millis(self.deep_idle_governor_delay_ms())
+                    }
+                    CaptureStage::Passive => {
+                        Duration::from_millis(self.passive_governor_delay_ms())
+                    }
+                    CaptureStage::PointerHover => {
+                        Duration::from_millis(self.wire_governor_delay_ms())
+                    }
+                    _ => Duration::ZERO,
+                }
             };
             let target = interval.max(governor).max(wire_governor);
             let elapsed = tick_start.elapsed();
@@ -539,6 +594,8 @@ pub enum CaptureStage {
     Scrolling,
     PointerHover,
     Passive,
+    /// Focused but idle for `>= 2500 ms`: 1 FPS, max 4 encoded tiles, `4_500 B/s`.
+    DeepIdle,
 }
 
 /// Keystroke cadence (`83 ms` = 12 FPS): enough for ~15 keys/sec while leaving
@@ -578,19 +635,32 @@ pub const FOCUS_BURST_WIRE_LIMIT: usize = 18_000;
 pub const FOCUS_BURST_TILE_BUDGET: usize = 64;
 pub const FOCUS_BURST_ATLAS_TILES: usize = 24;
 pub const FOCUS_BURST_QUALITY: u8 = 32;
-/// Passive (streaming TUI) pacing: 4 FPS at `Q=28`.
+/// Passive (streaming TUI) pacing: 4 FPS at `Q=26`.
 pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
-pub const PASSIVE_JPEG_QUALITY: u8 = 28;
-/// Passive governor: over `18 KB/s`, drop to `Q=22` and stretch to `400 ms`.
+pub const PASSIVE_JPEG_QUALITY: u8 = 26;
+/// Passive governor: over `18 KB/s`, stretch up to 2 s (never clamp to 300 ms).
 pub const PASSIVE_BYTE_BUDGET: usize = 18_000;
 pub const PASSIVE_GOVERNOR_QUALITY: u8 = 22;
 pub const PASSIVE_GOVERNOR_INTERVAL: Duration = Duration::from_millis(400);
 /// Passive: at most 16 newly encoded pixel tiles per frame (any tile type).
 pub const PASSIVE_ENCODED_TILE_BUDGET: usize = 16;
 pub const PASSIVE_ATLAS_MAX_TILES: usize = 16;
-/// One-shot crisp passive settle this long after the last changing frame.
-pub const PASSIVE_SETTLE_DELAY: Duration = Duration::from_millis(250);
+/// One-shot crisp passive settle this long after the last changing frame
+/// (`650 ms` of complete visual stillness; token bursts never trigger it).
+pub const PASSIVE_SETTLE_DELAY: Duration = Duration::from_millis(650);
 pub const PASSIVE_SETTLE_QUALITY: u8 = 80;
+/// Focused-idle pacing: 1 FPS with at most 4 encoded tiles/frame and a hard
+/// `4_500 B/s` trailing-1s ceiling (focused idle stays under `5 KB/s`).
+pub const DEEP_IDLE_CAPTURE_INTERVAL: Duration = Duration::from_millis(1_000);
+pub const DEEP_IDLE_ENCODED_TILE_BUDGET: usize = 4;
+pub const DEEP_IDLE_ATLAS_MAX_TILES: usize = 4;
+pub const DEEP_IDLE_BYTE_BUDGET: usize = 4_500;
+/// Autonomous tile-loop detector: 36 captured hashes per tile, lags `3..=32`.
+pub const TILE_LOOP_HISTORY: usize = 36;
+pub const TILE_LOOP_MIN_LAG: usize = 3;
+pub const TILE_LOOP_MAX_LAG: usize = 32;
+/// Client replay cadence for a detected loop (matches passive capture).
+pub const TILE_LOOP_INTERVAL_MS: u16 = 250;
 /// A pointer click/scroll inside this window cancels typing mode.
 const TYPING_POINTER_GRACE: Duration = Duration::from_millis(300);
 
@@ -690,6 +760,8 @@ pub fn capture_stage_for(idle: Option<Duration>, pointer_idle: Option<Duration>)
         }
         Some(d) if d < Duration::from_millis(1500) => CaptureStage::Recent,
         _ if pointer_moving => CaptureStage::PointerHover,
+        // Focused but idle for 2.5 s: background timers/avatars must fall to 1 FPS.
+        Some(d) if d >= Duration::from_millis(2500) => CaptureStage::DeepIdle,
         _ => CaptureStage::Passive,
     }
 }
@@ -707,6 +779,7 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
         CaptureStage::Scrolling => Duration::from_millis(200),
         CaptureStage::PointerHover => Duration::from_millis(66),
         CaptureStage::Passive => PASSIVE_CAPTURE_INTERVAL,
+        CaptureStage::DeepIdle => DEEP_IDLE_CAPTURE_INTERVAL,
     }
 }
 
@@ -716,7 +789,9 @@ pub fn new_frame_ack() -> SharedFrameAck {
         last_acked: AtomicU64::new(0),
         sent_times: Mutex::new(VecDeque::with_capacity(8)),
         srtt_ms: Mutex::new(None),
-        last_input_at: Mutex::new(None),
+        // Seed the idle clock at process start so a never-touched session still
+        // falls into `DeepIdle` after 2.5 s (instead of streaming at 4 FPS forever).
+        last_input_at: Mutex::new(Some(Instant::now())),
         last_pointer_move_at: Mutex::new(None),
         last_scroll_at: Mutex::new(None),
         scroll_settle_at: Mutex::new(None),
@@ -1503,194 +1578,6 @@ fn hyprland_ipc(socket_path: &Path, cmd: &str) -> Result<String, String> {
     Ok(resp)
 }
 
-/// Saved Hyprland `borderangle` animation config (`hyprctl -j animations`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BorderAngleAnim {
-    pub enabled: bool,
-    pub speed: String,
-    pub bezier: String,
-    pub style: String,
-}
-
-impl BorderAngleAnim {
-    /// Exact `hyprctl keyword animation <rule>` value for this config.
-    pub fn rule(&self) -> String {
-        self.rule_with_enabled(self.enabled)
-    }
-
-    /// Same rule with the enabled bit overridden (`false` disables the animation).
-    pub fn rule_with_enabled(&self, enabled: bool) -> String {
-        format!(
-            "borderangle,{},{},{},{}",
-            u8::from(enabled),
-            self.speed,
-            self.bezier,
-            self.style
-        )
-    }
-}
-
-/// Extract the `borderangle` entry out of `hyprctl -j animations` JSON.
-///
-/// The object layout is `{ "name": "borderangle", "enabled": true,
-/// "speed": 8.0, "bezier": "default", "style": "loop" }`; missing optional
-/// fields fall back to Hyprland's own defaults.
-pub fn parse_borderangle_animation(json: &str) -> Option<BorderAngleAnim> {
-    fn value_after<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
-        let pat = format!("\"{key}\"");
-        let pos = obj.find(&pat)?;
-        let rest = obj[pos + pat.len()..].trim_start().strip_prefix(':')?.trim_start();
-        Some(rest)
-    }
-    fn extract_str(obj: &str, key: &str) -> Option<String> {
-        let rest = value_after(obj, key)?.strip_prefix('"')?;
-        let end = rest.find('"')?;
-        Some(rest[..end].to_owned())
-    }
-    fn extract_bool(obj: &str, key: &str) -> Option<bool> {
-        let rest = value_after(obj, key)?;
-        if rest.starts_with("true") {
-            Some(true)
-        } else if rest.starts_with("false") {
-            Some(false)
-        } else {
-            None
-        }
-    }
-    fn extract_f64_text(obj: &str, key: &str) -> Option<String> {
-        let rest = value_after(obj, key)?;
-        let num: String = rest
-            .chars()
-            .take_while(|c| *c == '-' || *c == '+' || *c == '.' || c.is_ascii_digit())
-            .collect();
-        if num.is_empty() { None } else { Some(num) }
-    }
-
-    let mut depth = 0usize;
-    let mut obj_start = None;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (idx, ch) in json.char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => {
-                if depth == 0 {
-                    obj_start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0
-                    && let Some(start) = obj_start.take()
-                {
-                    let obj = &json[start..=idx];
-                    if extract_str(obj, "name").as_deref() != Some("borderangle") {
-                        continue;
-                    }
-                    return Some(BorderAngleAnim {
-                        enabled: extract_bool(obj, "enabled").unwrap_or(true),
-                        speed: extract_f64_text(obj, "speed").unwrap_or_else(|| "8".to_owned()),
-                        bezier: extract_str(obj, "bezier").unwrap_or_else(|| "default".to_owned()),
-                        style: extract_str(obj, "style").unwrap_or_else(|| "loop".to_owned()),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Send `keyword animation <rule>` via the Hyprland IPC socket, falling back to
-/// the `hyprctl` binary. Failures are logged, never fatal.
-fn apply_hyprland_animation_rule(rule: &str) {
-    if let Some(sock) = find_hyprland_socket()
-        && hyprland_ipc(&sock, &format!("keyword animation {rule}")).is_ok()
-    {
-        return;
-    }
-    let status = Command::new("hyprctl")
-        .args(["keyword", "animation", rule])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !status.is_ok_and(|s| s.success()) {
-        log!("failed to apply Hyprland animation rule {rule:?}");
-    }
-}
-
-fn query_hyprland_animations() -> Option<String> {
-    if let Some(sock) = find_hyprland_socket()
-        && let Ok(resp) = hyprland_ipc(&sock, "j/animations")
-        && !resp.trim().is_empty()
-    {
-        return Some(resp);
-    }
-    let out = Command::new("hyprctl")
-        .args(["animations", "-j"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Drop guard that restores the saved Hyprland `borderangle` rule on exit.
-pub struct BorderAngleGuard {
-    restore: Option<BorderAngleAnim>,
-}
-
-impl BorderAngleGuard {
-    /// No-op guard (animation kept, or no Hyprland session to touch).
-    pub fn inactive() -> Self {
-        Self { restore: None }
-    }
-}
-
-impl Drop for BorderAngleGuard {
-    fn drop(&mut self) {
-        let Some(saved) = self.restore.take() else { return };
-        let rule = saved.rule();
-        apply_hyprland_animation_rule(&rule);
-        log!("restored Hyprland animation {rule:?}");
-    }
-}
-
-/// Disable Hyprland's chronic `borderangle` gradient animation while a
-/// `pane-host` client is attached, returning a guard that restores the exact
-/// saved rule (enabled state, speed, bezier, style) on exit. Requires
-/// `HYPRLAND_INSTANCE_SIGNATURE`; otherwise it is a no-op.
-pub fn pause_borderangle_animation() -> BorderAngleGuard {
-    if !std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.is_empty()) {
-        return BorderAngleGuard::inactive();
-    }
-    let Some(saved) = query_hyprland_animations()
-        .as_deref()
-        .and_then(parse_borderangle_animation)
-    else {
-        return BorderAngleGuard::inactive();
-    };
-    if !saved.enabled {
-        return BorderAngleGuard::inactive();
-    }
-    apply_hyprland_animation_rule(&saved.rule_with_enabled(false));
-    log!("paused Hyprland borderangle animation (saved rule {:?})", saved.rule());
-    BorderAngleGuard { restore: Some(saved) }
-}
 
 /// True when Hyprland's focused window is a terminal/editor (text cursor context).
 fn cursor_context_is_text() -> bool {
@@ -3152,6 +3039,27 @@ pub fn effective_caps() -> pane_proto::msg::Caps {
 
 static KEYFRAME_REQUEST: AtomicBool = AtomicBool::new(false);
 
+/// `true` while the local `pane` viewport is focused. When the client reports
+/// `false`, capture loops stop entirely and only Ping/Pong traffic remains
+/// (`~0.1 KB/s`).
+static CLIENT_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+/// True unless the client explicitly reported an unfocused viewport.
+pub fn client_focused() -> bool {
+    CLIENT_FOCUSED.load(Ordering::Relaxed)
+}
+
+/// Update client focus and wake the capture loop immediately on regain.
+pub fn set_client_focused(focused: bool, frame_ack: &SharedFrameAck) {
+    let previous = CLIENT_FOCUSED.swap(focused, Ordering::Relaxed);
+    if focused && !previous {
+        // Focus regained is a user action: reset the idle clock (Active stage)
+        // and wake the sleeping capture loop so the screen refreshes at once.
+        frame_ack.record_input();
+        frame_ack.wake_capture();
+    }
+}
+
 /// Ask the Live Desktop capture loop for a clean full-screen keyframe.
 pub fn request_keyframe() {
     KEYFRAME_REQUEST.store(true, Ordering::Relaxed);
@@ -3171,6 +3079,7 @@ pub fn tile_jpeg_quality_for_stage(stage: CaptureStage, srtt_ms: f64) -> u8 {
         CaptureStage::Scrolling => 28,
         CaptureStage::PointerHover => 22,
         CaptureStage::Passive => PASSIVE_JPEG_QUALITY,
+        CaptureStage::DeepIdle => PASSIVE_JPEG_QUALITY,
     }
 }
 
@@ -3184,6 +3093,17 @@ fn encode_rgb_tile_jpeg(rgb: &[u8], tw: u32, th: u32, quality: u8) -> Option<Vec
         .write_image(rgb, tw, th, image::ExtendedColorType::Rgb8)
         .ok()?;
     Some(out)
+}
+
+/// Outcome of one per-tile autonomous-loop update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopStep {
+    /// Normal encoding continues.
+    None,
+    /// Tile is replayed client-side: emit zero ops this frame.
+    Skip,
+    /// A previous loop broke; a `ClearTileLoop` was queued and normal encoding resumes.
+    Cleared,
 }
 
 pub struct TileGridEncoder {
@@ -3203,6 +3123,8 @@ pub struct TileGridEncoder {
     hover: bool,
     /// Passive streaming-TUI pacing caps the atlas to `PASSIVE_ATLAS_MAX_TILES`.
     passive_mode: bool,
+    /// Focused-idle pacing caps the atlas to `DEEP_IDLE_ATLAS_MAX_TILES`.
+    deep_idle: bool,
     /// Last one-shot hover focus-swap burst (cooldown gate).
     last_focus_burst_at: Option<Instant>,
     /// The next `encode_tiles` call may use the widened focus-burst budget.
@@ -3230,6 +3152,12 @@ pub struct TileGridEncoder {
     global_hashes: Vec<u64>,
     global_index: HashMap<u64, u16>,
     global_next: usize,
+    /// Last `TILE_LOOP_HISTORY` captured hashes per tile (loop detector input).
+    sample_hashes: Vec<VecDeque<u64>>,
+    /// Active autonomous replay cycle per tile (`None` = not looping).
+    loop_cycle: Vec<Option<Vec<u64>>>,
+    /// Current phase inside `loop_cycle` (index of the last matched hash).
+    loop_phase: Vec<usize>,
 }
 
 impl TileGridEncoder {
@@ -3251,6 +3179,7 @@ impl TileGridEncoder {
             diff_threshold: 2,
             hover: false,
             passive_mode: false,
+            deep_idle: false,
             last_focus_burst_at: None,
             burst_this_frame: false,
             prev_rgba: Vec::new(),
@@ -3266,6 +3195,11 @@ impl TileGridEncoder {
             global_hashes: vec![0; 2048],
             global_index: HashMap::with_capacity(2048),
             global_next: 0,
+            sample_hashes: (0..total)
+                .map(|_| VecDeque::with_capacity(TILE_LOOP_HISTORY))
+                .collect(),
+            loop_cycle: vec![None; total],
+            loop_phase: vec![0; total],
         }
     }
 
@@ -3392,6 +3326,128 @@ impl TileGridEncoder {
     /// Passive streaming-TUI mode: spread large TUI updates over several ticks.
     pub fn set_passive_mode(&mut self, passive: bool) {
         self.passive_mode = passive;
+    }
+
+    /// Focused-idle mode: 1 FPS with at most 4 encoded tiles per frame.
+    pub fn set_deep_idle_mode(&mut self, deep_idle: bool) {
+        self.deep_idle = deep_idle;
+    }
+
+    /// Record one captured hash and, when the negotiated capability exists,
+    /// detect or advance an autonomous replay loop for `slot`.
+    ///
+    /// Returns `LoopStep::Skip` when the tile is already replayed client-side
+    /// (`0` wire bytes this frame), `LoopStep::Cleared` when a loop broke (the
+    /// caller encodes normally), or `LoopStep::None`.
+    fn update_tile_loop(
+        &mut self,
+        slot: usize,
+        hash: u64,
+        coord: (u16, u16),
+        loop_cap: bool,
+        forced: bool,
+        new_loops: &mut Vec<pane_proto::msg::TileLoopEntry>,
+        cleared_loops: &mut Vec<(u16, u16)>,
+    ) -> LoopStep {
+        if forced {
+            self.sample_hashes[slot].clear();
+            if self.loop_cycle[slot].take().is_some() {
+                cleared_loops.push(coord);
+            }
+            self.loop_phase[slot] = 0;
+        }
+        let samples = &mut self.sample_hashes[slot];
+        if samples.len() >= TILE_LOOP_HISTORY {
+            samples.pop_front();
+        }
+        samples.push_back(hash);
+        if !loop_cap || forced {
+            return LoopStep::None;
+        }
+        if self.loop_cycle[slot].is_some() {
+            if self.advance_tile_loop(slot, hash) {
+                return LoopStep::Skip;
+            }
+            // The loop's expected sequence was broken: tell the client to stop
+            // replaying this coordinate and re-encode the new tile normally.
+            self.loop_cycle[slot] = None;
+            self.loop_phase[slot] = 0;
+            self.sample_hashes[slot].clear();
+            self.sample_hashes[slot].push_back(hash);
+            self.consecutive_changes[slot] = 0;
+            self.chronic_sent_at[slot] = None;
+            cleared_loops.push(coord);
+            return LoopStep::Cleared;
+        }
+        if self.have_first
+            && let Some(cycle) = self.detect_tile_loop(slot)
+        {
+            let phase = cycle.len().saturating_sub(1);
+            new_loops.push(pane_proto::msg::TileLoopEntry {
+                tile_x: coord.0,
+                tile_y: coord.1,
+                hashes: cycle.clone(),
+            });
+            self.loop_cycle[slot] = Some(cycle);
+            self.loop_phase[slot] = phase;
+            return LoopStep::Skip;
+        }
+        LoopStep::None
+    }
+
+    /// Detect the shortest period `L in 3..=32` whose last three lag steps all
+    /// repeat (`h[t] == h[t-L]`, `h[t-1] == h[t-1-L]`, `h[t-2] == h[t-2-L]`)
+    /// and whose `L` hashes are all present in this tile's sent-tile cache.
+    fn detect_tile_loop(&self, slot: usize) -> Option<Vec<u64>> {
+        let samples = &self.sample_hashes[slot];
+        let n = samples.len();
+        if n < TILE_LOOP_MIN_LAG + 3 {
+            return None;
+        }
+        let last = n - 1;
+        let at = |off: usize| samples[last - off];
+        for lag in TILE_LOOP_MIN_LAG..=TILE_LOOP_MAX_LAG {
+            if n < lag + 3 {
+                break;
+            }
+            if at(0) != at(lag) || at(1) != at(lag + 1) || at(2) != at(lag + 2) {
+                continue;
+            }
+            // Chronological (oldest -> current) period hashes.
+            let cycle: Vec<u64> = (0..lag).rev().map(at).collect();
+            // A static tile is a trivial 1-hash "cycle"; ignore it so normal
+            // tiles never get needless SetTileLoop traffic.
+            if cycle.iter().all(|h| *h == cycle[0]) {
+                continue;
+            }
+            if cycle.iter().all(|h| self.history[slot].contains(h)) {
+                return Some(cycle);
+            }
+        }
+        None
+    }
+
+    /// Advance an active loop by one captured sample, allowing `+-1` step phase
+    /// tolerance. Returns `false` when the hash leaves the expected cycle.
+    fn advance_tile_loop(&mut self, slot: usize, hash: u64) -> bool {
+        let Some(cycle) = self.loop_cycle[slot].as_ref() else {
+            return false;
+        };
+        let len = cycle.len();
+        if len == 0 {
+            return false;
+        }
+        let phase = self.loop_phase[slot] % len;
+        let next = (phase + 1) % len;
+        let prev = (next + len - 1) % len;
+        let after = (next + 1) % len;
+        let matched = [prev, next, after].into_iter().find(|&idx| cycle[idx] == hash);
+        if let Some(idx) = matched {
+            self.loop_phase[slot] = idx;
+            true
+        } else {
+            false
+        }
     }
 
     /// A one-shot focus-swap burst is allowed only after a 450 ms lull.
@@ -3673,6 +3729,11 @@ impl TileGridEncoder {
         for h in &mut self.history {
             h.clear();
         }
+        for h in &mut self.sample_hashes {
+            h.clear();
+        }
+        self.loop_cycle.fill(None);
+        self.loop_phase.fill(0);
         self.force_miss.fill(false);
         self.have_first = false;
         self.prev_rgba.clear();
@@ -3931,6 +3992,9 @@ impl TileGridEncoder {
             let slot = ty * self.cols + tx;
             self.current_hashes[slot] = 0;
             self.history[slot].clear();
+            self.sample_hashes[slot].clear();
+            self.loop_cycle[slot] = None;
+            self.loop_phase[slot] = 0;
             self.force_miss[slot] = true;
         }
     }
@@ -3954,12 +4018,15 @@ impl TileGridEncoder {
         let batch_refs = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_BATCH_REF);
         let palette4 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE4);
         let palette8 = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_PALETTE8);
+        let loop_cap = pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_LOOP);
         // Combined budget for *all* newly encoded pixel-carrying tiles. Solids and
         // `CachedRefBatch` hits stay uncapped so fills/duplicates clear instantly.
         let burst_frame = self.burst_this_frame;
         self.burst_this_frame = false;
         let (encoded_budget, atlas_cap) = if burst_frame {
             (FOCUS_BURST_TILE_BUDGET, FOCUS_BURST_ATLAS_TILES)
+        } else if self.deep_idle {
+            (DEEP_IDLE_ENCODED_TILE_BUDGET, DEEP_IDLE_ATLAS_MAX_TILES)
         } else if self.hover {
             (HOVER_ENCODED_TILE_BUDGET, HOVER_ATLAS_MAX_TILES)
         } else if self.passive_mode {
@@ -3972,6 +4039,8 @@ impl TileGridEncoder {
         // Content-addressed hits folded into one `CachedRefBatch` op (10 B / hit).
         let mut cached_batch: Vec<(u16, u64)> = Vec::new();
         let mut new_global: Vec<u64> = Vec::new();
+        let mut new_loops: Vec<pane_proto::msg::TileLoopEntry> = Vec::new();
+        let mut cleared_loops: Vec<(u16, u16)> = Vec::new();
         let mut atlas_tiles: Vec<(u16, u16, u64)> = Vec::new();
         // `(tile_x, tile_y, hash, rgb, w, h)` for atlas cells, in strip order.
         let mut dirty_atlas: Vec<(u16, u16, u64, Vec<u8>, usize, usize)> = Vec::new();
@@ -4052,6 +4121,21 @@ impl TileGridEncoder {
                 let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
                 let slot = ty * self.cols + tx;
                 let forced = std::mem::take(&mut self.force_miss[slot]);
+                // Autonomous loop detector: a repeating tile is replayed by the
+                // client and costs zero wire bytes until its cycle breaks.
+                let loop_step = self.update_tile_loop(
+                    slot,
+                    hash,
+                    (tx as u16, ty as u16),
+                    loop_cap,
+                    forced,
+                    &mut new_loops,
+                    &mut cleared_loops,
+                );
+                if loop_step == LoopStep::Skip {
+                    self.current_hashes[slot] = hash;
+                    continue;
+                }
                 let changed = !self.have_first || forced || hash != self.current_hashes[slot];
                 if changed {
                     self.change_mask[slot] |= 1;
@@ -4326,6 +4410,17 @@ impl TileGridEncoder {
         if !cached_batch.is_empty() {
             ops.push(pane_proto::TileOp::CachedRefBatch { entries: cached_batch });
         }
+        // Loop control travels once: stop replaying broken cycles, then start
+        // newly detected ones. Subsequent matching frames emit no tile ops.
+        if !cleared_loops.is_empty() {
+            ops.push(pane_proto::TileOp::ClearTileLoop { coords: cleared_loops });
+        }
+        if !new_loops.is_empty() {
+            ops.push(pane_proto::TileOp::SetTileLoop {
+                interval_ms: TILE_LOOP_INTERVAL_MS,
+                entries: new_loops,
+            });
+        }
 
         if self.typing_mode
             && let Some((x0, y0, x1, y1)) = typing_bbox
@@ -4393,10 +4488,12 @@ fn send_rgba_via_tiles_or_jpeg(
     let pointer_settle = matches!(stage, CaptureStage::PointerHover)
         && frame_ack.take_pointer_settle();
     let passive = matches!(stage, CaptureStage::Passive);
-    // ...and one crisp `Q=80` frame 250 ms after a streaming TUI stops changing.
+    let deep_idle = matches!(stage, CaptureStage::DeepIdle);
+    // ...and one crisp `Q=80` frame 650 ms after a streaming TUI stops changing.
     let passive_settle = passive && frame_ack.take_passive_settle();
     tiles.set_typing_mode(typing && !settle);
     tiles.set_passive_mode(passive && !passive_settle);
+    tiles.set_deep_idle_mode(deep_idle);
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
     // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
     // inside the cooldown keeps the strict 10-tile cap and 14 KB/s governor.
@@ -4421,13 +4518,18 @@ fn send_rgba_via_tiles_or_jpeg(
         FOCUS_BURST_QUALITY
     } else if typing {
         TYPING_JPEG_QUALITY
-    } else if matches!(stage, CaptureStage::PointerHover | CaptureStage::Passive) {
-        // True wire-byte ceiling: hover *and* passive drop to Q22 over 14 KB/s.
+    } else if matches!(stage, CaptureStage::PointerHover) {
+        // Hover wire ceiling: drop to Q22 over 14 KB/s.
         if frame_ack.outbound_bytes_1s() > WIRE_BYTE_BUDGET {
             PASSIVE_GOVERNOR_QUALITY
         } else {
             base_quality
         }
+    } else if matches!(stage, CaptureStage::Passive | CaptureStage::DeepIdle) {
+        // Passive streaming text keeps Q=26; TwoTone/Palette4/Palette8 carry
+        // crisp lossless glyphs, so the JPEG quality only affects photographic
+        // background content. The 18 KB/s governor (not quality) bounds bytes.
+        base_quality
     } else if matches!(stage, CaptureStage::Active) {
         base_quality
     } else {
@@ -4460,6 +4562,10 @@ fn send_rgba_via_tiles_or_jpeg(
             pane_proto::TileOp::Palette4 { indices_lz4, .. } => indices_lz4.len() + 27,
             pane_proto::TileOp::Palette8 { indices_lz4, .. } => indices_lz4.len() + 39,
             pane_proto::TileOp::CopyRect { .. } => 16,
+            pane_proto::TileOp::SetTileLoop { entries, .. } => {
+                5 + entries.iter().map(|e| 6 + e.hashes.len() * 8).sum::<usize>()
+            }
+            pane_proto::TileOp::ClearTileLoop { coords } => 3 + coords.len() * 4,
             pane_proto::TileOp::Unknown { .. } => 4,
         })
         .sum();
@@ -4870,6 +4976,12 @@ fn try_run_screencopy_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
+        // Unfocused `pane` window: capture is skipped entirely. Only the main
+        // stdin thread's Ping/Pong keeps the session alive (`~0.1 KB/s`).
+        if !client_focused() {
+            frame_ack.idle_wait();
+            continue;
+        }
         if !active.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(50));
             continue;
@@ -5278,6 +5390,20 @@ fn capture_pw_frames(
     let mut last_cursor_check = Instant::now() - Duration::from_secs(1);
 
     'outer: loop {
+        // Unfocused `pane` window: stop encoding/sending desktop frames. The gst
+        // reader keeps only the newest frame in its single-slot buffer, so no
+        // memory grows and regaining focus resumes from the live frame.
+        if !client_focused() {
+            if let Ok(mut st) = slot.0.lock() {
+                if let Some(unread) = st.frame.take()
+                    && st.spare.is_none()
+                {
+                    st.spare = Some(unread);
+                }
+            }
+            frame_ack.idle_wait();
+            continue;
+        }
         if last_cursor_check.elapsed() >= Duration::from_millis(200) {
             last_cursor_check = Instant::now();
             let shape = detect_cursor_shape();
@@ -6070,14 +6196,20 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 22);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 28);
-        assert_eq!(PASSIVE_JPEG_QUALITY, 28);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 26);
+        assert_eq!(PASSIVE_JPEG_QUALITY, 26);
         assert_eq!(PASSIVE_GOVERNOR_QUALITY, 22);
         assert_eq!(PASSIVE_BYTE_BUDGET, 18_000);
         assert_eq!(PASSIVE_GOVERNOR_INTERVAL, Duration::from_millis(400));
         assert_eq!(PASSIVE_ATLAS_MAX_TILES, 16);
-        assert_eq!(PASSIVE_SETTLE_DELAY, Duration::from_millis(250));
+        assert_eq!(PASSIVE_SETTLE_DELAY, Duration::from_millis(650));
         assert_eq!(PASSIVE_SETTLE_QUALITY, 80);
+        assert_eq!(DEEP_IDLE_CAPTURE_INTERVAL, Duration::from_millis(1_000));
+        assert_eq!(DEEP_IDLE_ENCODED_TILE_BUDGET, 4);
+        assert_eq!(DEEP_IDLE_ATLAS_MAX_TILES, 4);
+        assert_eq!(DEEP_IDLE_BYTE_BUDGET, 4_500);
+        assert_eq!(capture_interval_for_stage(CaptureStage::DeepIdle), Duration::from_millis(1_000));
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 26);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
@@ -6112,6 +6244,10 @@ mod tests {
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(100))), CaptureStage::Active);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(800))), CaptureStage::Recent);
         assert_eq!(capture_stage_for_idle(Some(Duration::from_millis(2000))), CaptureStage::Passive);
+        assert_eq!(
+            capture_stage_for_idle(Some(Duration::from_millis(3000))),
+            CaptureStage::DeepIdle
+        );
 
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // Exercise per-tile `CachedRef` framing explicitly.
@@ -6754,37 +6890,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_restores_borderangle_animation_rule() {
-        let json = r#"[
-            {"name":"windows","enabled":true,"speed":7.0,"bezier":"default","style":"popin 80%"},
-            {"name":"borderangle","overridden":false,"bezier":"myBezier","enabled":true,"speed":30.0,"style":"loop"}
-        ]"#;
-        let anim = parse_borderangle_animation(json).expect("borderangle entry");
-        assert!(anim.enabled);
-        assert_eq!(anim.speed, "30.0");
-        assert_eq!(anim.bezier, "myBezier");
-        assert_eq!(anim.style, "loop");
-        // Restore uses the exact saved enabled state/speed/bezier/style.
-        assert_eq!(anim.rule(), "borderangle,1,30.0,myBezier,loop");
-        // Pausing flips only the enabled bit.
-        assert_eq!(anim.rule_with_enabled(false), "borderangle,0,30.0,myBezier,loop");
-    }
-
-    #[test]
-    fn borderangle_parse_handles_missing_entries_and_defaults() {
-        assert!(parse_borderangle_animation("[]").is_none());
-        assert!(parse_borderangle_animation(r#"[{"name":"windows","enabled":true}]"#).is_none());
-
-        let disabled = r#"[{"name":"borderangle","enabled":false,"speed":8.0}]"#;
-        let anim = parse_borderangle_animation(disabled).expect("disabled entry parses");
-        assert!(!anim.enabled);
-        assert_eq!(anim.speed, "8.0");
-        assert_eq!(anim.bezier, "default");
-        assert_eq!(anim.style, "loop");
-        assert_eq!(anim.rule(), "borderangle,0,8.0,default,loop");
-    }
-
-    #[test]
     fn palette4_encodes_four_color_syntax_tile() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
@@ -7334,5 +7439,107 @@ mod tests {
             ]
         );
         assert_eq!(mods, 0);
+    }
+
+    #[test]
+    fn autonomous_tile_loop_detects_replays_and_clears() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(TILE_SIZE as u16, TILE_SIZE as u16);
+        let solid = |rgb: [u8; 3]| {
+            let mut f = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+            for px in f.chunks_exact_mut(4) {
+                px[..3].copy_from_slice(&rgb);
+                px[3] = 255;
+            }
+            f
+        };
+        let colors = [[10, 10, 10], [60, 60, 60], [120, 120, 120]];
+
+        // Seed five captures, then the sixth completes a period-3 loop.
+        for i in 0..5 {
+            let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[i % 3]), 26);
+            assert!(
+                !ops.iter().any(|op| matches!(op, pane_proto::TileOp::SetTileLoop { .. })),
+                "loop must not be detected before 3 lag steps exist"
+            );
+            assert!(atlas.is_empty());
+        }
+        let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[5 % 3]), 26);
+        assert!(atlas.is_empty());
+        let set = ops
+            .iter()
+            .find_map(|op| match op {
+                pane_proto::TileOp::SetTileLoop { interval_ms, entries } => {
+                    Some((*interval_ms, entries.clone()))
+                }
+                _ => None,
+            })
+            .expect("period-3 tile must become an autonomous loop");
+        assert_eq!(set.0, TILE_LOOP_INTERVAL_MS);
+        assert_eq!(set.1.len(), 1);
+        assert_eq!(set.1[0].tile_x, 0);
+        assert_eq!(set.1[0].tile_y, 0);
+        assert_eq!(set.1[0].hashes.len(), 3);
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, pane_proto::TileOp::Solid { .. }))
+                .count(),
+            0,
+            "the loop start frame must not also re-encode the tile"
+        );
+
+        // Matching frames replay entirely client-side: zero ops, zero bytes.
+        for i in 6..9 {
+            let (ops, atlas, jpeg, _, _) = enc.encode_tiles(&solid(colors[i % 3]), 26);
+            assert!(ops.is_empty(), "loop frame emitted ops: {ops:?}");
+            assert!(atlas.is_empty() && jpeg.is_empty());
+        }
+
+        // A novel hash instantly breaks the loop and re-encodes the tile.
+        let (ops, _, _, _, _) = enc.encode_tiles(&solid([200, 30, 40]), 26);
+        let cleared = ops.iter().any(|op| {
+            matches!(op, pane_proto::TileOp::ClearTileLoop { coords } if coords.contains(&(0, 0)))
+        });
+        assert!(cleared, "breaking a loop must emit ClearTileLoop: {ops:?}");
+        assert!(
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::Solid { tile_x: 0, tile_y: 0, .. })),
+            "the new tile must be encoded normally: {ops:?}"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn window_focus_toggles_capture_pause() {
+        let ack = new_frame_ack();
+        set_client_focused(true, &ack);
+        assert!(client_focused());
+        set_client_focused(false, &ack);
+        assert!(!client_focused(), "unfocused pane window must pause capture");
+        set_client_focused(true, &ack);
+        assert!(client_focused());
+    }
+
+    #[test]
+    fn passive_governor_extends_past_300ms_to_18kb_s() {
+        let ack = new_frame_ack();
+        ack.record_outbound(1_000);
+        assert_eq!(ack.passive_governor_delay_ms(), 0);
+
+        let ack = new_frame_ack();
+        ack.record_outbound(27_000);
+        assert_eq!(ack.passive_governor_delay_ms(), 1_500, "27 KB in 1 s -> 1.5 s");
+
+        let ack = new_frame_ack();
+        ack.record_outbound(150_000);
+        assert_eq!(
+            ack.passive_governor_delay_ms(),
+            2_000,
+            "the old 150 KB/s burst stretches to the 2 s ceiling, not 300 ms"
+        );
+
+        let ack = new_frame_ack();
+        ack.record_outbound(9_000);
+        assert_eq!(ack.deep_idle_governor_delay_ms(), 2_000);
     }
 }

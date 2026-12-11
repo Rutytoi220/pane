@@ -36,7 +36,6 @@ use crate::terminal::TerminalManager;
 fn main() {
     let mut max_width: u16 = 1280;
     let mut max_height: u16 = 720;
-    let mut keep_border_anim = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,9 +47,7 @@ fn main() {
                 eprintln!(
                     "pane-host {}\n\nHeadless pane agent. Speaks the pane binary protocol on stdin/stdout.\n\
                      Options:\n  --max-width <PX>    Max Live Desktop stream width (default: 1280)\n  \
-                     --max-height <PX>   Max Live Desktop stream height (default: 720)\n  \
-                     --keep-border-anim  Keep Hyprland's `borderangle` animation while attached\n\
-                     \x20                     (default: paused to cut idle bandwidth)",
+                     --max-height <PX>   Max Live Desktop stream height (default: 720)",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
@@ -65,20 +62,11 @@ fn main() {
                     max_height = v.max(120);
                 }
             }
-            "--keep-border-anim" => keep_border_anim = true,
             other => log!("ignoring unknown argument {other:?}"),
         }
     }
 
     log!("starting (pid {}, protocol v{PROTOCOL_VERSION})", std::process::id());
-
-    // Pause Hyprland's chronic `borderangle` gradient for this session; the
-    // guard restores the exact saved rule when the session exits or disconnects.
-    let _border_angle_guard = if keep_border_anim {
-        wayland_bridge::BorderAngleGuard::inactive()
-    } else {
-        wayland_bridge::pause_borderangle_animation()
-    };
 
     let outbox = Outbox::spawn(io::stdout());
     outbox.send(HostMsg::Hello {
@@ -214,6 +202,9 @@ fn main() {
             ClientMsg::SetActiveMonitor(name) => gui.set_active_monitor(name),
             ClientMsg::TileCacheMiss { tiles } => gui.invalidate_tiles(tiles),
             ClientMsg::RequestKeyframe => wayland_bridge::request_keyframe(),
+            ClientMsg::WindowFocus { focused } => {
+                wayland_bridge::set_client_focused(focused, &frame_ack);
+            }
         }
     }
 
