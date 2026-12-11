@@ -68,6 +68,12 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::outbox::Outbox;
 pub use pane_proto::WAYLAND_DESKTOP_WIN_ID;
 
+/// `zwlr_screencopy_manager_v1` cursor-overlay flag. The client already renders
+/// the remote cursor locally at 0 ms from `HostMsg::CursorShape`, so the host
+/// cursor must never be baked into captured tiles (that produces a ghost /
+/// duplicate cursor). Always `false` (`overlay_cursor = 0`).
+pub const OVERLAY_CURSOR: bool = false;
+
 /// Input injector shared between the gui-bridge thread (event handling) and the
 /// screencast thread (which establishes the portal session that provides it).
 pub type SharedEi = Arc<Mutex<Option<EiInjector>>>;
@@ -993,16 +999,12 @@ const XKB_MOD_SUPER: u32 = 1 << 6;
 
 /// Native wlroots/Hyprland virtual pointer + keyboard.
 ///
-/// The `zwlr_virtual_pointer_v1` object is created lazily on the first pointer
-/// event and automatically destroyed after 1.5 s of pointer inactivity so it
-/// never locks or overrides the host PC's physical mouse.
+/// Exactly one `zwlr_virtual_pointer_v1` is created when the bridge starts and
+/// kept alive for the whole `pane-host` session. Reusing a single object avoids
+/// Hyprland spawning extra virtual cursor sprites; it is destroyed in `Drop`.
 pub struct WaylandVirtualInput {
     conn: WlConnection,
-    seat: WlSeat,
-    vp_mgr: ZwlrVirtualPointerManagerV1,
-    qh: QueueHandle<WlInputState>,
     pointer: Mutex<Option<ZwlrVirtualPointerV1>>,
-    last_pointer_activity: Mutex<Option<Instant>>,
     last_xy: Mutex<Option<(f64, f64)>>,
     follow_mouse: i32,
     hypr_sock: Option<PathBuf>,
@@ -1052,43 +1054,17 @@ impl WaylandVirtualInput {
     }
 
     fn with_pointer<F: FnOnce(&ZwlrVirtualPointerV1)>(&self, f: F) {
-        let Ok(mut guard) = self.pointer.lock() else { return };
-        if guard.is_none() {
-            *guard = Some(self.vp_mgr.create_virtual_pointer(Some(&self.seat), &self.qh, ()));
-        }
-        if let Ok(mut act) = self.last_pointer_activity.lock() {
-            *act = Some(Instant::now());
-        }
+        let Ok(guard) = self.pointer.lock() else { return };
+        // Created eagerly in `connect_wayland_input`; reuse that single object.
         if let Some(ref ptr) = *guard {
             f(ptr);
         }
     }
 
-    /// Destroy the virtual pointer after 1.5 s of client pointer inactivity so
-    /// `seat0` has zero active virtual pointer interfering with physical mice.
-    pub fn expire_idle_pointer(&self) {
-        let expired = self
-            .last_pointer_activity
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
-        if !expired {
-            return;
-        }
-        if let Ok(mut guard) = self.pointer.lock()
-            && let Some(ptr) = guard.take()
-        {
-            ptr.destroy();
-            self.flush();
-        }
-        if let Ok(mut act) = self.last_pointer_activity.lock() {
-            *act = None;
-        }
-        if let Ok(mut xy) = self.last_xy.lock() {
-            *xy = None;
-        }
-    }
+    /// Kept for the gui-bridge timer. The virtual pointer is persistent for the
+    /// whole session (one object, zero extra cursor sprites), so there is
+    /// nothing to expire.
+    pub fn expire_idle_pointer(&self) {}
 
     pub fn mouse_move(&self, x: f32, y: f32) {
         let t = Self::now_ms();
@@ -2068,7 +2044,7 @@ fn connect_wayland_input(
         };
     let mapping = compute_global_pointer_mapping(&geoms, target_idx, stream_w, stream_h);
     log!(
-        "using lazy global bounding-box zwlr_virtual_pointer_v1 target={:?} follow_mouse={} hypr_sock={:?} ws={:?} mapping={:?}",
+        "using persistent global bounding-box zwlr_virtual_pointer_v1 target={:?} follow_mouse={} hypr_sock={:?} ws={:?} mapping={:?}",
         active_name,
         follow_mouse,
         hypr_sock,
@@ -2076,6 +2052,8 @@ fn connect_wayland_input(
         mapping
     );
     let keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
+    // One persistent virtual pointer per session: never re-created per event.
+    let pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
 
     let (fd, size) = keymap_fd(VIRTUAL_KEYBOARD_KEYMAP)?;
     keyboard.keymap(1, fd.as_fd(), size); // format 1 = XKB_V1
@@ -2085,11 +2063,7 @@ fn connect_wayland_input(
     Ok((
         WaylandVirtualInput {
             conn,
-            seat,
-            vp_mgr,
-            qh,
-            pointer: Mutex::new(None),
-            last_pointer_activity: Mutex::new(None),
+            pointer: Mutex::new(Some(pointer)),
             last_xy: Mutex::new(None),
             follow_mouse,
             hypr_sock,
@@ -5072,7 +5046,12 @@ fn try_run_screencopy_loop(
         state.ready = false;
         state.failed = false;
 
-        let frame = screencopy_mgr.capture_output(0, &state.outputs[target_idx]._wl_output, &qh, ());
+        let frame = screencopy_mgr.capture_output(
+            i32::from(OVERLAY_CURSOR),
+            &state.outputs[target_idx]._wl_output,
+            &qh,
+            (),
+        );
         let _ = conn.flush();
 
         while !state.buffer_done && !state.failed && !stop.load(Ordering::Relaxed) {
@@ -6065,6 +6044,12 @@ mod tests {
 
     /// Serialises tests that mutate the process-wide negotiated capability set.
     static CAPS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn screencopy_never_bakes_the_host_cursor() {
+        assert!(!OVERLAY_CURSOR);
+        assert_eq!(i32::from(OVERLAY_CURSOR), 0, "overlay_cursor must be 0");
+    }
 
     #[test]
     fn diff_rect_finds_changed_region_and_skips_identical() {
