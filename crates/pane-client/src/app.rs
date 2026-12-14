@@ -366,37 +366,35 @@ enum ConnectAction {
 
 /// Client-side replay state for one autonomously looping tile (Hyprland border,
 /// spinner). Played back from the content-addressed tile cache at `0 B/s`.
+static LOOP_CLOCK_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
 #[derive(Debug, Clone)]
 struct ActiveTileLoop {
     hashes: Vec<u64>,
     interval_ms: u16,
-    step_idx: usize,
-    next_tick: Instant,
+    phase_offset: usize,
+    last_step: Option<usize>,
 }
 
-/// Advance every replay tick that is due at `now`, returning the ordered hashes
-/// to blit and the wait until the next tick. A long stall is collapsed to one
-/// frame so a suspended laptop never replay-storms on resume.
+/// Compute the current step from the shared monotonic clock so adjacent
+/// Hyprland border tiles with matching `interval_ms` animate in lockstep.
 fn advance_loop_ticks(lp: &mut ActiveTileLoop, now: Instant) -> (Vec<u64>, Duration) {
-    let mut due = Vec::new();
     if lp.hashes.is_empty() {
-        return (due, Duration::from_millis(1));
+        return (Vec::new(), Duration::from_millis(1));
     }
     let len = lp.hashes.len();
-    let interval = Duration::from_millis(u64::from(lp.interval_ms.max(1)));
-    // Process at most 32 due ticks, then snap forward: a laptop resumed after
-    // hours must not replay thousands of frames in one UI pass.
-    let mut ticks = 0;
-    while now >= lp.next_tick && ticks < 32 {
-        due.push(lp.hashes[lp.step_idx % len]);
-        lp.step_idx = (lp.step_idx + 1) % len;
-        lp.next_tick += interval;
-        ticks += 1;
+    let interval_ms = u64::from(lp.interval_ms.max(1));
+    let now_ms = now.saturating_duration_since(*LOOP_CLOCK_EPOCH).as_millis() as u64;
+    let tick = now_ms / interval_ms;
+    let step = ((tick as usize) + lp.phase_offset) % len;
+    let mut due = Vec::new();
+    if lp.last_step != Some(step) {
+        lp.last_step = Some(step);
+        due.push(lp.hashes[step]);
     }
-    if lp.next_tick <= now {
-        lp.next_tick = now + interval;
-    }
-    (due, lp.next_tick.saturating_duration_since(now))
+    let next_boundary_ms = (tick + 1) * interval_ms;
+    let wait_ms = next_boundary_ms.saturating_sub(now_ms).max(1);
+    (due, Duration::from_millis(wait_ms))
 }
 
 pub struct PaneApp {
@@ -1140,22 +1138,15 @@ impl PaneApp {
     }
 
     fn load_tile_cache(&mut self) {
-        if !PERSIST_TILE_CACHE {
-            return;
-        }
-        let key = self.tile_cache_key();
-        if self.tiles_persist_loaded.as_deref() == Some(key.as_str()) {
-            return;
-        }
-        self.tiles_persist_loaded = Some(key);
-        if let Some(path) = self.tile_cache_path()
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            let _ = self.apply_tile_cache_bytes(&bytes);
-        }
+        // Cross-session disk tile caches are disabled so stale client_tiles_*.bin
+        // files cannot poison CachedRef lookups across sessions.
     }
 
-    fn maybe_save_tile_cache(&mut self, force: bool) {
+    fn maybe_save_tile_cache(&mut self, _force: bool) {
+        // Cross-session disk tile caches are disabled.
+    }
+    #[allow(dead_code)]
+    fn maybe_save_tile_cache_unused(&mut self, force: bool) {
         if !PERSIST_TILE_CACHE || !self.tile_cache_dirty || self.tile_cache.is_empty() {
             return;
         }
@@ -1797,6 +1788,7 @@ impl PaneApp {
                             tex.set_partial([dx, dy], ci, egui::TextureOptions::LINEAR);
                         }
                         TileOp::Solid { tile_x, tile_y, hash, rgb } => {
+                            self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
                             let px = tx * TILE_SIZE;
@@ -1833,6 +1825,7 @@ impl PaneApp {
                             fg,
                             mask_lz4,
                         } => {
+                            self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
                             let px = tx * TILE_SIZE;
@@ -1870,6 +1863,7 @@ impl PaneApp {
                                     continue;
                                 }
                                 let (tx, ty) = (idx % cols, idx / cols);
+                                self.active_loops.remove(&(tx as u16, ty as u16));
                                 let px = tx * TILE_SIZE;
                                 let py = ty * TILE_SIZE;
                                 if px >= sw || py >= sh {
@@ -1897,6 +1891,7 @@ impl PaneApp {
                             }
                         }
                         TileOp::Palette4 { tile_x, tile_y, hash, palette, indices_lz4 } => {
+                            self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
                             let px = tx * TILE_SIZE;
@@ -1928,6 +1923,7 @@ impl PaneApp {
                             tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                         }
                         TileOp::Palette8 { tile_x, tile_y, hash, palette, indices_lz4 } => {
+                            self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
                             let px = tx * TILE_SIZE;
@@ -1960,19 +1956,24 @@ impl PaneApp {
                         }
                         TileOp::Unknown { .. } => {}
                         TileOp::SetTileLoop { interval_ms, entries } => {
-                            let interval = Duration::from_millis(u64::from(interval_ms.max(1)));
-                            let now = Instant::now();
+                            let interval_u64 = u64::from(interval_ms.max(1));
+                            let now_ms = Instant::now()
+                                .saturating_duration_since(*LOOP_CLOCK_EPOCH)
+                                .as_millis() as u64;
+                            let tick = (now_ms / interval_u64) as usize;
                             for entry in entries {
                                 if entry.hashes.is_empty() {
                                     continue;
                                 }
+                                let len = entry.hashes.len();
+                                let phase_offset = (len - (tick % len)) % len;
                                 self.active_loops.insert(
                                     (entry.tile_x, entry.tile_y),
                                     ActiveTileLoop {
                                         hashes: entry.hashes,
                                         interval_ms: interval_ms.max(1),
-                                        step_idx: 0,
-                                        next_tick: now + interval,
+                                        phase_offset,
+                                        last_step: None,
                                     },
                                 );
                             }
@@ -1983,6 +1984,7 @@ impl PaneApp {
                             }
                         }
                         TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
+                            self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;
                             let ty = tile_y as usize;
                             let px = tx * TILE_SIZE;
@@ -2025,6 +2027,7 @@ impl PaneApp {
                 {
                     let atlas = img.to_rgb8();
                     for (idx, (tile_x, tile_y, hash)) in atlas_tiles.into_iter().enumerate() {
+                        self.active_loops.remove(&(tile_x, tile_y));
                         let tx = tile_x as usize;
                         let ty = tile_y as usize;
                         let px = tx * TILE_SIZE;
@@ -4473,25 +4476,24 @@ mod tests {
 
     #[test]
     fn active_tile_loop_playback_cycles_hashes_in_order() {
-        let start = Instant::now();
+        let start = *LOOP_CLOCK_EPOCH;
         let mut lp = ActiveTileLoop {
             hashes: vec![11, 22, 33],
             interval_ms: 250,
-            step_idx: 0,
-            next_tick: start,
+            phase_offset: 0,
+            last_step: None,
         };
         let (due, wait) = advance_loop_ticks(&mut lp, start);
         assert_eq!(due, vec![11]);
-        assert_eq!(lp.step_idx, 1);
+        assert_eq!(lp.last_step, Some(0));
         assert_eq!(wait, Duration::from_millis(250));
 
         let (due, wait) = advance_loop_ticks(&mut lp, start + Duration::from_millis(260));
         assert_eq!(due, vec![22]);
         assert_eq!(wait, Duration::from_millis(240));
 
-        let (due, wait) = advance_loop_ticks(&mut lp, start + Duration::from_millis(1_000));
-        assert_eq!(due, vec![33, 11, 22], "catch-up preserves cycle order");
-        assert_eq!(wait, Duration::from_millis(250));
+        let (due, _wait) = advance_loop_ticks(&mut lp, start + Duration::from_millis(1_250));
+        assert_eq!(due, vec![33], "monotonic clock snaps to current step without catch-up storm");
 
         // `RequestKeyframe` / `ClearTileLoop` simply drop the map entry.
         let mut loops: HashMap<(u16, u16), ActiveTileLoop> = HashMap::new();

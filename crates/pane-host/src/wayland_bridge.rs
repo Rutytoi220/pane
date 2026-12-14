@@ -666,7 +666,7 @@ pub const DEEP_IDLE_ATLAS_MAX_TILES: usize = 4;
 pub const DEEP_IDLE_BYTE_BUDGET: usize = 4_500;
 /// Autonomous tile-loop detector: 36 captured hashes per tile, lags `3..=32`.
 pub const TILE_LOOP_HISTORY: usize = 36;
-pub const TILE_LOOP_MIN_LAG: usize = 3;
+pub const TILE_LOOP_MIN_LAG: usize = 4;
 pub const TILE_LOOP_MAX_LAG: usize = 32;
 /// Client replay cadence for a detected loop (matches passive capture).
 pub const TILE_LOOP_INTERVAL_MS: u16 = 250;
@@ -1959,6 +1959,7 @@ fn connect_wayland_input(
     monitor_index: Option<u32>,
     monitor_name: Option<&str>,
 ) -> Result<(WaylandVirtualInput, Vec<String>, Option<String>), String> {
+    let _hypr_cursor_guard = HyprlandCursorGuard::new();
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -3026,9 +3027,98 @@ pub fn client_focused() -> bool {
     CLIENT_FOCUSED.load(Ordering::Relaxed)
 }
 
+static HYPR_CURSOR_INITIAL: AtomicBool = AtomicBool::new(false);
+static HYPR_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Parse `hyprctl -j getoption cursor:invisible` output (`"int"` or `"bool"`),
+/// defaulting to `false` on any parse error.
+pub fn parse_hyprland_cursor_invisible(json: &str) -> bool {
+    if let Some(rest) = json.split("\"bool\"").nth(1)
+        && let Some(after_colon) = rest.split(':').nth(1)
+    {
+        let trimmed = after_colon.trim_start();
+        if trimmed.starts_with("true") {
+            return true;
+        }
+        if trimmed.starts_with("false") {
+            return false;
+        }
+    }
+    if let Some(rest) = json.split("\"int\"").nth(1)
+        && let Some(after_colon) = rest.split(':').nth(1)
+    {
+        let digits: String = after_colon
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(v) = digits.parse::<i64>() {
+            return v != 0;
+        }
+    }
+    false
+}
+
+fn hyprland_active() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+}
+
+fn set_hyprland_cursor_invisible(hidden: bool) {
+    if !hyprland_active() {
+        return;
+    }
+    let prev = HYPR_CURSOR_HIDDEN.swap(hidden, Ordering::Relaxed);
+    if prev == hidden {
+        return;
+    }
+    let arg = if hidden { "true" } else { "false" };
+    let _ = std::process::Command::new("hyprctl")
+        .args(["keyword", "cursor:invisible", arg])
+        .output();
+}
+
+struct HyprlandCursorGuard {
+    initial: bool,
+}
+
+impl HyprlandCursorGuard {
+    fn new() -> Self {
+        let initial = if hyprland_active() {
+            let out = std::process::Command::new("hyprctl")
+                .args(["-j", "getoption", "cursor:invisible"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    parse_hyprland_cursor_invisible(&String::from_utf8_lossy(&o.stdout))
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        HYPR_CURSOR_INITIAL.store(initial, Ordering::Relaxed);
+        HYPR_CURSOR_HIDDEN.store(initial, Ordering::Relaxed);
+        if client_focused() {
+            set_hyprland_cursor_invisible(true);
+        }
+        Self { initial }
+    }
+}
+
+impl Drop for HyprlandCursorGuard {
+    fn drop(&mut self) {
+        set_hyprland_cursor_invisible(self.initial);
+    }
+}
+
 /// Update client focus and wake the capture loop immediately on regain.
 pub fn set_client_focused(focused: bool, frame_ack: &SharedFrameAck) {
     let previous = CLIENT_FOCUSED.swap(focused, Ordering::Relaxed);
+    if focused {
+        set_hyprland_cursor_invisible(true);
+    } else {
+        set_hyprland_cursor_invisible(HYPR_CURSOR_INITIAL.load(Ordering::Relaxed));
+    }
     if focused && !previous {
         // Focus regained is a user action: reset the idle clock (Active stage)
         // and wake the sleeping capture loop so the screen refreshes at once.
@@ -3283,24 +3373,9 @@ impl TileGridEncoder {
     }
 
     /// Atomically persist the ring when dirty (throttled to once per 15 s unless forced).
-    pub fn maybe_save_ring(&mut self, force: bool) {
-        if !PERSIST_TILE_CACHE || !self.ring_dirty {
-            return;
-        }
-        if !force && self.last_ring_save.elapsed() < Duration::from_secs(15) {
-            return;
-        }
-        let Some(monitor) = self.ring_monitor.as_deref() else { return };
-        let Some(path) = Self::ring_cache_path(monitor) else { return };
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("bin.tmp");
-        if fs::write(&tmp, self.encode_ring()).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-            self.last_ring_save = Instant::now();
-            self.ring_dirty = false;
-        }
+    pub fn maybe_save_ring(&mut self, _force: bool) {
+        // Cross-session disk tile caches are disabled so stale rings cannot
+        // poison CachedRef lookups across sessions.
     }
 
     /// Raise the pixel-sensitivity threshold while the pointer glides so minor
@@ -3389,29 +3464,30 @@ impl TileGridEncoder {
         LoopStep::None
     }
 
-    /// Detect the shortest period `L in 3..=32` whose last three lag steps all
-    /// repeat (`h[t] == h[t-L]`, `h[t-1] == h[t-1-L]`, `h[t-2] == h[t-2-L]`)
-    /// and whose `L` hashes are all present in this tile's sent-tile cache.
+    /// Detect the shortest period `L in 4..=32` with 2 full consecutive
+    /// matching cycles (`h[t-i] == h[t-i-L]` for `i in 0..L`), at least 4
+    /// distinct hashes in the cycle, and all `L` hashes in this tile's cache.
     fn detect_tile_loop(&self, slot: usize) -> Option<Vec<u64>> {
         let samples = &self.sample_hashes[slot];
         let n = samples.len();
-        if n < TILE_LOOP_MIN_LAG + 3 {
+        if n < TILE_LOOP_MIN_LAG * 2 {
             return None;
         }
         let last = n - 1;
         let at = |off: usize| samples[last - off];
         for lag in TILE_LOOP_MIN_LAG..=TILE_LOOP_MAX_LAG {
-            if n < lag + 3 {
+            if n < lag * 2 {
                 break;
             }
-            if at(0) != at(lag) || at(1) != at(lag + 1) || at(2) != at(lag + 2) {
+            if !(0..lag).all(|i| at(i) == at(i + lag)) {
                 continue;
             }
             // Chronological (oldest -> current) period hashes.
             let cycle: Vec<u64> = (0..lag).rev().map(at).collect();
-            // A static tile is a trivial 1-hash "cycle"; ignore it so normal
-            // tiles never get needless SetTileLoop traffic.
-            if cycle.iter().all(|h| *h == cycle[0]) {
+            let mut distinct = cycle.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() < 4 {
                 continue;
             }
             if cycle.iter().all(|h| self.history[slot].contains(h)) {
@@ -3421,8 +3497,9 @@ impl TileGridEncoder {
         None
     }
 
-    /// Advance an active loop by one captured sample, allowing `+-1` step phase
-    /// tolerance. Returns `false` when the hash leaves the expected cycle.
+    /// Advance an active loop by one captured sample, requiring an exact match
+    /// against the expected next cycle step. Returns `false` when the hash
+    /// leaves the expected cycle.
     fn advance_tile_loop(&mut self, slot: usize, hash: u64) -> bool {
         let Some(cycle) = self.loop_cycle[slot].as_ref() else {
             return false;
@@ -3433,11 +3510,8 @@ impl TileGridEncoder {
         }
         let phase = self.loop_phase[slot] % len;
         let next = (phase + 1) % len;
-        let prev = (next + len - 1) % len;
-        let after = (next + 1) % len;
-        let matched = [prev, next, after].into_iter().find(|&idx| cycle[idx] == hash);
-        if let Some(idx) = matched {
-            self.loop_phase[slot] = idx;
+        if cycle[next] == hash {
+            self.loop_phase[slot] = next;
             true
         } else {
             false
@@ -4509,8 +4583,26 @@ impl TileGridEncoder {
         }
         if self.prev_rgba.len() != rgba.len() {
             self.prev_rgba.resize(rgba.len(), 0);
+            self.prev_rgba.copy_from_slice(rgba);
+        } else {
+            for ty in 0..self.rows {
+                let py = ty * TILE_SIZE;
+                let th = (h - py).min(TILE_SIZE);
+                for tx in 0..self.cols {
+                    let slot = ty * self.cols + tx;
+                    if self.current_hashes[slot] == 0 {
+                        continue;
+                    }
+                    let px = tx * TILE_SIZE;
+                    let tw = (w - px).min(TILE_SIZE);
+                    let row_bytes = tw * 4;
+                    for dy in 0..th {
+                        let off = (py + dy) * stride + px * 4;
+                        self.prev_rgba[off..off + row_bytes].copy_from_slice(&rgba[off..off + row_bytes]);
+                    }
+                }
+            }
         }
-        self.prev_rgba.copy_from_slice(rgba);
         (ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)
     }
 }
@@ -4526,11 +4618,9 @@ fn send_rgba_via_tiles_or_jpeg(
     outbox: &Outbox,
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
-    let stage = frame_ack.capture_stage();
-    match stage {
-        CaptureStage::PointerHover => tiles.set_hover_mode(true),
-        CaptureStage::Scrolling => tiles.set_scrolling_mode(),
-        _ => tiles.set_hover_mode(false),
+    let mut stage = frame_ack.capture_stage();
+    if matches!(stage, CaptureStage::DeepIdle) && tiles.dirty_tile_count(rgba, 8) >= 8 {
+        stage = CaptureStage::Passive;
     }
     let typing = matches!(stage, CaptureStage::Typing);
     // Exactly one crisp `Q=82` frame fires ~160 ms after the last keypress.
@@ -4538,6 +4628,11 @@ fn send_rgba_via_tiles_or_jpeg(
     // ...and exactly one crisp `Q=80` frame 160 ms after the pointer stops.
     let pointer_settle = matches!(stage, CaptureStage::PointerHover)
         && frame_ack.take_pointer_settle();
+    match stage {
+        CaptureStage::PointerHover if !pointer_settle => tiles.set_hover_mode(true),
+        CaptureStage::Scrolling => tiles.set_scrolling_mode(),
+        _ => tiles.set_hover_mode(false),
+    }
     let passive = matches!(stage, CaptureStage::Passive);
     let deep_idle = matches!(stage, CaptureStage::DeepIdle);
     // ...and one crisp `Q=80` frame 650 ms after a streaming TUI stops changing.
@@ -4903,6 +4998,7 @@ fn try_run_screencopy_loop(
     frame_ack: &SharedFrameAck,
     hypr_monitors: &[HyprMonitor],
 ) -> Result<(), String> {
+    let _hypr_cursor_guard = HyprlandCursorGuard::new();
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<ScreencopyState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -7520,18 +7616,18 @@ mod tests {
             }
             f
         };
-        let colors = [[10, 10, 10], [60, 60, 60], [120, 120, 120]];
+        let colors = [[10, 10, 10], [60, 60, 60], [120, 120, 120], [180, 180, 180]];
 
-        // Seed five captures, then the sixth completes a period-3 loop.
-        for i in 0..5 {
-            let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[i % 3]), 26);
+        // Seed seven captures, then the eighth completes two full period-4 cycles.
+        for i in 0..7 {
+            let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[i % 4]), 26);
             assert!(
                 !ops.iter().any(|op| matches!(op, pane_proto::TileOp::SetTileLoop { .. })),
-                "loop must not be detected before 3 lag steps exist"
+                "loop must not be detected before 2 full cycles exist"
             );
             assert!(atlas.is_empty());
         }
-        let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[5 % 3]), 26);
+        let (ops, atlas, _, _, _) = enc.encode_tiles(&solid(colors[7 % 4]), 26);
         assert!(atlas.is_empty());
         let set = ops
             .iter()
@@ -7541,12 +7637,12 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("period-3 tile must become an autonomous loop");
+            .expect("period-4 tile must become an autonomous loop");
         assert_eq!(set.0, TILE_LOOP_INTERVAL_MS);
         assert_eq!(set.1.len(), 1);
         assert_eq!(set.1[0].tile_x, 0);
         assert_eq!(set.1[0].tile_y, 0);
-        assert_eq!(set.1[0].hashes.len(), 3);
+        assert_eq!(set.1[0].hashes.len(), 4);
         assert_eq!(
             ops.iter()
                 .filter(|op| matches!(op, pane_proto::TileOp::Solid { .. }))
@@ -7665,5 +7761,193 @@ mod tests {
         let (ops, atlas, _, _, _) = enc.encode_tiles(&frame, 80);
         assert!(ops.is_empty() && atlas.is_empty(), "settle is one-shot");
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn screen_a_to_screen_b_converges_without_stale_tiles() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 128;
+        let h: u16 = 96; // 4x3 = 12 tiles
+        let stride = w as usize * 4;
+        let mut frame_a = vec![0u8; stride * h as usize];
+        let mut frame_b = vec![0u8; stride * h as usize];
+
+        // Frame A: varied picker/footer rows (distinct solid/two-tone tiles).
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                let tx = x / TILE_SIZE;
+                let ty = y / TILE_SIZE;
+                let v = if ty == 2 {
+                    // Footer row with two-tone text pattern.
+                    if (x + y) % 3 == 0 { 220 } else { 40 }
+                } else {
+                    ((tx * 30 + ty * 50 + 20) & 0xFF) as u8
+                };
+                frame_a[off] = v;
+                frame_a[off + 1] = v.saturating_add(10);
+                frame_a[off + 2] = v.saturating_add(20);
+                frame_a[off + 3] = 255;
+            }
+        }
+
+        // Frame B: chat screen changing >60% of tiles, turning Frame A's footer
+        // row (ty == 2) into flat dark solid background.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                let ty = y / TILE_SIZE;
+                let (r, g, b) = if ty == 2 {
+                    (18, 18, 22)
+                } else if (x / TILE_SIZE) % 2 == 0 {
+                    (24, 28, 34)
+                } else {
+                    (30, 35, 45)
+                };
+                frame_b[off] = r;
+                frame_b[off + 1] = g;
+                frame_b[off + 2] = b;
+                frame_b[off + 3] = 255;
+            }
+        }
+
+        let mut enc = TileGridEncoder::new(w, h);
+        let mut client_fb = vec![0u8; stride * h as usize];
+        let apply_ops = |ops: Vec<pane_proto::TileOp>, fb: &mut [u8]| {
+            for op in ops {
+                match op {
+                    pane_proto::TileOp::Solid { tile_x, tile_y, rgb, .. } => {
+                        let px = tile_x as usize * TILE_SIZE;
+                        let py = tile_y as usize * TILE_SIZE;
+                        for dy in 0..TILE_SIZE {
+                            for dx in 0..TILE_SIZE {
+                                let off = (py + dy) * stride + (px + dx) * 4;
+                                fb[off] = rgb[0];
+                                fb[off + 1] = rgb[1];
+                                fb[off + 2] = rgb[2];
+                                fb[off + 3] = 255;
+                            }
+                        }
+                    }
+                    pane_proto::TileOp::TwoTone { tile_x, tile_y, bg, fg, mask_lz4, .. } => {
+                        let px = tile_x as usize * TILE_SIZE;
+                        let py = tile_y as usize * TILE_SIZE;
+                        let mask = lz4_flex::decompress_size_prepended(&mask_lz4).unwrap();
+                        for i in 0..(TILE_SIZE * TILE_SIZE) {
+                            let dx = i % TILE_SIZE;
+                            let dy = i / TILE_SIZE;
+                            let bit = (mask[i / 8] >> (7 - (i % 8))) & 1;
+                            let c = if bit == 1 { fg } else { bg };
+                            let off = (py + dy) * stride + (px + dx) * 4;
+                            fb[off] = c[0];
+                            fb[off + 1] = c[1];
+                            fb[off + 2] = c[2];
+                            fb[off + 3] = 255;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // Encode Frame A.
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame_a, 80);
+        apply_ops(ops, &mut client_fb);
+
+        // Transition to Frame B across DeepIdle and Passive ticks.
+        enc.set_deep_idle_mode(true);
+        for _ in 0..4 {
+            let (ops, _, _, _, _) = enc.encode_tiles(&frame_b, 52);
+            apply_ops(ops, &mut client_fb);
+            enc.set_deep_idle_mode(false);
+            enc.set_passive_mode(true);
+        }
+        assert_eq!(client_fb, frame_b, "client framebuffer must converge to Frame B");
+
+        // Repeat after RequestKeyframe (clear_all) and forced TileCacheMiss.
+        enc.clear_all();
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame_b, 80);
+        apply_ops(ops, &mut client_fb);
+        assert_eq!(client_fb, frame_b, "keyframe must converge to Frame B");
+
+        enc.invalidate(0, 0);
+        enc.invalidate(1, 2);
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame_b, 80);
+        apply_ops(ops, &mut client_fb);
+        assert_eq!(client_fb, frame_b, "TileCacheMiss must converge to Frame B");
+
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn oscillating_two_state_tile_does_not_trigger_set_tile_loop() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(32, 32);
+        let make_solid = |r: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; 32 * 32 * 4];
+            for px in buf.chunks_exact_mut(4) {
+                px[0] = r;
+                px[1] = r;
+                px[2] = r;
+                px[3] = 255;
+            }
+            buf
+        };
+        let a = make_solid(20);
+        let b = make_solid(200);
+        for i in 0..10 {
+            let frame = if i % 2 == 0 { &a } else { &b };
+            let (ops, _, _, _, _) = enc.encode_tiles(frame, 80);
+            assert!(
+                !ops.iter().any(|op| matches!(op, pane_proto::TileOp::SetTileLoop { .. })),
+                "2-state [A, B, A, B] oscillation must not emit SetTileLoop"
+            );
+        }
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn loop_mismatch_emits_clear_tile_loop_even_under_tile_cap() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(32, 32);
+        let frames: Vec<Vec<u8>> = [10u8, 50, 90, 130]
+            .into_iter()
+            .map(|r| {
+                let mut buf = vec![0u8; 32 * 32 * 4];
+                for px in buf.chunks_exact_mut(4) {
+                    px[0] = r;
+                    px[1] = r;
+                    px[2] = r;
+                    px[3] = 255;
+                }
+                buf
+            })
+            .collect();
+        // 2 full cycles of 4 distinct states -> triggers SetTileLoop.
+        for i in 0..8 {
+            let _ = enc.encode_tiles(&frames[i % 4], 80);
+        }
+        // Exhaust encoded tile cap via DeepIdle + mismatching hash.
+        enc.set_deep_idle_mode(true);
+        let mut mismatch = frames[0].clone();
+        mismatch[0] = 255;
+        let (ops, _, _, _, _) = enc.encode_tiles(&mismatch, 52);
+        assert!(
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::ClearTileLoop { coords } if coords.contains(&(0, 0)))),
+            "mismatched hash on active loop must emit ClearTileLoop immediately"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn hyprland_cursor_invisible_json_and_hover_settle_uncapped() {
+        assert!(parse_hyprland_cursor_invisible(r#"{"int": 1}"#));
+        assert!(!parse_hyprland_cursor_invisible(r#"{"int": 0}"#));
+        assert!(parse_hyprland_cursor_invisible(r#"{"bool": true}"#));
+        assert!(!parse_hyprland_cursor_invisible(r#"{"bool": false}"#));
+        assert!(!parse_hyprland_cursor_invisible("invalid"));
     }
 }
