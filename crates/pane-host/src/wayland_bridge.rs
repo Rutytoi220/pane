@@ -316,7 +316,7 @@ impl FrameAckTracker {
     pub fn wire_governor_delay_ms(&self) -> u64 {
         let total = self.outbound_bytes_1s();
         if total > WIRE_BYTE_BUDGET {
-            ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 300)
+            ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 2000)
         } else {
             0
         }
@@ -1960,6 +1960,7 @@ fn connect_wayland_input(
     monitor_name: Option<&str>,
 ) -> Result<(WaylandVirtualInput, Vec<String>, Option<String>), String> {
     let _hypr_cursor_guard = HyprlandCursorGuard::new();
+    let _ = std::fs::write("/tmp/pane-stats.log", b"");
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -3232,6 +3233,8 @@ pub struct TileGridEncoder {
     sample_hashes: Vec<VecDeque<u64>>,
     /// Active autonomous replay cycle per tile (`None` = not looping).
     loop_cycle: Vec<Option<Vec<u64>>>,
+    loop_breaks: Vec<u8>,
+    loop_cooldown_until: Vec<Option<Instant>>,
     /// Current phase inside `loop_cycle` (index of the last matched hash).
     loop_phase: Vec<usize>,
 }
@@ -3277,6 +3280,8 @@ impl TileGridEncoder {
                 .map(|_| VecDeque::with_capacity(TILE_LOOP_HISTORY))
                 .collect(),
             loop_cycle: vec![None; total],
+            loop_breaks: vec![0; total],
+            loop_cooldown_until: vec![None; total],
             loop_phase: vec![0; total],
         }
     }
@@ -3445,6 +3450,11 @@ impl TileGridEncoder {
             self.sample_hashes[slot].push_back(hash);
             self.consecutive_changes[slot] = 0;
             self.chronic_sent_at[slot] = None;
+            self.loop_breaks[slot] = self.loop_breaks[slot].saturating_add(1);
+            if self.loop_breaks[slot] >= 2 {
+                self.loop_cooldown_until[slot] = Some(Instant::now() + Duration::from_secs(15));
+                self.loop_breaks[slot] = 0;
+            }
             cleared_loops.push(coord);
             return LoopStep::Cleared;
         }
@@ -3468,6 +3478,9 @@ impl TileGridEncoder {
     /// matching cycles (`h[t-i] == h[t-i-L]` for `i in 0..L`), at least 4
     /// distinct hashes in the cycle, and all `L` hashes in this tile's cache.
     fn detect_tile_loop(&self, slot: usize) -> Option<Vec<u64>> {
+        if self.loop_cooldown_until[slot].is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
         let samples = &self.sample_hashes[slot];
         let n = samples.len();
         if n < TILE_LOOP_MIN_LAG * 2 {
@@ -3513,6 +3526,14 @@ impl TileGridEncoder {
         if cycle[next] == hash {
             self.loop_phase[slot] = next;
             true
+        } else if self.is_chronic_animation(slot) && len >= 6 {
+            let after = (next + 1) % len;
+            if cycle[after] == hash {
+                self.loop_phase[slot] = after;
+                true
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -3530,6 +3551,51 @@ impl TileGridEncoder {
         if burst {
             self.last_focus_burst_at = Some(Instant::now());
         }
+    }
+
+    /// Cheap pre-pass that counts dirty non-animation tiles up to `limit`,
+    /// ignoring chronic animations (`consecutive_changes >= 5` or active loops)
+    /// so `borderangle` never traps `DeepIdle` in `Passive`.
+    pub fn dirty_non_animation_tile_count(&self, rgba: &[u8], limit: usize) -> usize {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if rgba.len() < stride * h {
+            return 0;
+        }
+        let mut buf = Vec::with_capacity(TILE_SIZE * TILE_SIZE * 3);
+        let mut n = 0usize;
+        for ty in 0..self.rows {
+            let py = ty * TILE_SIZE;
+            let th = (h - py).min(TILE_SIZE);
+            for tx in 0..self.cols {
+                let slot = ty * self.cols + tx;
+                if self.loop_cycle[slot].is_some() || self.is_chronic_animation(slot) {
+                    continue;
+                }
+                let px = tx * TILE_SIZE;
+                let tw = (w - px).min(TILE_SIZE);
+                let dirty = if !self.have_first || self.force_miss[slot] {
+                    true
+                } else {
+                    buf.clear();
+                    for dy in 0..th {
+                        let off = (py + dy) * stride + px * 4;
+                        for px_rgba in rgba[off..off + tw * 4].chunks_exact(4) {
+                            buf.extend_from_slice(&[px_rgba[0], px_rgba[1], px_rgba[2]]);
+                        }
+                    }
+                    twox_hash::XxHash64::oneshot(0, &buf) != self.current_hashes[slot]
+                };
+                if dirty {
+                    n += 1;
+                    if n >= limit {
+                        return n;
+                    }
+                }
+            }
+        }
+        n
     }
 
     /// Cheap pre-pass that counts dirty tiles up to `limit` (used to detect a
@@ -3776,7 +3842,15 @@ impl TileGridEncoder {
                     color = entry;
                 }
             }
-            if !Self::channels_within(p, color, tolerance) {
+            if !Self::channels_within(
+                p,
+                color,
+                if max_colors == 8 && p[0].max(p[1]).max(p[2]) >= 56 {
+                    6
+                } else {
+                    tolerance
+                },
+            ) {
                 return None;
             }
             let bit = i * bits;
@@ -3842,6 +3916,8 @@ impl TileGridEncoder {
         }
         self.loop_cycle.fill(None);
         self.loop_phase.fill(0);
+        self.loop_breaks.fill(0);
+        self.loop_cooldown_until.fill(None);
         self.needs_crisp_settle.fill(false);
         self.force_miss.fill(false);
         self.have_first = false;
@@ -4607,6 +4683,112 @@ impl TileGridEncoder {
     }
 }
 
+struct PaneStatsWindow {
+    started_at: Instant,
+    wire: usize,
+    frames: usize,
+    solid: usize,
+    two: usize,
+    p4: usize,
+    p8: usize,
+    cref: usize,
+    jpeg_bytes: usize,
+    jpeg_tiles: usize,
+    last_q: u8,
+    sloop_bytes: usize,
+    sloop_n: usize,
+    cloop_bytes: usize,
+    cloop_n: usize,
+    last_dirty: usize,
+    last_deferred: usize,
+    last_stage: &'static str,
+    last_delay_ms: u64,
+}
+
+impl PaneStatsWindow {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            wire: 0,
+            frames: 0,
+            solid: 0,
+            two: 0,
+            p4: 0,
+            p8: 0,
+            cref: 0,
+            jpeg_bytes: 0,
+            jpeg_tiles: 0,
+            last_q: 0,
+            sloop_bytes: 0,
+            sloop_n: 0,
+            cloop_bytes: 0,
+            cloop_n: 0,
+            last_dirty: 0,
+            last_deferred: 0,
+            last_stage: "Active",
+            last_delay_ms: 0,
+        }
+    }
+
+    fn flush_if_due(&mut self) {
+        if self.started_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        if self.frames > 0 {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let line = format!(
+                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={})\n",
+                ts,
+                self.last_stage,
+                self.wire,
+                self.frames,
+                self.last_dirty,
+                self.last_deferred,
+                self.last_delay_ms,
+                self.solid,
+                self.two,
+                self.p4,
+                self.p8,
+                self.cref,
+                self.jpeg_bytes,
+                self.jpeg_tiles,
+                self.last_q,
+                self.sloop_bytes,
+                self.sloop_n,
+                self.cloop_bytes,
+                self.cloop_n,
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/pane-stats.log")
+            {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        *self = Self::new();
+    }
+}
+
+static PANE_STATS: std::sync::LazyLock<std::sync::Mutex<PaneStatsWindow>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PaneStatsWindow::new()));
+
+fn stage_label(stage: CaptureStage) -> &'static str {
+    match stage {
+        CaptureStage::Active => "Active",
+        CaptureStage::Typing => "Typing",
+        CaptureStage::Recent => "Recent",
+        CaptureStage::Scrolling => "Scrolling",
+        CaptureStage::PointerHover => "PointerHover",
+        CaptureStage::Passive => "Passive",
+        CaptureStage::DeepIdle => "DeepIdle",
+    }
+}
+
 fn send_rgba_via_tiles_or_jpeg(
     tiles: &mut TileGridEncoder,
     rgba: &[u8],
@@ -4619,17 +4801,17 @@ fn send_rgba_via_tiles_or_jpeg(
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
     let mut stage = frame_ack.capture_stage();
-    if matches!(stage, CaptureStage::DeepIdle) && tiles.dirty_tile_count(rgba, 8) >= 8 {
+    if matches!(stage, CaptureStage::DeepIdle) && tiles.dirty_non_animation_tile_count(rgba, 8) >= 8 {
         stage = CaptureStage::Passive;
     }
     let typing = matches!(stage, CaptureStage::Typing);
     // Exactly one crisp `Q=82` frame fires ~160 ms after the last keypress.
     let settle = typing && take_typing_settle();
-    // ...and exactly one crisp `Q=80` frame 160 ms after the pointer stops.
+    // ...and a paced crisp `Q=78` settle after the pointer stops.
     let pointer_settle = matches!(stage, CaptureStage::PointerHover)
         && frame_ack.take_pointer_settle();
     match stage {
-        CaptureStage::PointerHover if !pointer_settle => tiles.set_hover_mode(true),
+        CaptureStage::PointerHover => tiles.set_hover_mode(!pointer_settle),
         CaptureStage::Scrolling => tiles.set_scrolling_mode(),
         _ => tiles.set_hover_mode(false),
     }
@@ -4638,7 +4820,7 @@ fn send_rgba_via_tiles_or_jpeg(
     // ...and one crisp `Q=80` frame 650 ms after a streaming TUI stops changing.
     let passive_settle = passive && frame_ack.take_passive_settle();
     tiles.set_typing_mode(typing && !settle);
-    tiles.set_passive_mode(passive && !passive_settle);
+    tiles.set_passive_mode((passive && !passive_settle) || pointer_settle);
     tiles.set_deep_idle_mode(deep_idle);
     tiles.set_crisp_settle(passive_settle);
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
@@ -4696,27 +4878,68 @@ fn send_rgba_via_tiles_or_jpeg(
         frame_ack.note_focus_burst_sent();
     }
 
+    let mut solid_b = 0usize;
+    let mut two_b = 0usize;
+    let mut p4_b = 0usize;
+    let mut p8_b = 0usize;
+    let mut cref_b = 0usize;
+    let mut sloop_b = 0usize;
+    let mut sloop_n = 0usize;
+    let mut cloop_b = 0usize;
+    let mut cloop_n = 0usize;
     let op_bytes: usize = ops
         .iter()
         .map(|op| match op {
             pane_proto::TileOp::Pixels { jpeg, .. } => jpeg.len() + 16,
-            pane_proto::TileOp::TwoTone { mask_lz4, .. } => mask_lz4.len() + 24,
-            pane_proto::TileOp::Solid { .. } => 18,
-            pane_proto::TileOp::CachedRef { .. } => 16,
+            pane_proto::TileOp::TwoTone { mask_lz4, .. } => {
+                let b = mask_lz4.len() + 24;
+                two_b += b;
+                b
+            }
+            pane_proto::TileOp::Solid { .. } => {
+                solid_b += 18;
+                18
+            }
+            pane_proto::TileOp::CachedRef { .. } => {
+                cref_b += 16;
+                16
+            }
             pane_proto::TileOp::CachedSlot { .. } => 8,
             pane_proto::TileOp::CachedGlobal { .. } => 9,
-            pane_proto::TileOp::CachedRefBatch { entries } => 3 + entries.len() * 10,
-            pane_proto::TileOp::Palette4 { indices_lz4, .. } => indices_lz4.len() + 27,
-            pane_proto::TileOp::Palette8 { indices_lz4, .. } => indices_lz4.len() + 39,
+            pane_proto::TileOp::CachedRefBatch { entries } => {
+                let b = 3 + entries.len() * 10;
+                cref_b += b;
+                b
+            }
+            pane_proto::TileOp::Palette4 { indices_lz4, .. } => {
+                let b = indices_lz4.len() + 27;
+                p4_b += b;
+                b
+            }
+            pane_proto::TileOp::Palette8 { indices_lz4, .. } => {
+                let b = indices_lz4.len() + 39;
+                p8_b += b;
+                b
+            }
             pane_proto::TileOp::CopyRect { .. } => 16,
             pane_proto::TileOp::SetTileLoop { entries, .. } => {
-                5 + entries.iter().map(|e| 6 + e.hashes.len() * 8).sum::<usize>()
+                let b = 5 + entries.iter().map(|e| 6 + e.hashes.len() * 8).sum::<usize>();
+                sloop_b += b;
+                sloop_n += entries.len();
+                b
             }
-            pane_proto::TileOp::ClearTileLoop { coords } => 3 + coords.len() * 4,
+            pane_proto::TileOp::ClearTileLoop { coords } => {
+                let b = 3 + coords.len() * 4;
+                cloop_b += b;
+                cloop_n += coords.len();
+                b
+            }
             pane_proto::TileOp::Unknown { .. } => 4,
         })
         .sum();
-    let frame_bytes = op_bytes + atlas_jpeg.len() + 32;
+    let jpeg_b = atlas_jpeg.len();
+    let jpeg_tiles_n = atlas_tiles.len();
+    let frame_bytes = op_bytes + jpeg_b + 32;
 
     let fid = *next_frame_id;
     frame_ack.record_sent(fid);
@@ -4739,6 +4962,30 @@ fn send_rgba_via_tiles_or_jpeg(
     if sent_ok {
         *next_frame_id += 1;
         frame_ack.record_outbound(wire_bytes);
+        if let Ok(mut st) = PANE_STATS.lock() {
+            st.wire += wire_bytes;
+            st.frames += 1;
+            st.solid += solid_b;
+            st.two += two_b;
+            st.p4 += p4_b;
+            st.p8 += p8_b;
+            st.cref += cref_b;
+            st.jpeg_bytes += jpeg_b;
+            st.jpeg_tiles += jpeg_tiles_n;
+            st.last_q = quality;
+            st.sloop_bytes += sloop_b;
+            st.sloop_n += sloop_n;
+            st.cloop_bytes += cloop_b;
+            st.cloop_n += cloop_n;
+            st.last_stage = stage_label(stage);
+            st.last_delay_ms = match stage {
+                CaptureStage::DeepIdle => frame_ack.deep_idle_governor_delay_ms(),
+                CaptureStage::Passive => frame_ack.passive_governor_delay_ms(),
+                CaptureStage::PointerHover => frame_ack.wire_governor_delay_ms(),
+                _ => frame_ack.governor_delay_ms(),
+            };
+            st.flush_if_due();
+        }
     }
     sent_ok
 }
@@ -4999,6 +5246,7 @@ fn try_run_screencopy_loop(
     hypr_monitors: &[HyprMonitor],
 ) -> Result<(), String> {
     let _hypr_cursor_guard = HyprlandCursorGuard::new();
+    let _ = std::fs::write("/tmp/pane-stats.log", b"");
     let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, mut event_queue) =
         registry_queue_init::<ScreencopyState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -6814,8 +7062,8 @@ mod tests {
         ack.record_outbound(WIRE_BYTE_BUDGET / 2 + 1);
         assert_eq!(ack.outbound_bytes_1s(), WIRE_BYTE_BUDGET + 1);
         let delay = ack.wire_governor_delay_ms();
-        assert_eq!(delay, 300, "over budget clamps the next frame to 300 ms");
-        assert!((66..=300).contains(&delay));
+        assert_eq!(delay, 1000, "over budget stretches the next frame up to 2000 ms");
+        assert!((66..=2000).contains(&delay));
     }
 
     #[test]
@@ -7949,5 +8197,103 @@ mod tests {
         assert!(parse_hyprland_cursor_invisible(r#"{"bool": true}"#));
         assert!(!parse_hyprland_cursor_invisible(r#"{"bool": false}"#));
         assert!(!parse_hyprland_cursor_invisible("invalid"));
+    }
+
+    #[test]
+    fn passive_and_hover_governors_stretch_up_to_2000ms() {
+        let ack = new_frame_ack();
+        ack.record_outbound(36_000);
+        assert_eq!(ack.passive_governor_delay_ms(), 2000);
+        assert_eq!(ack.wire_governor_delay_ms(), 2000);
+    }
+
+    #[test]
+    fn deep_idle_ignores_chronic_animations_but_counts_non_animation_tiles() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 256; // 8x1 = 8 tiles
+        let h: u16 = 32;
+        let mut enc = TileGridEncoder::new(w, h);
+        let make_frame = |v: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; w as usize * h as usize * 4];
+            for px in buf.chunks_exact_mut(4) {
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+                px[3] = 255;
+            }
+            buf
+        };
+        // 6 consecutive changes mark all 8 tiles as chronic animations.
+        for i in 0..6u8 {
+            let _ = enc.encode_tiles(&make_frame(i.wrapping_mul(30).saturating_add(10)), 80);
+        }
+        let next = make_frame(240);
+        assert_eq!(enc.dirty_non_animation_tile_count(&next, 8), 0);
+        assert_eq!(enc.dirty_tile_count(&next, 8), 8);
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn tile_loop_enters_cooldown_after_two_breaks() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(32, 32);
+        let frames: Vec<Vec<u8>> = [10u8, 50, 90, 130]
+            .into_iter()
+            .map(|r| {
+                let mut buf = vec![0u8; 32 * 32 * 4];
+                for px in buf.chunks_exact_mut(4) {
+                    px[0] = r;
+                    px[1] = r;
+                    px[2] = r;
+                    px[3] = 255;
+                }
+                buf
+            })
+            .collect();
+        let mut mismatch = frames[0].clone();
+        mismatch[0] = 255;
+
+        // Break 1
+        for i in 0..8 {
+            let _ = enc.encode_tiles(&frames[i % 4], 80);
+        }
+        let _ = enc.encode_tiles(&mismatch, 80);
+
+        // Break 2 -> enters 15s cooldown
+        for i in 0..8 {
+            let _ = enc.encode_tiles(&frames[i % 4], 80);
+        }
+        let _ = enc.encode_tiles(&mismatch, 80);
+        assert!(enc.loop_cooldown_until[0].is_some());
+
+        // Subsequent 2 cycles must NOT emit SetTileLoop while in cooldown
+        for i in 0..8 {
+            let (ops, _, _, _, _) = enc.encode_tiles(&frames[i % 4], 80);
+            assert!(!ops.iter().any(|op| matches!(op, pane_proto::TileOp::SetTileLoop { .. })));
+        }
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn palette8_keeps_dark_containers_distinct_while_allowing_bright_tolerance() {
+        let mut enc = TileGridEncoder::new(32, 32);
+        // 9 distinct near-black colors spaced by 4 (> +-3): must NOT collapse into Palette8.
+        enc.rgb_buf.clear();
+        for i in 0..(32 * 32) {
+            let v = 10 + ((i % 9) as u8) * 4;
+            enc.rgb_buf.extend_from_slice(&[v, v, v]);
+        }
+        assert!(enc.encode_palette8(32, 32).is_none());
+
+        // 8 bright base colors + 1 bright variant within +-6 (>= 56): MUST fit in Palette8.
+        enc.rgb_buf.clear();
+        for i in 0..(32 * 32) {
+            let idx = i % 9;
+            let v = if idx == 8 { 60 + 5 } else { 60 + (idx as u8) * 20 };
+            enc.rgb_buf.extend_from_slice(&[v, v, v]);
+        }
+        assert!(enc.encode_palette8(32, 32).is_some());
     }
 }
