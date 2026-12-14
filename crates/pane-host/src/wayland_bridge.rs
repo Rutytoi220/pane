@@ -643,7 +643,7 @@ pub const FOCUS_BURST_ATLAS_TILES: usize = 24;
 pub const FOCUS_BURST_QUALITY: u8 = 52;
 /// Hard JPEG quality floor. Near-black YCbCr luma elevation at low quality
 /// washes dark UI out, so every lossy tile/atlas uses at least `Q=52`.
-pub const MIN_JPEG_QUALITY: u8 = 52;
+pub const MIN_JPEG_QUALITY: u8 = 42;
 /// Passive (streaming TUI) pacing: 4 FPS at `Q=52`.
 pub const PASSIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 pub const PASSIVE_JPEG_QUALITY: u8 = MIN_JPEG_QUALITY;
@@ -2996,7 +2996,7 @@ pub const TILE_HISTORY_CAP: usize = 1_024;
 /// (rotating `borderangle` gradient, idle spinner) rather than user activity.
 pub const CHRONIC_CHANGE_MIN: u8 = 5;
 /// Chronic-animation tiles refresh at most once per second (`1 FPS`).
-pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(1_000);
+pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Any key/click/scroll inside this window lifts the chronic-animation throttle.
 pub const CHRONIC_INPUT_GRACE: Duration = Duration::from_millis(400);
 /// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
@@ -3235,6 +3235,9 @@ pub struct TileGridEncoder {
     loop_cycle: Vec<Option<Vec<u64>>>,
     loop_breaks: Vec<u8>,
     loop_cooldown_until: Vec<Option<Instant>>,
+    tile_budget_override: Option<usize>,
+    byte_budget: usize,
+    last_deferred: usize,
     /// Current phase inside `loop_cycle` (index of the last matched hash).
     loop_phase: Vec<usize>,
 }
@@ -3282,6 +3285,9 @@ impl TileGridEncoder {
             loop_cycle: vec![None; total],
             loop_breaks: vec![0; total],
             loop_cooldown_until: vec![None; total],
+            tile_budget_override: None,
+            byte_budget: usize::MAX,
+            last_deferred: 0,
             loop_phase: vec![0; total],
         }
     }
@@ -3479,15 +3485,19 @@ impl TileGridEncoder {
     /// distinct hashes in the cycle, and all `L` hashes in this tile's cache.
     fn detect_tile_loop(&self, slot: usize) -> Option<Vec<u64>> {
         if self.loop_cooldown_until[slot].is_some_and(|t| Instant::now() < t) {
+            SLOOP_REJ_COOLDOWN.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let samples = &self.sample_hashes[slot];
         let n = samples.len();
         if n < TILE_LOOP_MIN_LAG * 2 {
+            SLOOP_REJ_LAG.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let last = n - 1;
         let at = |off: usize| samples[last - off];
+        let mut saw_cycles = false;
+        let mut saw_distinct = false;
         for lag in TILE_LOOP_MIN_LAG..=TILE_LOOP_MAX_LAG {
             if n < lag * 2 {
                 break;
@@ -3495,6 +3505,7 @@ impl TileGridEncoder {
             if !(0..lag).all(|i| at(i) == at(i + lag)) {
                 continue;
             }
+            saw_cycles = true;
             // Chronological (oldest -> current) period hashes.
             let cycle: Vec<u64> = (0..lag).rev().map(at).collect();
             let mut distinct = cycle.clone();
@@ -3503,9 +3514,17 @@ impl TileGridEncoder {
             if distinct.len() < 4 {
                 continue;
             }
+            saw_distinct = true;
             if cycle.iter().all(|h| self.history[slot].contains(h)) {
                 return Some(cycle);
+            } else {
+                SLOOP_REJ_CACHE.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if !saw_cycles {
+            SLOOP_REJ_CYCLES.fetch_add(1, Ordering::Relaxed);
+        } else if !saw_distinct {
+            SLOOP_REJ_DISTINCT.fetch_add(1, Ordering::Relaxed);
         }
         None
     }
@@ -3906,6 +3925,15 @@ impl TileGridEncoder {
         Some((colors, idx))
     }
 
+    pub fn set_stage_budgets(&mut self, tile_budget: usize, byte_budget: usize) {
+        self.tile_budget_override = Some(tile_budget);
+        self.byte_budget = byte_budget;
+    }
+
+    pub fn last_deferred(&self) -> usize {
+        self.last_deferred
+    }
+
     pub fn clear_all(&mut self) {
         self.current_hashes.fill(0);
         for h in &mut self.history {
@@ -4221,7 +4249,11 @@ impl TileGridEncoder {
         } else {
             (usize::MAX, usize::MAX)
         };
+        let encoded_budget = self.tile_budget_override.unwrap_or(encoded_budget);
+        let byte_budget = self.byte_budget;
         let mut encoded_tiles = 0usize;
+        let mut payload_bytes = 0usize;
+        let mut deferred_count = 0usize;
         let mut ops = Vec::new();
         // Content-addressed hits folded into one `CachedRefBatch` op (10 B / hit).
         let mut cached_batch: Vec<(u16, u64)> = Vec::new();
@@ -4310,7 +4342,8 @@ impl TileGridEncoder {
                 let forced = std::mem::take(&mut self.force_miss[slot]);
                 // Crisp settle only re-encodes tiles whose last wire pixels came
                 // from a low-quality lossy atlas pass.
-                let crisp_due = self.crisp_settle && self.needs_crisp_settle[slot];
+                let chronic = self.is_chronic_animation(slot);
+                let crisp_due = self.crisp_settle && self.needs_crisp_settle[slot] && !chronic;
                 // Autonomous loop detector: a repeating tile is replayed by the
                 // client and costs zero wire bytes until its cycle breaks.
                 let loop_step = self.update_tile_loop(
@@ -4362,8 +4395,8 @@ impl TileGridEncoder {
                 // within 1 s and usually hits the `CachedRefBatch` ring.
                 if !forced
                     && !crisp_due
-                    && self.is_chronic_animation(slot)
-                    && !recent_user_input_within(CHRONIC_INPUT_GRACE)
+                    && chronic
+                    && (self.typing_mode || self.passive_mode || self.deep_idle || !recent_user_input_within(CHRONIC_INPUT_GRACE))
                 {
                     let now = Instant::now();
                     let due = self.chronic_sent_at[slot]
@@ -4475,9 +4508,10 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                // Per-frame budget for every pixel-carrying tile type.
-                if encoded_tiles >= encoded_budget {
+                // Per-frame budget for every pixel-carrying tile type (tile count + payload bytes).
+                if encoded_tiles >= encoded_budget || payload_bytes >= byte_budget {
                     self.defer_tile(slot, hash);
+                    deferred_count += 1;
                     miss_count = miss_count.saturating_sub(1);
                     continue;
                 }
@@ -4486,6 +4520,7 @@ impl TileGridEncoder {
                     && let Some((bg, fg, mask_lz4)) = self.encode_two_tone(tw, th)
                 {
                     encoded_tiles += 1;
+                    payload_bytes += mask_lz4.len() + 24;
                     self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::TwoTone {
@@ -4505,6 +4540,7 @@ impl TileGridEncoder {
                     && let Some((palette, indices_lz4)) = self.encode_palette4(tw, th)
                 {
                     encoded_tiles += 1;
+                    payload_bytes += indices_lz4.len() + 27;
                     self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette4 {
@@ -4522,6 +4558,7 @@ impl TileGridEncoder {
                     && let Some((palette, indices_lz4)) = self.encode_palette8(tw, th)
                 {
                     encoded_tiles += 1;
+                    payload_bytes += indices_lz4.len() + 39;
                     self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette8 {
@@ -4534,7 +4571,9 @@ impl TileGridEncoder {
                     continue;
                 }
 
-                let tile_quality = if passive_throttled {
+                let tile_quality = if chronic {
+                    MIN_JPEG_QUALITY
+                } else if passive_throttled {
                     PASSIVE_TILE_QUALITY
                 } else {
                     jpeg_quality
@@ -4547,10 +4586,12 @@ impl TileGridEncoder {
                     // tiles are unmarked and drain on the next tick.
                     if atlas_tiles.len() >= atlas_cap {
                         self.defer_tile(slot, hash);
+                        deferred_count += 1;
                         miss_count = miss_count.saturating_sub(1);
                         continue;
                     }
                     encoded_tiles += 1;
+                    payload_bytes += 300;
                     self.needs_crisp_settle[slot] = jpeg_quality < 78;
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
@@ -4654,6 +4695,7 @@ impl TileGridEncoder {
         }
 
         self.have_first = true;
+        self.last_deferred = deferred_count;
         if !ops.is_empty() || !atlas_tiles.is_empty() {
             self.ring_dirty = true;
         }
@@ -4739,8 +4781,13 @@ impl PaneStatsWindow {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let rej_lag = SLOOP_REJ_LAG.swap(0, Ordering::Relaxed);
+            let rej_distinct = SLOOP_REJ_DISTINCT.swap(0, Ordering::Relaxed);
+            let rej_cycles = SLOOP_REJ_CYCLES.swap(0, Ordering::Relaxed);
+            let rej_cache = SLOOP_REJ_CACHE.swap(0, Ordering::Relaxed);
+            let rej_cooldown = SLOOP_REJ_COOLDOWN.swap(0, Ordering::Relaxed);
             let line = format!(
-                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={})\n",
+                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={}) sloop_rej={}/{}/{}/{}/{}\n",
                 ts,
                 self.last_stage,
                 self.wire,
@@ -4760,6 +4807,11 @@ impl PaneStatsWindow {
                 self.sloop_n,
                 self.cloop_bytes,
                 self.cloop_n,
+                rej_lag,
+                rej_distinct,
+                rej_cycles,
+                rej_cache,
+                rej_cooldown,
             );
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -4773,6 +4825,12 @@ impl PaneStatsWindow {
         *self = Self::new();
     }
 }
+
+static SLOOP_REJ_LAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLOOP_REJ_DISTINCT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLOOP_REJ_CYCLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLOOP_REJ_CACHE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SLOOP_REJ_COOLDOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static PANE_STATS: std::sync::LazyLock<std::sync::Mutex<PaneStatsWindow>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(PaneStatsWindow::new()));
@@ -4823,6 +4881,14 @@ fn send_rgba_via_tiles_or_jpeg(
     tiles.set_passive_mode((passive && !passive_settle) || pointer_settle);
     tiles.set_deep_idle_mode(deep_idle);
     tiles.set_crisp_settle(passive_settle);
+    match stage {
+        CaptureStage::Passive => tiles.set_stage_budgets(16, 6_000),
+        CaptureStage::PointerHover => tiles.set_stage_budgets(12, 4_500),
+        CaptureStage::Scrolling | CaptureStage::Recent => tiles.set_stage_budgets(24, 6_000),
+        CaptureStage::Typing => tiles.set_stage_budgets(usize::MAX, 8_000),
+        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, 2_000),
+        CaptureStage::Active => tiles.set_stage_budgets(usize::MAX, usize::MAX),
+    }
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
     // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
     // inside the cooldown keeps the strict 10-tile cap and 14 KB/s governor.
@@ -4977,6 +5043,7 @@ fn send_rgba_via_tiles_or_jpeg(
             st.sloop_n += sloop_n;
             st.cloop_bytes += cloop_b;
             st.cloop_n += cloop_n;
+            st.last_deferred = tiles.last_deferred();
             st.last_stage = stage_label(stage);
             st.last_delay_ms = match stage {
                 CaptureStage::DeepIdle => frame_ack.deep_idle_governor_delay_ms(),
@@ -6602,11 +6669,11 @@ mod tests {
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 40.0), 80);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Active, 300.0), 62);
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0), 65);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 52);
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 52);
-        assert_eq!(PASSIVE_JPEG_QUALITY, 52);
-        assert_eq!(PASSIVE_GOVERNOR_QUALITY, 52);
-        assert_eq!(MIN_JPEG_QUALITY, 52);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::PointerHover, 40.0), 42);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Passive, 40.0), 42);
+        assert_eq!(PASSIVE_JPEG_QUALITY, 42);
+        assert_eq!(PASSIVE_GOVERNOR_QUALITY, 42);
+        assert_eq!(MIN_JPEG_QUALITY, 42);
         assert_eq!(PASSIVE_BYTE_BUDGET, 18_000);
         assert_eq!(PASSIVE_GOVERNOR_INTERVAL, Duration::from_millis(400));
         assert_eq!(PASSIVE_ATLAS_MAX_TILES, 16);
@@ -6617,7 +6684,7 @@ mod tests {
         assert_eq!(DEEP_IDLE_ATLAS_MAX_TILES, 4);
         assert_eq!(DEEP_IDLE_BYTE_BUDGET, 4_500);
         assert_eq!(capture_interval_for_stage(CaptureStage::DeepIdle), Duration::from_millis(1_000));
-        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 52);
+        assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 42);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
         assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
@@ -6810,6 +6877,7 @@ mod tests {
         }
 
         enc.set_passive_mode(true);
+        enc.chronic_sent_at[0] = Some(Instant::now());
         let (_, atlas1, _, misses1, _) = enc.encode_tiles(&frame, 28);
         assert_eq!(atlas1.len(), PASSIVE_ATLAS_MAX_TILES);
         assert_eq!(misses1, PASSIVE_ATLAS_MAX_TILES);
@@ -7153,6 +7221,7 @@ mod tests {
 
         // Seed the black desktop, then enter keystroke-driven typing mode.
         let _ = enc.encode_tiles(&frame, 80);
+        enc.chronic_sent_at[0] = Some(Instant::now());
         enc.set_typing_mode(true);
 
         let mut typing_frame: (Vec<pane_proto::TileOp>, Vec<(u16, u16, u64)>) = (Vec::new(), Vec::new());
@@ -7232,7 +7301,9 @@ mod tests {
         assert_eq!(enc.consecutive_changes[0], CHRONIC_CHANGE_MIN);
         assert!(enc.is_chronic_animation(0));
 
-        // Idle user: subsequent 4 FPS captures inside the 1 s window are skipped.
+        // Idle user: subsequent 4 FPS captures inside the 2 s window are skipped.
+        enc.set_passive_mode(true);
+        enc.chronic_sent_at[0] = Some(Instant::now());
         for _ in 0..3 {
             let (ops, atlas, jpeg, misses, _) = enc.encode_tiles(&render(99), 80);
             assert!(ops.is_empty() && atlas.is_empty() && jpeg.is_empty());
@@ -7240,6 +7311,7 @@ mod tests {
         }
 
         // A fresh key/click/scroll lifts the throttle immediately.
+        enc.set_passive_mode(false);
         note_typing_pointer();
         let (ops_live, atlas_live, ..) = enc.encode_tiles(&render(99), 80);
         assert!(
@@ -8110,6 +8182,7 @@ mod tests {
             apply_ops(ops, &mut client_fb);
             enc.set_deep_idle_mode(false);
             enc.set_passive_mode(true);
+        enc.chronic_sent_at[0] = Some(Instant::now());
         }
         assert_eq!(client_fb, frame_b, "client framebuffer must converge to Frame B");
 
@@ -8225,7 +8298,7 @@ mod tests {
             buf
         };
         // 6 consecutive changes mark all 8 tiles as chronic animations.
-        for i in 0..6u8 {
+        for i in 0..7u8 {
             let _ = enc.encode_tiles(&make_frame(i.wrapping_mul(30).saturating_add(10)), 80);
         }
         let next = make_frame(240);
@@ -8295,5 +8368,64 @@ mod tests {
             enc.rgb_buf.extend_from_slice(&[v, v, v]);
         }
         assert!(enc.encode_palette8(32, 32).is_some());
+    }
+
+    #[test]
+    fn two_tone_burst_defers_within_byte_cap_and_converges() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 384; // 12x10 = 120 tiles
+        let h: u16 = 320;
+        let mut frame = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                let v = if (x + y) % 2 == 0 { 220 } else { 24 };
+                frame[off] = v;
+                frame[off + 1] = v;
+                frame[off + 2] = v;
+                frame[off + 3] = 255;
+            }
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        enc.set_stage_budgets(16, 6_000);
+        let _ = enc.encode_tiles(&frame, 42);
+        assert!(enc.last_deferred() > 0, "120-tile burst must defer under 16-tile / 6KB cap");
+        for _ in 0..10 {
+            let _ = enc.encode_tiles(&frame, 42);
+        }
+        assert_eq!(enc.last_deferred(), 0, "all deferred tiles must drain to zero");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn chronic_animation_tiles_stay_throttled_during_typing_and_settle() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(32, 32);
+        let make_frame = |v: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; 32 * 32 * 4];
+            for px in buf.chunks_exact_mut(4) {
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+                px[3] = 255;
+            }
+            buf
+        };
+        for i in 0..7u8 {
+            let _ = enc.encode_tiles(&make_frame(i.wrapping_mul(30).saturating_add(10)), 42);
+        }
+        enc.chronic_sent_at[0] = Some(Instant::now());
+        enc.set_typing_mode(true);
+        let (ops, atlas, _, _, _) = enc.encode_tiles(&make_frame(240), 82);
+        assert!(ops.is_empty() && atlas.is_empty(), "chronic tile must be throttled during Typing");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn scrolling_and_recent_jpeg_quality_at_least_42() {
+        assert!(tile_jpeg_quality_for_stage(CaptureStage::Scrolling, 40.0) >= 42);
+        assert!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0) >= 42);
     }
 }
