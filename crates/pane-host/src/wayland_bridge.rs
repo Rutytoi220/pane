@@ -606,7 +606,7 @@ pub enum CaptureStage {
 
 /// Keystroke cadence (`83 ms` = 12 FPS): enough for ~15 keys/sec while leaving
 /// headroom for a `160 ms` crisp settle frame once typing pauses.
-pub const TYPING_CAPTURE_INTERVAL: Duration = Duration::from_millis(83);
+pub const TYPING_CAPTURE_INTERVAL: Duration = Duration::from_millis(66);
 /// JPEG quality for typing frames.
 pub const TYPING_JPEG_QUALITY: u8 = 62;
 /// One automatic settle frame this long after the last keypress.
@@ -2996,7 +2996,7 @@ pub const TILE_HISTORY_CAP: usize = 1_024;
 /// (rotating `borderangle` gradient, idle spinner) rather than user activity.
 pub const CHRONIC_CHANGE_MIN: u8 = 5;
 /// Chronic-animation tiles refresh at most once per second (`1 FPS`).
-pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(2_000);
+pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(1_000);
 /// Any key/click/scroll inside this window lifts the chronic-animation throttle.
 pub const CHRONIC_INPUT_GRACE: Duration = Duration::from_millis(400);
 /// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
@@ -3979,6 +3979,110 @@ impl TileGridEncoder {
     /// Detect a vertical scroll inside a sub-band of dirty rows (TUI log area),
     /// ignoring fixed headers/footers. Returns the exact inner `CopyRect`.
     #[allow(dead_code)]
+    /// Strict vertical scroll detector:
+    /// - Finds contiguous moving interior rows (excluding `dy == 0` pinned bars).
+    /// - Hashes exact RGB of non-background pixels only (`>= 16` fg px/row).
+    /// - Searches `dy in -512..=512` (`dy != 0`, `copy_h >= 64`) and requires
+    ///   `>= 99%` exact pixel agreement on `>= 128` foreground pixels.
+    fn detect_strict_vertical_copy_rect(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if w < 32 || h < 64 || self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
+            return None;
+        }
+        // Find contiguous moving interior rows (exclude pinned dy == 0 rows).
+        let mut y0 = 0usize;
+        while y0 < h && self.prev_rgba[y0 * stride..(y0 + 1) * stride] == rgba[y0 * stride..(y0 + 1) * stride] {
+            y0 += 1;
+        }
+        let mut y1 = h;
+        while y1 > y0 && self.prev_rgba[(y1 - 1) * stride..y1 * stride] == rgba[(y1 - 1) * stride..y1 * stride] {
+            y1 -= 1;
+        }
+        if y1.saturating_sub(y0) < 64 {
+            return None;
+        }
+        let bg = [rgba[y0 * stride], rgba[y0 * stride + 1], rgba[y0 * stride + 2]];
+        let hash_fg_row = |buf: &[u8], y: usize| -> Option<(u64, usize)> {
+            let row = &buf[y * stride..(y + 1) * stride];
+            let mut hasher = twox_hash::XxHash64::with_seed(0);
+            let mut fg = 0usize;
+            for (x, px) in row.chunks_exact(4).enumerate() {
+                if px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] {
+                    fg += 1;
+                    std::hash::Hasher::write(&mut hasher, &(x as u32).to_le_bytes());
+                    std::hash::Hasher::write(&mut hasher, &px[..3]);
+                }
+            }
+            if fg >= 16 {
+                Some((std::hash::Hasher::finish(&hasher), fg))
+            } else {
+                None
+            }
+        };
+        let prev_hashes: Vec<Option<(u64, usize)>> = (y0..y1).map(|y| hash_fg_row(&self.prev_rgba, y)).collect();
+        let cur_hashes: Vec<Option<(u64, usize)>> = (y0..y1).map(|y| hash_fg_row(rgba, y)).collect();
+        let band_h = y1 - y0;
+        let mut best: Option<(usize, i32, usize, usize, usize)> = None;
+        for dy in -512i32..=512 {
+            if dy == 0 {
+                continue;
+            }
+            let (src_off, dst_off, copy_h) = if dy > 0 {
+                let d = dy as usize;
+                if d >= band_h {
+                    continue;
+                }
+                (0, d, band_h - d)
+            } else {
+                let s = (-dy) as usize;
+                if s >= band_h {
+                    continue;
+                }
+                (s, 0, band_h - s)
+            };
+            if copy_h < 64 {
+                continue;
+            }
+            let mut matched_rows = 0usize;
+            let mut fg_total = 0usize;
+            for i in 0..copy_h {
+                if let (Some((ph, pfg)), Some((ch, _))) = (prev_hashes[src_off + i], cur_hashes[dst_off + i]) {
+                    fg_total += pfg;
+                    if ph == ch {
+                        matched_rows += 1;
+                    }
+                }
+            }
+            if fg_total >= 128 && matched_rows >= 8 {
+                if best.is_none_or(|(bm, ..)| matched_rows > bm) {
+                    best = Some((matched_rows, dy, y0 + src_off, y0 + dst_off, copy_h));
+                }
+            }
+        }
+        let (_, _, src_y, dst_y, copy_h) = best?;
+        // Verify >= 99% exact pixel agreement on non-background pixels.
+        let mut fg_px = 0usize;
+        let mut match_px = 0usize;
+        for i in 0..copy_h {
+            let p_row = &self.prev_rgba[(src_y + i) * stride..(src_y + i + 1) * stride];
+            let c_row = &rgba[(dst_y + i) * stride..(dst_y + i + 1) * stride];
+            for (p, c) in p_row.chunks_exact(4).zip(c_row.chunks_exact(4)) {
+                if c[0] != bg[0] || c[1] != bg[1] || c[2] != bg[2] {
+                    fg_px += 1;
+                    if p[0] == c[0] && p[1] == c[1] && p[2] == c[2] {
+                        match_px += 1;
+                    }
+                }
+            }
+        }
+        if fg_px < 128 || match_px * 100 < fg_px * 99 {
+            return None;
+        }
+        Some((0, src_y as u16, 0, dst_y as u16, w as u16, copy_h as u16))
+    }
+
     fn detect_scroll_copy(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -4274,15 +4378,31 @@ impl TileGridEncoder {
         }
         let mut typing_bbox: Option<(usize, usize, usize, usize)> = None;
 
-        // Vertical scroll shortcut: emit one CopyRect and mark the copied tiles
-        // as unchanged so only the uncovered edge strip enters the atlas.
-        if false
+        // Vertical scroll shortcut: emit one CopyRect and update prev_rgba +
+        // current_hashes for the copied interior band.
+        if self.have_first
             && pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
-            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_scroll_copy_fast(rgba)
+            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_strict_vertical_copy_rect(rgba)
         {
             ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
-            let copy_top = dst_y as usize;
-            let copy_bottom = copy_top + ch as usize;
+            let sy0 = src_y as usize;
+            let dy0 = dst_y as usize;
+            let ch_u = ch as usize;
+            if dy0 > sy0 {
+                for i in (0..ch_u).rev() {
+                    let s_off = (sy0 + i) * stride;
+                    let d_off = (dy0 + i) * stride;
+                    self.prev_rgba.copy_within(s_off..s_off + stride, d_off);
+                }
+            } else {
+                for i in 0..ch_u {
+                    let s_off = (sy0 + i) * stride;
+                    let d_off = (dy0 + i) * stride;
+                    self.prev_rgba.copy_within(s_off..s_off + stride, d_off);
+                }
+            }
+            let copy_top = dy0;
+            let copy_bottom = copy_top + ch_u;
             let copy_left = dst_x as usize;
             let copy_right = copy_left + cw as usize;
             for ty in 0..self.rows {
@@ -4298,20 +4418,15 @@ impl TileGridEncoder {
                         continue;
                     }
                     let tw = (w - left).min(TILE_SIZE);
-                    let mut quant = Vec::with_capacity(tw * (bottom - top) * 3);
+                    let mut rgb = Vec::with_capacity(tw * (bottom - top) * 3);
                     for yy in top..bottom {
                         let off = yy * stride + left * 4;
-                        for px_rgba in rgba[off..off + tw * 4].chunks_exact(4) {
-                            quant.extend_from_slice(&[
-                                px_rgba[0] & 0xE0,
-                                px_rgba[1] & 0xE0,
-                                px_rgba[2] & 0xE0,
-                            ]);
+                        for px_rgba in self.prev_rgba[off..off + tw * 4].chunks_exact(4) {
+                            rgb.extend_from_slice(&px_rgba[..3]);
                         }
                     }
                     let slot = ty * self.cols + tx;
-                    self.current_hashes[slot] = twox_hash::XxHash64::oneshot(0, &quant);
-                    self.history[slot].clear();
+                    self.current_hashes[slot] = twox_hash::XxHash64::oneshot(0, &rgb);
                 }
             }
         }
@@ -4730,6 +4845,8 @@ struct PaneStatsWindow {
     jpeg_bytes: usize,
     jpeg_tiles: usize,
     last_q: u8,
+    crect_bytes: usize,
+    crect_n: usize,
     sloop_bytes: usize,
     sloop_n: usize,
     cloop_bytes: usize,
@@ -4754,6 +4871,8 @@ impl PaneStatsWindow {
             jpeg_bytes: 0,
             jpeg_tiles: 0,
             last_q: 0,
+            crect_bytes: 0,
+            crect_n: 0,
             sloop_bytes: 0,
             sloop_n: 0,
             cloop_bytes: 0,
@@ -4780,7 +4899,7 @@ impl PaneStatsWindow {
             let rej_cache = SLOOP_REJ_CACHE.swap(0, Ordering::Relaxed);
             let rej_cooldown = SLOOP_REJ_COOLDOWN.swap(0, Ordering::Relaxed);
             let line = format!(
-                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={}) sloop_rej={}/{}/{}/{}/{}\n",
+                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} crect={}(n={}) jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={}) sloop_rej={}/{}/{}/{}/{}\n",
                 ts,
                 self.last_stage,
                 self.wire,
@@ -4793,6 +4912,8 @@ impl PaneStatsWindow {
                 self.p4,
                 self.p8,
                 self.cref,
+                self.crect_bytes,
+                self.crect_n,
                 self.jpeg_bytes,
                 self.jpeg_tiles,
                 self.last_q,
@@ -4938,6 +5059,8 @@ fn send_rgba_via_tiles_or_jpeg(
     let mut p4_b = 0usize;
     let mut p8_b = 0usize;
     let mut cref_b = 0usize;
+    let mut crect_b = 0usize;
+    let mut crect_n = 0usize;
     let mut sloop_b = 0usize;
     let mut sloop_n = 0usize;
     let mut cloop_b = 0usize;
@@ -4976,7 +5099,11 @@ fn send_rgba_via_tiles_or_jpeg(
                 p8_b += b;
                 b
             }
-            pane_proto::TileOp::CopyRect { .. } => 16,
+            pane_proto::TileOp::CopyRect { .. } => {
+                crect_b += 16;
+                crect_n += 1;
+                16
+            }
             pane_proto::TileOp::SetTileLoop { entries, .. } => {
                 let b = 5 + entries.iter().map(|e| 6 + e.hashes.len() * 8).sum::<usize>();
                 sloop_b += b;
@@ -5025,6 +5152,8 @@ fn send_rgba_via_tiles_or_jpeg(
             st.p4 += p4_b;
             st.p8 += p8_b;
             st.cref += cref_b;
+            st.crect_bytes += crect_b;
+            st.crect_n += crect_n;
             st.jpeg_bytes += jpeg_b;
             st.jpeg_tiles += jpeg_tiles_n;
             st.last_q = quality;
@@ -6675,7 +6804,7 @@ mod tests {
         assert_eq!(capture_interval_for_stage(CaptureStage::DeepIdle), Duration::from_millis(1_000));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::DeepIdle, 40.0), 42);
         assert_eq!(capture_interval_for_stage(CaptureStage::Active), Duration::from_millis(33));
-        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(capture_interval_for_stage(CaptureStage::Recent), Duration::from_millis(72));
         assert_eq!(capture_interval_for_stage(CaptureStage::PointerHover), Duration::from_millis(66));
@@ -7161,8 +7290,8 @@ mod tests {
 
     #[test]
     fn keystroke_pacing_runs_at_15fps_with_crisp_settle() {
-        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(83));
-        assert_eq!(TYPING_CAPTURE_INTERVAL, Duration::from_millis(83));
+        assert_eq!(capture_interval_for_stage(CaptureStage::Typing), Duration::from_millis(66));
+        assert_eq!(TYPING_CAPTURE_INTERVAL, Duration::from_millis(66));
         assert_eq!(tile_jpeg_quality_for_stage(CaptureStage::Typing, 40.0), 62);
         assert_eq!(TYPING_JPEG_QUALITY, 62);
         assert_eq!(TYPING_SETTLE_DELAY, Duration::from_millis(160));
@@ -7609,8 +7738,8 @@ mod tests {
 
         let (ops, _, _, _, _) = enc.encode_tiles(&cur, 80);
         assert!(
-            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
-            "CopyRect emission is disabled, got {ops:?}"
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "CopyRect must be emitted for vertical scroll, got {ops:?}"
         );
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
@@ -7834,8 +7963,8 @@ mod tests {
 
         let (ops, _atlas, _jpeg, _misses, _) = enc.encode_tiles(&cur, 80);
         assert!(
-            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
-            "CopyRect emission is disabled to avoid cross-tile smearing"
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "CopyRect must be emitted for vertical scroll"
         );
 
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
@@ -8420,5 +8549,92 @@ mod tests {
     fn scrolling_and_recent_jpeg_quality_at_least_42() {
         assert!(tile_jpeg_quality_for_stage(CaptureStage::Scrolling, 40.0) >= 42);
         assert!(tile_jpeg_quality_for_stage(CaptureStage::Recent, 40.0) >= 42);
+    }
+
+    #[test]
+    fn strict_vertical_copy_rect_scrolls_interior_and_skips_pinned_bars() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 64;
+        let h: u16 = 320; // 32px top bar, 256px interior, 32px bottom bar
+        let stride = w as usize * 4;
+        let mut frame1 = vec![16u8; stride * h as usize];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        // Pinned top bar (y 0..32) and bottom bar (y 288..320)
+        for y in 0..32 {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                frame1[off] = 80;
+            }
+        }
+        for y in 288..320 {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                frame1[off + 2] = 80;
+            }
+        }
+        // Interior text rows (y 32..288)
+        for y in 32..288 {
+            for x in 8..32 {
+                let off = y * stride + x * 4;
+                frame1[off] = 220;
+                frame1[off + 1] = ((y * 7 + x) & 0xFF) as u8;
+                frame1[off + 2] = 220;
+            }
+        }
+        // Scroll up by 64px inside y 32..288
+        let mut frame2 = frame1.clone();
+        for y in 32..224 {
+            let src = (y + 64) * stride;
+            let dst = y * stride;
+            frame2[dst..dst + stride].copy_from_slice(&frame1[src..src + stride]);
+        }
+        for y in 224..288 {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                frame2[off] = 16;
+                frame2[off + 1] = 16;
+                frame2[off + 2] = 16;
+            }
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame2, 80);
+        let crect = ops.iter().find_map(|op| match op {
+            pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w, h } => {
+                Some((*src_x, *src_y, *dst_x, *dst_y, *w, *h))
+            }
+            _ => None,
+        });
+        assert_eq!(crect, Some((0, 96, 0, 32, 64, 192)), "CopyRect must cover only the moving interior band");
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn changing_text_in_place_does_not_emit_false_copy_rect() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 64;
+        let h: u16 = 128;
+        let stride = w as usize * 4;
+        let mut frame1 = vec![16u8; stride * h as usize];
+        let mut frame2 = vec![16u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 8..32 {
+                let off = y * stride + x * 4;
+                frame1[off] = 200;
+                frame2[off + 1] = 200;
+            }
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame2, 80);
+        assert!(
+            !ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "in-place text change must not emit CopyRect"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 }
