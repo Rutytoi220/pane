@@ -369,6 +369,18 @@ enum ConnectAction {
 static LOOP_CLOCK_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 #[derive(Debug, Clone)]
+struct CaretAnchor {
+    x: f32,
+    y: f32,
+    cell_w: f32,
+    line_h: f32,
+    fg_rgb: [u8; 3],
+    bg_rgb: [u8; 3],
+    line_start_x: f32,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveTileLoop {
     hashes: Vec<u64>,
     interval_ms: u16,
@@ -530,6 +542,7 @@ pub struct PaneApp {
     remote_cursor_shape: RemoteCursorShape,
     /// Mosh-style speculative typed characters shown until the next host frame.
     speculative_echo: String,
+    caret_anchor: Option<CaretAnchor>,
     speculative_until: Option<Instant>,
     /// Screen-space caret position from the last left-click on the Live Desktop.
     speculative_caret: Option<Pos2>,
@@ -658,6 +671,7 @@ impl PaneApp {
             last_scroll_sent: None,
             remote_cursor_shape: RemoteCursorShape::Default,
             speculative_echo: String::new(),
+            caret_anchor: None,
             speculative_until: None,
             speculative_caret: None,
             pending_monitor_index: usize::MAX,
@@ -1222,6 +1236,18 @@ impl PaneApp {
 
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
+            HostMsg::CaretHint { seq: _, x, y, cell_w, line_h, fg_rgb, bg_rgb } => {
+                self.caret_anchor = Some(CaretAnchor {
+                    x: x as f32,
+                    y: y as f32,
+                    cell_w: cell_w as f32,
+                    line_h: line_h as f32,
+                    fg_rgb,
+                    bg_rgb,
+                    line_start_x: x as f32,
+                    updated_at: Instant::now(),
+                });
+            }
             HostMsg::RepeatFrame { slot } => {
                 if let Some(ci) = self.restore_frame_ring(slot as usize) {
                     for ring in &mut self.tile_cache {
@@ -3741,7 +3767,36 @@ impl PaneApp {
             self.speculative_echo.clear();
             self.speculative_until = None;
         }
-        if let (Some(caret), false) = (self.speculative_caret, self.speculative_echo.is_empty())
+        if let (Some(anchor), false) = (&self.caret_anchor, self.speculative_echo.is_empty())
+            && let Some((sw, sh)) = self.stream_size
+            && sw > 0
+            && sh > 0
+        {
+            let scale_x = image_rect.width() / sw as f32;
+            let scale_y = image_rect.height() / sh as f32;
+            let px = image_rect.min.x + anchor.x * scale_x;
+            let py = image_rect.min.y + anchor.y * scale_y;
+            let font_sz = (anchor.line_h * scale_y * 0.85).clamp(10.0, 32.0);
+            let w_px = (self.speculative_echo.chars().count() as f32 * anchor.cell_w * scale_x)
+                .max(anchor.cell_w * scale_x);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(px, py),
+                egui::vec2(w_px + 2.0, anchor.line_h * scale_y),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                0.0,
+                Color32::from_rgb(anchor.bg_rgb[0], anchor.bg_rgb[1], anchor.bg_rgb[2]),
+            );
+            painter.text(
+                egui::pos2(px, py),
+                egui::Align2::LEFT_TOP,
+                &self.speculative_echo,
+                egui::FontId::monospace(font_sz),
+                Color32::from_rgb(anchor.fg_rgb[0], anchor.fg_rgb[1], anchor.fg_rgb[2]),
+            );
+        } else if let (Some(caret), false) = (self.speculative_caret, self.speculative_echo.is_empty())
             && image_rect.contains(caret)
         {
             crate::gui_window_view::paint_speculative_echo(ui, caret, &self.speculative_echo);
@@ -4052,14 +4107,8 @@ impl PaneApp {
             self.speculative_until = None;
             self.speculative_caret = None;
         } else if !typed.is_empty() {
-            if let Some(srtt) = self.metrics.rtt_ms.filter(|ms| *ms >= 60.0) {
-                push_speculative_echo(&mut self.speculative_echo, &typed);
-                self.speculative_until =
-                    Some(Instant::now() + Duration::from_secs_f64((srtt + 80.0) / 1000.0));
-            } else {
-                self.speculative_echo.clear();
-                self.speculative_until = None;
-            }
+            push_speculative_echo(&mut self.speculative_echo, &typed);
+            self.speculative_until = Some(Instant::now() + Duration::from_millis(220));
         }
     }
 

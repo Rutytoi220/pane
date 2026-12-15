@@ -247,6 +247,16 @@ pub enum HostMsg {
     CursorShape { shape: RemoteCursorShape },
     /// Replay a whole recent frame from the client's 32-entry LTR ring.
     RepeatFrame { slot: u8 },
+    /// Live host-tracked text caret hint for zero-latency inline predictive echo.
+    CaretHint {
+        seq: u64,
+        x: u16,
+        y: u16,
+        cell_w: u16,
+        line_h: u16,
+        fg_rgb: [u8; 3],
+        bg_rgb: [u8; 3],
+    },
 }
 
 /// Host cursor shape mirrored by the local client cursor.
@@ -907,5 +917,21 @@ mod tests {
         assert!(singles > wire.len(), "singles={singles} batch={}", wire.len());
         // tag + u16 len + 10 B/hit, plus small postcard blob framing.
         assert!(wire.len() <= 6 + entries.len() * 10);
+    }
+
+    #[test]
+    fn caret_hint_round_trips() {
+        let msg = HostMsg::CaretHint {
+            seq: 42,
+            x: 120,
+            y: 340,
+            cell_w: 9,
+            line_h: 18,
+            fg_rgb: [230, 230, 235],
+            bg_rgb: [24, 24, 30],
+        };
+        let bytes = postcard::to_stdvec(&msg).unwrap();
+        let back: HostMsg = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, msg);
     }
 }

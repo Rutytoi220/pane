@@ -322,14 +322,12 @@ impl FrameAckTracker {
         }
     }
 
-    /// Streaming-TUI (`CaptureStage::Passive`) strict `18 KB/s` trailing-1s
-    /// governor. Unlike the hover ceiling this is deliberately *not* clamped to
-    /// `300 ms`: a burst above budget stretches the next capture out to at most
-    /// `2 s` (`((bytes * 1000) / 18_000).clamp(120, 2000)`).
+    /// Streaming-TUI (`CaptureStage::Passive`) `22 KB/s` trailing-1s governor,
+    /// clamped to `140..=400 ms` so streaming updates never stall for seconds.
     pub fn passive_governor_delay_ms(&self) -> u64 {
         let total = self.outbound_bytes_1s();
-        if total > PASSIVE_BYTE_BUDGET {
-            ((total as u64 * 1000) / PASSIVE_BYTE_BUDGET as u64).clamp(120, 2_000)
+        if total > 22_000 {
+            ((total as u64 * 1000) / 22_000).clamp(140, 400)
         } else {
             0
         }
@@ -674,6 +672,17 @@ pub const TILE_LOOP_INTERVAL_MS: u16 = 250;
 const TYPING_POINTER_GRACE: Duration = Duration::from_millis(300);
 
 static TYPE_CLOCK_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static CARET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TYPING_LAST_KEY_IS_BACKSPACE: AtomicBool = AtomicBool::new(false);
+
+fn recent_typing_within(window: Duration) -> bool {
+    let last = TYPING_LAST_KEY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = TYPE_CLOCK_EPOCH.elapsed().as_millis() as u64;
+    now.saturating_sub(last) <= window.as_millis() as u64
+}
 /// Milliseconds (since process start) of the most recent Wayland desktop keypress.
 static TYPING_LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds of the most recent click/scroll injected into the desktop stream.
@@ -4320,6 +4329,97 @@ impl TileGridEncoder {
     /// Encode `rgba` (`width x height`) into tile ops plus one batched JPEG atlas
     /// strip, returning `(ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)`.
     /// Empty `ops` means zero quantized pixels changed.
+    /// Extract a tight text-sized pixel-mutation bounding box relative to
+    /// `prev_rgba` inside non-chronic-animation tiles and emit `CaretHint`.
+    pub fn detect_caret_hint(&self, rgba: &[u8], is_backspace: bool, seq: u64) -> Option<HostMsg> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if !self.have_first || self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
+            return None;
+        }
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for ty in 0..self.rows {
+            let py = ty * TILE_SIZE;
+            let th = (h - py).min(TILE_SIZE);
+            for tx in 0..self.cols {
+                let slot = ty * self.cols + tx;
+                if self.is_chronic_animation(slot) {
+                    continue;
+                }
+                let px = tx * TILE_SIZE;
+                let tw = (w - px).min(TILE_SIZE);
+                for dy in 0..th {
+                    let y = py + dy;
+                    let off = y * stride + px * 4;
+                    for dx in 0..tw {
+                        let o = off + dx * 4;
+                        if rgba[o] != self.prev_rgba[o]
+                            || rgba[o + 1] != self.prev_rgba[o + 1]
+                            || rgba[o + 2] != self.prev_rgba[o + 2]
+                        {
+                            let x = px + dx;
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        if !(4..=240).contains(&bw) || !(8..=44).contains(&bh) {
+            return None;
+        }
+        let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let o = y * stride + x * 4;
+                *counts.entry([rgba[o], rgba[o + 1], rgba[o + 2]]).or_insert(0) += 1;
+            }
+        }
+        let bg_rgb = counts
+            .into_iter()
+            .max_by_key(|(_, c)| *c)
+            .map(|(rgb, _)| rgb)
+            .unwrap_or([24, 24, 30]);
+        let mut fg_rgb = bg_rgb;
+        let mut best_contrast = 0u16;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let o = y * stride + x * 4;
+                let c = [rgba[o], rgba[o + 1], rgba[o + 2]];
+                let diff = c[0].abs_diff(bg_rgb[0]) as u16
+                    + c[1].abs_diff(bg_rgb[1]) as u16
+                    + c[2].abs_diff(bg_rgb[2]) as u16;
+                if diff > best_contrast {
+                    best_contrast = diff;
+                    fg_rgb = c;
+                }
+            }
+        }
+        let line_h = bh.clamp(12, 36) as u16;
+        let cell_w = bw.clamp(6, 18) as u16;
+        let caret_x = if is_backspace { min_x } else { (max_x + 1).min(w.saturating_sub(1)) } as u16;
+        Some(HostMsg::CaretHint {
+            seq,
+            x: caret_x,
+            y: min_y as u16,
+            cell_w,
+            line_h,
+            fg_rgb,
+            bg_rgb,
+        })
+    }
+
     pub fn encode_tiles(
         &mut self,
         rgba: &[u8],
@@ -5040,6 +5140,15 @@ fn send_rgba_via_tiles_or_jpeg(
     } else {
         frame_ack.governed_quality(base_quality)
     };
+    let caret_hint = if !matches!(stage, CaptureStage::Scrolling)
+        && recent_typing_within(Duration::from_millis(250))
+    {
+        let seq = CARET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let is_bs = TYPING_LAST_KEY_IS_BACKSPACE.load(Ordering::Relaxed);
+        tiles.detect_caret_hint(rgba, is_bs, seq)
+    } else {
+        None
+    };
     let (ops, atlas_tiles, atlas_jpeg, _miss_count, _total_tiles) =
         tiles.encode_tiles(rgba, quality);
     if ops.is_empty() && atlas_tiles.is_empty() {
@@ -5142,6 +5251,9 @@ fn send_rgba_via_tiles_or_jpeg(
     let sent_ok = outbox.send_bulk(msg);
 
     if sent_ok {
+        if let Some(hint) = caret_hint {
+            let _ = outbox.send(hint);
+        }
         *next_frame_id += 1;
         frame_ack.record_outbound(wire_bytes);
         if let Ok(mut st) = PANE_STATS.lock() {
@@ -8129,15 +8241,11 @@ mod tests {
 
         let ack = new_frame_ack();
         ack.record_outbound(27_000);
-        assert_eq!(ack.passive_governor_delay_ms(), 1_500, "27 KB in 1 s -> 1.5 s");
+        assert_eq!(ack.passive_governor_delay_ms(), 400, "27 KB in 1 s -> clamped to 400 ms");
 
         let ack = new_frame_ack();
         ack.record_outbound(150_000);
-        assert_eq!(
-            ack.passive_governor_delay_ms(),
-            2_000,
-            "the old 150 KB/s burst stretches to the 2 s ceiling, not 300 ms"
-        );
+        assert_eq!(ack.passive_governor_delay_ms(), 400, "150 KB/s burst clamps to 400 ms");
 
         let ack = new_frame_ack();
         ack.record_outbound(9_000);
@@ -8636,5 +8744,60 @@ mod tests {
             "in-place text change must not emit CopyRect"
         );
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn detect_caret_hint_tracks_glyph_bbox_and_skips_scrolls() {
+        let w: u16 = 128;
+        let h: u16 = 64;
+        let stride = w as usize * 4;
+        let mut frame1 = vec![20u8; stride * h as usize];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+
+        // Draw a 9x16 glyph at (40, 24) with fg [240, 240, 245] on bg [20, 20, 20]
+        let mut frame2 = frame1.clone();
+        for y in 24..40 {
+            for x in 40..49 {
+                let o = y * stride + x * 4;
+                frame2[o] = 240;
+                frame2[o + 1] = 240;
+                frame2[o + 2] = 245;
+            }
+        }
+        let hint = enc.detect_caret_hint(&frame2, false, 7);
+        assert_eq!(
+            hint,
+            Some(HostMsg::CaretHint {
+                seq: 7,
+                x: 49,
+                y: 24,
+                cell_w: 9,
+                line_h: 16,
+                fg_rgb: [240, 240, 245],
+                bg_rgb: [240, 240, 245],
+            })
+        );
+
+        // Full-screen change (>44px tall) must NOT emit CaretHint.
+        let mut frame3 = frame1.clone();
+        for y in 0..64 {
+            for x in 0..128 {
+                let o = y * stride + x * 4;
+                frame3[o] = 100;
+            }
+        }
+        assert!(enc.detect_caret_hint(&frame3, false, 8).is_none());
+    }
+
+    #[test]
+    fn passive_governor_caps_at_22kbps_and_400ms_max() {
+        let ack = new_frame_ack();
+        ack.record_outbound(44_000);
+        let d = ack.passive_governor_delay_ms();
+        assert!((140..=400).contains(&d), "delay={d} must be in 140..=400ms");
     }
 }
