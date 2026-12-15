@@ -4626,8 +4626,19 @@ impl TileGridEncoder {
         let bw = max_x - min_x + 1;
         let bh = max_y - min_y + 1;
         let line_h = bh.clamp(12, 36) as u16;
-        let cell_w = bw.clamp(6, 18) as u16;
-        let caret_x = if is_backspace { min_x } else { (max_x + 1).min(w.saturating_sub(1)) } as u16;
+        let est_cell_w = ((line_h as f32) * 0.52).round().clamp(6.0, 14.0) as u16;
+        let cell_w = if bw <= (est_cell_w as usize + 2) {
+            (bw as u16).max(6)
+        } else {
+            est_cell_w
+        };
+        let caret_x = if is_backspace {
+            min_x
+        } else if bw > (est_cell_w as usize + 3) && bw <= (est_cell_w as usize * 2 + 4) {
+            (min_x + cell_w as usize).min(w.saturating_sub(1))
+        } else {
+            (max_x + 1).min(w.saturating_sub(1))
+        } as u16;
         let caret_y = min_y as u16;
         self.last_caret_pos = Some((caret_x, caret_y));
         Some(HostMsg::CaretHint {
@@ -9153,5 +9164,42 @@ mod tests {
             "expected CachedRefBatch with 2 hits, got {ops:?}"
         );
         set_effective_caps(pane_proto::msg::CAP_LEGACY);
+    }
+
+    #[test]
+    fn caret_hint_excludes_trailing_block_cursor_from_cell_w() {
+        let w: u16 = 128;
+        let h: u16 = 128;
+        let stride = w as usize * 4;
+        let mut frame1 = vec![20u8; stride * h as usize];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+
+        // 18px-tall glyph + trailing block cursor = 16px wide (40..56)
+        let mut frame2 = frame1.clone();
+        for y in 40..58 {
+            for x in 40..56 {
+                let o = y * stride + x * 4;
+                frame2[o] = 240;
+                frame2[o + 1] = 240;
+                frame2[o + 2] = 245;
+            }
+        }
+        let hint = enc.detect_caret_hint(&frame2, false, 11);
+        assert_eq!(
+            hint,
+            Some(HostMsg::CaretHint {
+                seq: 11,
+                x: 49,
+                y: 40,
+                cell_w: 9,
+                line_h: 18,
+                fg_rgb: [240, 240, 245],
+                bg_rgb: [240, 240, 245],
+            })
+        );
     }
 }

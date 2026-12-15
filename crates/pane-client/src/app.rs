@@ -3857,32 +3857,42 @@ impl PaneApp {
             {
                 let scale_x = image_rect.width() / sw as f32;
                 let scale_y = image_rect.height() / sh as f32;
-                let font_sz = (anchor.line_h as f32 * scale_y * 0.85).clamp(10.0, 32.0);
-                let painter = ui.painter();
-                let mut cur_x = anchor.confirmed_x as f32;
+                let font_sz = (anchor.line_h as f32 * scale_y * 0.78).clamp(9.0, 32.0);
+                let font_id = egui::FontId::monospace(font_sz);
+                let scaled_cell_w = (anchor.cell_w as f32 * scale_x).max(4.0);
+                let advances: Vec<f32> = anchor
+                    .pending_chars
+                    .iter()
+                    .map(|pc| {
+                        let gw = ui.fonts_mut(|f| f.glyph_width(&font_id, pc.ch));
+                        gw.clamp(scaled_cell_w * 0.65, scaled_cell_w * 1.15)
+                    })
+                    .collect();
+                let total_w: f32 = advances.iter().sum();
+                let start_px = image_rect.min.x + anchor.confirmed_x as f32 * scale_x;
                 let py = image_rect.min.y + anchor.confirmed_y as f32 * scale_y;
-                for pc in &anchor.pending_chars {
-                    let px = image_rect.min.x + cur_x * scale_x;
-                    let w_px = (pc.width as f32 * scale_x).max(1.0);
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(px, py),
-                        egui::vec2(w_px + 1.0, anchor.line_h as f32 * scale_y),
-                    );
-                    painter.rect_filled(
-                        rect,
-                        0.0,
-                        Color32::from_rgb(anchor.bg_rgb[0], anchor.bg_rgb[1], anchor.bg_rgb[2]),
-                    );
+                let painter = ui.painter();
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(start_px, py),
+                    egui::vec2(total_w + 1.0, anchor.line_h as f32 * scale_y),
+                );
+                painter.rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgb(anchor.bg_rgb[0], anchor.bg_rgb[1], anchor.bg_rgb[2]),
+                );
+                let mut draw_x = start_px;
+                for (pc, adv) in anchor.pending_chars.iter().zip(advances.iter()) {
                     let mut s = [0u8; 4];
                     let ch_str = pc.ch.encode_utf8(&mut s);
                     painter.text(
-                        egui::pos2(px, py),
+                        egui::pos2(draw_x, py),
                         egui::Align2::LEFT_TOP,
                         ch_str,
-                        egui::FontId::monospace(font_sz),
+                        font_id.clone(),
                         Color32::from_rgb(anchor.fg_rgb[0], anchor.fg_rgb[1], anchor.fg_rgb[2]),
                     );
-                    cur_x += pc.width as f32;
+                    draw_x += *adv;
                 }
             }
         }
