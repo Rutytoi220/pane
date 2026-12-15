@@ -369,15 +369,84 @@ enum ConnectAction {
 static LOOP_CLOCK_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 #[derive(Debug, Clone)]
+struct PredictedChar {
+    ch: char,
+    width: u16,
+    created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 struct CaretAnchor {
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    line_h: f32,
+    confirmed_x: u16,
+    confirmed_y: u16,
+    cell_w: u16,
+    line_h: u16,
     fg_rgb: [u8; 3],
     bg_rgb: [u8; 3],
     line_start_x: f32,
     updated_at: Instant,
+    pending_chars: VecDeque<PredictedChar>,
+}
+
+impl CaretAnchor {
+    fn on_caret_hint(
+        &mut self,
+        x: u16,
+        y: u16,
+        cell_w: u16,
+        line_h: u16,
+        fg_rgb: [u8; 3],
+        bg_rgb: [u8; 3],
+    ) {
+        let same_line = (y as i32 - self.confirmed_y as i32).abs() <= (line_h.max(1) as i32 / 2);
+        if same_line {
+            let mut advance = x.saturating_sub(self.confirmed_x);
+            while let Some(front) = self.pending_chars.front() {
+                if advance >= front.width.max(1) / 2 {
+                    advance = advance.saturating_sub(front.width);
+                    self.pending_chars.pop_front();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            self.pending_chars.clear();
+            self.line_start_x = x as f32;
+        }
+        self.confirmed_x = x;
+        self.confirmed_y = y;
+        self.cell_w = cell_w;
+        self.line_h = line_h;
+        self.fg_rgb = fg_rgb;
+        self.bg_rgb = bg_rgb;
+        self.updated_at = Instant::now();
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let now = Instant::now();
+        for ch in text.chars() {
+            if self.pending_chars.len() >= 32 {
+                self.pending_chars.pop_front();
+            }
+            self.pending_chars.push_back(PredictedChar {
+                ch,
+                width: self.cell_w.max(6),
+                created_at: now,
+            });
+        }
+    }
+
+    fn prune_expired(&mut self, ttl: Duration) {
+        let now = Instant::now();
+        while let Some(front) = self.pending_chars.front() {
+            if now.duration_since(front.created_at) > ttl {
+                self.confirmed_x = self.confirmed_x.saturating_add(front.width);
+                self.pending_chars.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -661,7 +730,7 @@ impl PaneApp {
             reported_focus: None,
             frame_ring: vec![Vec::new(); 32],
             frame_ring_next: 0,
-            global_tiles: vec![None; 2048],
+            global_tiles: vec![None; 16_384],
             global_next: 0,
             last_pointer_uv: None,
             pending_pointer: None,
@@ -724,7 +793,7 @@ impl PaneApp {
         self.tile_cache_dirty = false;
         self.frame_ring = vec![Vec::new(); 32];
         self.frame_ring_next = 0;
-        self.global_tiles = vec![None; 2048];
+        self.global_tiles = vec![None; 16_384];
         self.global_next = 0;
         self.pointer_monitors.clear();
         self.active_pointer_monitor = None;
@@ -1237,23 +1306,28 @@ impl PaneApp {
     fn handle_host_msg(&mut self, ctx: &egui::Context, msg: HostMsg, out: &mut Vec<ClientMsg>) {
         match msg {
             HostMsg::CaretHint { seq: _, x, y, cell_w, line_h, fg_rgb, bg_rgb } => {
-                self.caret_anchor = Some(CaretAnchor {
-                    x: x as f32,
-                    y: y as f32,
-                    cell_w: cell_w as f32,
-                    line_h: line_h as f32,
-                    fg_rgb,
-                    bg_rgb,
-                    line_start_x: x as f32,
-                    updated_at: Instant::now(),
-                });
+                if let Some(anchor) = self.caret_anchor.as_mut() {
+                    anchor.on_caret_hint(x, y, cell_w, line_h, fg_rgb, bg_rgb);
+                } else {
+                    self.caret_anchor = Some(CaretAnchor {
+                        confirmed_x: x,
+                        confirmed_y: y,
+                        cell_w,
+                        line_h,
+                        fg_rgb,
+                        bg_rgb,
+                        line_start_x: x as f32,
+                        updated_at: Instant::now(),
+                        pending_chars: VecDeque::new(),
+                    });
+                }
             }
             HostMsg::RepeatFrame { slot } => {
                 if let Some(ci) = self.restore_frame_ring(slot as usize) {
                     for ring in &mut self.tile_cache {
                         ring.clear();
                     }
-                    self.global_tiles = vec![None; 2048];
+                    self.global_tiles = vec![None; 16_384];
                     self.global_next = 0;
                     let (sw, sh) = ci.size.into();
                     let tex = self.desktop_tex.get_or_insert_with(|| {
@@ -1555,7 +1629,7 @@ impl PaneApp {
                     self.remote_cursor_shape = RemoteCursorShape::Default;
                     self.frame_ring = vec![Vec::new(); 32];
                     self.frame_ring_next = 0;
-                    self.global_tiles = vec![None; 2048];
+                    self.global_tiles = vec![None; 16_384];
                     self.global_next = 0;
                     self.speculative_echo.clear();
                     self.speculative_until = None;
@@ -1837,6 +1911,13 @@ impl PaneApp {
                                     let ci = entry.1.clone();
                                     hist.push_back(entry);
                                     Some(ci)
+                                }).or_else(|| {
+                                    self.global_tiles.iter().find_map(|entry| {
+                                        entry.as_ref().and_then(|(h, c)| {
+                                            (*h == hash && c.width() == tw && c.height() == th)
+                                                .then(|| c.clone())
+                                        })
+                                    })
                                 });
                                 if let Some(ci) = hit {
                                     if let Some(shadow) = self.desktop_shadow.as_mut() {
@@ -3767,35 +3848,43 @@ impl PaneApp {
             self.speculative_echo.clear();
             self.speculative_until = None;
         }
-        if let (Some(anchor), false) = (&self.caret_anchor, self.speculative_echo.is_empty())
-            && let Some((sw, sh)) = self.stream_size
-            && sw > 0
-            && sh > 0
-        {
-            let scale_x = image_rect.width() / sw as f32;
-            let scale_y = image_rect.height() / sh as f32;
-            let px = image_rect.min.x + anchor.x * scale_x;
-            let py = image_rect.min.y + anchor.y * scale_y;
-            let font_sz = (anchor.line_h * scale_y * 0.85).clamp(10.0, 32.0);
-            let w_px = (self.speculative_echo.chars().count() as f32 * anchor.cell_w * scale_x)
-                .max(anchor.cell_w * scale_x);
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(px, py),
-                egui::vec2(w_px + 2.0, anchor.line_h * scale_y),
-            );
-            let painter = ui.painter();
-            painter.rect_filled(
-                rect,
-                0.0,
-                Color32::from_rgb(anchor.bg_rgb[0], anchor.bg_rgb[1], anchor.bg_rgb[2]),
-            );
-            painter.text(
-                egui::pos2(px, py),
-                egui::Align2::LEFT_TOP,
-                &self.speculative_echo,
-                egui::FontId::monospace(font_sz),
-                Color32::from_rgb(anchor.fg_rgb[0], anchor.fg_rgb[1], anchor.fg_rgb[2]),
-            );
+        if let Some(anchor) = self.caret_anchor.as_mut() {
+            anchor.prune_expired(Duration::from_millis(450));
+            if !anchor.pending_chars.is_empty()
+                && let Some((sw, sh)) = self.stream_size
+                && sw > 0
+                && sh > 0
+            {
+                let scale_x = image_rect.width() / sw as f32;
+                let scale_y = image_rect.height() / sh as f32;
+                let font_sz = (anchor.line_h as f32 * scale_y * 0.85).clamp(10.0, 32.0);
+                let painter = ui.painter();
+                let mut cur_x = anchor.confirmed_x as f32;
+                let py = image_rect.min.y + anchor.confirmed_y as f32 * scale_y;
+                for pc in &anchor.pending_chars {
+                    let px = image_rect.min.x + cur_x * scale_x;
+                    let w_px = (pc.width as f32 * scale_x).max(1.0);
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(px, py),
+                        egui::vec2(w_px + 1.0, anchor.line_h as f32 * scale_y),
+                    );
+                    painter.rect_filled(
+                        rect,
+                        0.0,
+                        Color32::from_rgb(anchor.bg_rgb[0], anchor.bg_rgb[1], anchor.bg_rgb[2]),
+                    );
+                    let mut s = [0u8; 4];
+                    let ch_str = pc.ch.encode_utf8(&mut s);
+                    painter.text(
+                        egui::pos2(px, py),
+                        egui::Align2::LEFT_TOP,
+                        ch_str,
+                        egui::FontId::monospace(font_sz),
+                        Color32::from_rgb(anchor.fg_rgb[0], anchor.fg_rgb[1], anchor.fg_rgb[2]),
+                    );
+                    cur_x += pc.width as f32;
+                }
+            }
         }
         self.desktop_image_rect = Some(image_rect);
     }
@@ -4102,9 +4191,13 @@ impl PaneApp {
             self.speculative_echo.clear();
             self.speculative_until = None;
             self.speculative_caret = None;
+            if let Some(anchor) = self.caret_anchor.as_mut() {
+                anchor.pending_chars.clear();
+            }
         } else if !typed.is_empty() {
-            push_speculative_echo(&mut self.speculative_echo, &typed);
-            self.speculative_until = Some(Instant::now() + Duration::from_millis(220));
+            if let Some(anchor) = self.caret_anchor.as_mut() {
+                anchor.push_text(&typed);
+            }
         }
     }
 
