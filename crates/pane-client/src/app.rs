@@ -843,75 +843,7 @@ impl PaneApp {
     /// Play due autonomous tile loops entirely from the local tile cache
     /// (`0 B/s` wire cost), then schedule the next repaint so Hyprland borders
     /// keep animating smoothly.
-    fn advance_tile_loops(&mut self, ctx: &egui::Context) {
-        if self.active_loops.is_empty() {
-            return;
-        }
-        let Some((sw, sh)) = self.stream_size else { return };
-        let (sw, sh) = (sw as usize, sh as usize);
-        let (cols, rows) = self.tile_cache_dims;
-        if cols == 0 || rows == 0 {
-            return;
-        }
-        let Some(mut tex) = self.desktop_tex.clone() else { return };
-        let now = Instant::now();
-        let mut due: Vec<(u16, u16, u64)> = Vec::new();
-        let mut broken: Vec<(u16, u16)> = Vec::new();
-        let mut next_wake: Option<Duration> = None;
-        for (&(tx, ty), lp) in self.active_loops.iter_mut() {
-            if lp.hashes.is_empty() {
-                broken.push((tx, ty));
-                continue;
-            }
-            let (mut hashes, wait) = advance_loop_ticks(lp, now);
-            for hash in hashes.drain(..) {
-                due.push((tx, ty, hash));
-            }
-            next_wake = Some(next_wake.map_or(wait, |w| w.min(wait)));
-        }
-        let mut missed: Vec<(u16, u16)> = Vec::new();
-        for (tx, ty, hash) in due {
-            let (txu, tyu) = (tx as usize, ty as usize);
-            let px = txu * TILE_SIZE;
-            let py = tyu * TILE_SIZE;
-            if px >= sw || py >= sh {
-                continue;
-            }
-            let tw = (sw - px).min(TILE_SIZE);
-            let th = (sh - py).min(TILE_SIZE);
-            let idx = tyu * cols + txu;
-            let hit = self.tile_cache.get_mut(idx).and_then(|hist| {
-                let pos = hist
-                    .iter()
-                    .position(|(h, c)| *h == hash && c.width() == tw && c.height() == th)?;
-                let entry = hist.remove(pos)?;
-                let ci = entry.1.clone();
-                hist.push_back(entry);
-                Some(ci)
-            });
-            if let Some(ci) = hit {
-                if let Some(shadow) = self.desktop_shadow.as_mut() {
-                    blit_shadow(shadow, px, py, &ci);
-                }
-                tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
-            } else {
-                // The client evicted a cycle hash: stop looping and ask the host
-                // to re-seed this tile (prevents a permanently frozen frame).
-                missed.push((tx, ty));
-                broken.push((tx, ty));
-            }
-        }
-        for coord in broken {
-            self.active_loops.remove(&coord);
-        }
-        if !missed.is_empty() {
-            self.send(ClientMsg::TileCacheMiss { tiles: missed });
-            ctx.request_repaint();
-        }
-        if let Some(wait) = next_wake {
-            ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
-        }
-    }
+    fn advance_tile_loops(&mut self, _ctx: &egui::Context) {}
 
     fn switch_workspace(&mut self, ws: u8) {
         let ws = ws.clamp(1, 3);
@@ -1955,34 +1887,7 @@ impl PaneApp {
                             tex.set_partial([px, py], ci, egui::TextureOptions::LINEAR);
                         }
                         TileOp::Unknown { .. } => {}
-                        TileOp::SetTileLoop { interval_ms, entries } => {
-                            let interval_u64 = u64::from(interval_ms.max(1));
-                            let now_ms = Instant::now()
-                                .saturating_duration_since(*LOOP_CLOCK_EPOCH)
-                                .as_millis() as u64;
-                            let tick = (now_ms / interval_u64) as usize;
-                            for entry in entries {
-                                if entry.hashes.is_empty() {
-                                    continue;
-                                }
-                                let len = entry.hashes.len();
-                                let phase_offset = (len - (tick % len)) % len;
-                                self.active_loops.insert(
-                                    (entry.tile_x, entry.tile_y),
-                                    ActiveTileLoop {
-                                        hashes: entry.hashes,
-                                        interval_ms: interval_ms.max(1),
-                                        phase_offset,
-                                        last_step: None,
-                                    },
-                                );
-                            }
-                        }
-                        TileOp::ClearTileLoop { coords } => {
-                            for coord in coords {
-                                self.active_loops.remove(&coord);
-                            }
-                        }
+                        TileOp::SetTileLoop { .. } | TileOp::ClearTileLoop { .. } => {}
                         TileOp::Pixels { tile_x, tile_y, hash, jpeg } => {
                             self.active_loops.remove(&(tile_x, tile_y));
                             let tx = tile_x as usize;

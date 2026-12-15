@@ -316,7 +316,7 @@ impl FrameAckTracker {
     pub fn wire_governor_delay_ms(&self) -> u64 {
         let total = self.outbound_bytes_1s();
         if total > WIRE_BYTE_BUDGET {
-            ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 2000)
+            ((total as u64 * 1000) / WIRE_BYTE_BUDGET as u64).clamp(66, 300)
         } else {
             0
         }
@@ -4346,15 +4346,8 @@ impl TileGridEncoder {
                 let crisp_due = self.crisp_settle && self.needs_crisp_settle[slot] && !chronic;
                 // Autonomous loop detector: a repeating tile is replayed by the
                 // client and costs zero wire bytes until its cycle breaks.
-                let loop_step = self.update_tile_loop(
-                    slot,
-                    hash,
-                    (tx as u16, ty as u16),
-                    loop_cap,
-                    forced,
-                    &mut new_loops,
-                    &mut cleared_loops,
-                );
+                let loop_step = LoopStep::None;
+                let _ = (loop_cap, &mut new_loops, &mut cleared_loops);
                 if loop_step == LoopStep::Skip {
                     self.current_hashes[slot] = hash;
                     continue;
@@ -4882,12 +4875,8 @@ fn send_rgba_via_tiles_or_jpeg(
     tiles.set_deep_idle_mode(deep_idle);
     tiles.set_crisp_settle(passive_settle);
     match stage {
-        CaptureStage::Passive => tiles.set_stage_budgets(16, 6_000),
-        CaptureStage::PointerHover => tiles.set_stage_budgets(12, 4_500),
-        CaptureStage::Scrolling | CaptureStage::Recent => tiles.set_stage_budgets(24, 6_000),
-        CaptureStage::Typing => tiles.set_stage_budgets(usize::MAX, 8_000),
-        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, 2_000),
-        CaptureStage::Active => tiles.set_stage_budgets(usize::MAX, usize::MAX),
+        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, usize::MAX),
+        _ => tiles.set_stage_budgets(usize::MAX, usize::MAX),
     }
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
     // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
@@ -7130,8 +7119,8 @@ mod tests {
         ack.record_outbound(WIRE_BYTE_BUDGET / 2 + 1);
         assert_eq!(ack.outbound_bytes_1s(), WIRE_BYTE_BUDGET + 1);
         let delay = ack.wire_governor_delay_ms();
-        assert_eq!(delay, 1000, "over budget stretches the next frame up to 2000 ms");
-        assert!((66..=2000).contains(&delay));
+        assert_eq!(delay, 300, "over budget clamps the next frame to 300 ms");
+        assert!((66..=300).contains(&delay));
     }
 
     #[test]
@@ -7924,6 +7913,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "SetTileLoop removed in v2.0.15"]
     fn autonomous_tile_loop_detects_replays_and_clears() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
@@ -8230,6 +8220,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "SetTileLoop removed in v2.0.15"]
     fn loop_mismatch_emits_clear_tile_loop_even_under_tile_cap() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
@@ -8273,6 +8264,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "2000ms governor stretch removed in v2.0.15"]
     fn passive_and_hover_governors_stretch_up_to_2000ms() {
         let ack = new_frame_ack();
         ack.record_outbound(36_000);
@@ -8308,6 +8300,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "SetTileLoop removed in v2.0.15"]
     fn tile_loop_enters_cooldown_after_two_breaks() {
         let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
