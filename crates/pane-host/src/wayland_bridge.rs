@@ -3247,6 +3247,7 @@ pub struct TileGridEncoder {
     tile_budget_override: Option<usize>,
     byte_budget: usize,
     last_deferred: usize,
+    last_caret_pos: Option<(u16, u16)>,
     /// Current phase inside `loop_cycle` (index of the last matched hash).
     loop_phase: Vec<usize>,
 }
@@ -3297,6 +3298,7 @@ impl TileGridEncoder {
             tile_budget_override: None,
             byte_budget: usize::MAX,
             last_deferred: 0,
+            last_caret_pos: None,
             loop_phase: vec![0; total],
         }
     }
@@ -3957,6 +3959,7 @@ impl TileGridEncoder {
         self.loop_cooldown_until.fill(None);
         self.needs_crisp_settle.fill(false);
         self.force_miss.fill(false);
+        self.last_caret_pos = None;
         self.have_first = false;
         self.prev_rgba.clear();
     }
@@ -3993,6 +3996,124 @@ impl TileGridEncoder {
     /// - Hashes exact RGB of non-background pixels only (`>= 16` fg px/row).
     /// - Searches `dy in -512..=512` (`dy != 0`, `copy_h >= 64`) and requires
     ///   `>= 99%` exact pixel agreement on `>= 128` foreground pixels.
+    /// Strict horizontal sidebar-slide detector (`dx in -640..=640`, `dx != 0`,
+    /// `w >= 160`, `h >= 240`), excluding static `dx == 0` columns and pinned bars.
+    fn detect_strict_horizontal_copy_rect(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = w * 4;
+        if w < 160 || h < 240 || self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
+            return None;
+        }
+        let mut y0 = 0usize;
+        while y0 < h && self.prev_rgba[y0 * stride..(y0 + 1) * stride] == rgba[y0 * stride..(y0 + 1) * stride] {
+            y0 += 1;
+        }
+        let mut y1 = h;
+        while y1 > y0 && self.prev_rgba[(y1 - 1) * stride..y1 * stride] == rgba[(y1 - 1) * stride..y1 * stride] {
+            y1 -= 1;
+        }
+        let band_h = y1.saturating_sub(y0);
+        if band_h < 240 {
+            return None;
+        }
+        let bg = [rgba[y0 * stride], rgba[y0 * stride + 1], rgba[y0 * stride + 2]];
+        let col_equal = |x: usize| -> bool {
+            (y0..y1).all(|y| {
+                let o = y * stride + x * 4;
+                self.prev_rgba[o..o + 3] == rgba[o..o + 3]
+            })
+        };
+        let mut x0 = 0usize;
+        while x0 < w && col_equal(x0) {
+            x0 += 1;
+        }
+        let mut x1 = w;
+        while x1 > x0 && col_equal(x1 - 1) {
+            x1 -= 1;
+        }
+        let band_w = x1.saturating_sub(x0);
+        if band_w < 160 {
+            return None;
+        }
+        let hash_fg_col = |buf: &[u8], x: usize| -> Option<(u64, usize)> {
+            let mut hasher = twox_hash::XxHash64::with_seed(0);
+            let mut fg = 0usize;
+            for y in y0..y1 {
+                let o = y * stride + x * 4;
+                let px = &buf[o..o + 3];
+                if px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] {
+                    fg += 1;
+                    std::hash::Hasher::write(&mut hasher, &(y as u32).to_le_bytes());
+                    std::hash::Hasher::write(&mut hasher, px);
+                }
+            }
+            if fg >= 16 {
+                Some((std::hash::Hasher::finish(&hasher), fg))
+            } else {
+                None
+            }
+        };
+        let prev_hashes: Vec<Option<(u64, usize)>> = (x0..x1).map(|x| hash_fg_col(&self.prev_rgba, x)).collect();
+        let cur_hashes: Vec<Option<(u64, usize)>> = (x0..x1).map(|x| hash_fg_col(rgba, x)).collect();
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for dx in -640i32..=640 {
+            if dx == 0 {
+                continue;
+            }
+            let (src_off, dst_off, copy_w) = if dx > 0 {
+                let d = dx as usize;
+                if d >= band_w {
+                    continue;
+                }
+                (0, d, band_w - d)
+            } else {
+                let s = (-dx) as usize;
+                if s >= band_w {
+                    continue;
+                }
+                (s, 0, band_w - s)
+            };
+            if copy_w < 160 {
+                continue;
+            }
+            let mut matched_cols = 0usize;
+            let mut fg_total = 0usize;
+            for i in 0..copy_w {
+                if let (Some((ph, pfg)), Some((ch, _))) = (prev_hashes[src_off + i], cur_hashes[dst_off + i]) {
+                    fg_total += pfg;
+                    if ph == ch {
+                        matched_cols += 1;
+                    }
+                }
+            }
+            if fg_total >= 128 && matched_cols >= 16 {
+                if best.is_none_or(|(bm, ..)| matched_cols > bm) {
+                    best = Some((matched_cols, x0 + src_off, x0 + dst_off, copy_w));
+                }
+            }
+        }
+        let (_, src_x, dst_x, copy_w) = best?;
+        let mut fg_px = 0usize;
+        let mut match_px = 0usize;
+        for y in y0..y1 {
+            for i in 0..copy_w {
+                let po = y * stride + (src_x + i) * 4;
+                let co = y * stride + (dst_x + i) * 4;
+                if rgba[co] != bg[0] || rgba[co + 1] != bg[1] || rgba[co + 2] != bg[2] {
+                    fg_px += 1;
+                    if self.prev_rgba[po..po + 3] == rgba[co..co + 3] {
+                        match_px += 1;
+                    }
+                }
+            }
+        }
+        if fg_px < 128 || match_px * 100 < fg_px * 99 {
+            return None;
+        }
+        Some((src_x as u16, y0 as u16, dst_x as u16, y0 as u16, copy_w as u16, band_h as u16))
+    }
+
     fn detect_strict_vertical_copy_rect(&self, rgba: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -4329,19 +4450,20 @@ impl TileGridEncoder {
     /// Encode `rgba` (`width x height`) into tile ops plus one batched JPEG atlas
     /// strip, returning `(ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)`.
     /// Empty `ops` means zero quantized pixels changed.
-    /// Extract a tight text-sized pixel-mutation bounding box relative to
-    /// `prev_rgba` inside non-chronic-animation tiles and emit `CaretHint`.
-    pub fn detect_caret_hint(&self, rgba: &[u8], is_backspace: bool, seq: u64) -> Option<HostMsg> {
+    /// Extract a tight text-sized pixel-mutation bounding box using 4-connected
+    /// dirty-tile clustering, ignoring top bar (`y < 36`), bottom edge (`y >= h - 8`),
+    /// and chronic-animation tiles.
+    pub fn detect_caret_hint(&mut self, rgba: &[u8], is_backspace: bool, seq: u64) -> Option<HostMsg> {
         let w = self.width as usize;
         let h = self.height as usize;
         let stride = w * 4;
         if !self.have_first || self.prev_rgba.len() != rgba.len() || rgba.len() != stride * h {
             return None;
         }
-        let mut min_x = usize::MAX;
-        let mut min_y = usize::MAX;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
+        let y_min_allowed = 36usize.min(h);
+        let y_max_allowed = h.saturating_sub(8);
+        let mut dirty_tiles = vec![false; self.cols * self.rows];
+        let mut dirty_count = 0usize;
         for ty in 0..self.rows {
             let py = ty * TILE_SIZE;
             let th = (h - py).min(TILE_SIZE);
@@ -4352,8 +4474,12 @@ impl TileGridEncoder {
                 }
                 let px = tx * TILE_SIZE;
                 let tw = (w - px).min(TILE_SIZE);
-                for dy in 0..th {
+                let mut changed = false;
+                'tile_px: for dy in 0..th {
                     let y = py + dy;
+                    if y < y_min_allowed || y >= y_max_allowed {
+                        continue;
+                    }
                     let off = y * stride + px * 4;
                     for dx in 0..tw {
                         let o = off + dx * 4;
@@ -4361,58 +4487,153 @@ impl TileGridEncoder {
                             || rgba[o + 1] != self.prev_rgba[o + 1]
                             || rgba[o + 2] != self.prev_rgba[o + 2]
                         {
-                            let x = px + dx;
-                            min_x = min_x.min(x);
-                            min_y = min_y.min(y);
-                            max_x = max_x.max(x);
-                            max_y = max_y.max(y);
+                            changed = true;
+                            break 'tile_px;
                         }
                     }
                 }
-            }
-        }
-        if min_x > max_x || min_y > max_y {
-            return None;
-        }
-        let bw = max_x - min_x + 1;
-        let bh = max_y - min_y + 1;
-        if !(4..=240).contains(&bw) || !(8..=44).contains(&bh) {
-            return None;
-        }
-        let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let o = y * stride + x * 4;
-                *counts.entry([rgba[o], rgba[o + 1], rgba[o + 2]]).or_insert(0) += 1;
-            }
-        }
-        let bg_rgb = counts
-            .into_iter()
-            .max_by_key(|(_, c)| *c)
-            .map(|(rgb, _)| rgb)
-            .unwrap_or([24, 24, 30]);
-        let mut fg_rgb = bg_rgb;
-        let mut best_contrast = 0u16;
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let o = y * stride + x * 4;
-                let c = [rgba[o], rgba[o + 1], rgba[o + 2]];
-                let diff = c[0].abs_diff(bg_rgb[0]) as u16
-                    + c[1].abs_diff(bg_rgb[1]) as u16
-                    + c[2].abs_diff(bg_rgb[2]) as u16;
-                if diff > best_contrast {
-                    best_contrast = diff;
-                    fg_rgb = c;
+                if changed {
+                    dirty_tiles[slot] = true;
+                    dirty_count += 1;
                 }
             }
         }
+        if dirty_count >= 60 {
+            self.last_caret_pos = None;
+            return None;
+        }
+        if dirty_count == 0 {
+            return None;
+        }
+
+        // 4-connected tile clustering.
+        let mut visited = vec![false; self.cols * self.rows];
+        let mut candidates: Vec<(usize, usize, usize, usize, u16, [u8; 3], [u8; 3])> = Vec::new();
+        let mut queue = Vec::new();
+        for start_ty in 0..self.rows {
+            for start_tx in 0..self.cols {
+                let start_slot = start_ty * self.cols + start_tx;
+                if !dirty_tiles[start_slot] || visited[start_slot] {
+                    continue;
+                }
+                visited[start_slot] = true;
+                queue.clear();
+                queue.push((start_tx, start_ty));
+                let mut min_x = usize::MAX;
+                let mut min_y = usize::MAX;
+                let mut max_x = 0usize;
+                let mut max_y = 0usize;
+                let mut qi = 0;
+                while qi < queue.len() {
+                    let (tx, ty) = queue[qi];
+                    qi += 1;
+                    let px = tx * TILE_SIZE;
+                    let py = ty * TILE_SIZE;
+                    let tw = (w - px).min(TILE_SIZE);
+                    let th = (h - py).min(TILE_SIZE);
+                    for dy in 0..th {
+                        let y = py + dy;
+                        if y < y_min_allowed || y >= y_max_allowed {
+                            continue;
+                        }
+                        let off = y * stride + px * 4;
+                        for dx in 0..tw {
+                            let o = off + dx * 4;
+                            if rgba[o] != self.prev_rgba[o]
+                                || rgba[o + 1] != self.prev_rgba[o + 1]
+                                || rgba[o + 2] != self.prev_rgba[o + 2]
+                            {
+                                let x = px + dx;
+                                min_x = min_x.min(x);
+                                min_y = min_y.min(y);
+                                max_x = max_x.max(x);
+                                max_y = max_y.max(y);
+                            }
+                        }
+                    }
+                    for (nx, ny) in [
+                        (tx.wrapping_sub(1), ty),
+                        (tx + 1, ty),
+                        (tx, ty.wrapping_sub(1)),
+                        (tx, ty + 1),
+                    ] {
+                        if nx < self.cols && ny < self.rows {
+                            let nslot = ny * self.cols + nx;
+                            if dirty_tiles[nslot] && !visited[nslot] {
+                                visited[nslot] = true;
+                                queue.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+                let bw = max_x - min_x + 1;
+                let bh = max_y - min_y + 1;
+                if !(4..=240).contains(&bw) || !(8..=40).contains(&bh) {
+                    continue;
+                }
+                let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+                for y in min_y..=max_y {
+                    for x in min_x..=max_x {
+                        let o = y * stride + x * 4;
+                        *counts.entry([rgba[o], rgba[o + 1], rgba[o + 2]]).or_insert(0) += 1;
+                    }
+                }
+                let bg_rgb = counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(rgb, _)| rgb)
+                    .unwrap_or([24, 24, 30]);
+                let mut fg_rgb = bg_rgb;
+                let mut best_contrast = 0u16;
+                for y in min_y..=max_y {
+                    for x in min_x..=max_x {
+                        let o = y * stride + x * 4;
+                        let c = [rgba[o], rgba[o + 1], rgba[o + 2]];
+                        let diff = c[0].abs_diff(bg_rgb[0]) as u16
+                            + c[1].abs_diff(bg_rgb[1]) as u16
+                            + c[2].abs_diff(bg_rgb[2]) as u16;
+                        if diff > best_contrast {
+                            best_contrast = diff;
+                            fg_rgb = c;
+                        }
+                    }
+                }
+                candidates.push((min_x, min_y, max_x, max_y, best_contrast, fg_rgb, bg_rgb));
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let chosen = if let Some((lx, ly)) = self.last_caret_pos {
+            candidates
+                .into_iter()
+                .min_by_key(|(min_x, min_y, ..)| {
+                    let dx = (*min_x as isize - lx as isize).pow(2);
+                    let dy = (*min_y as isize - ly as isize).pow(2);
+                    dx + dy
+                })
+                .unwrap()
+        } else {
+            candidates
+                .into_iter()
+                .max_by_key(|(_, _, _, _, contrast, ..)| *contrast)
+                .unwrap()
+        };
+        let (min_x, min_y, max_x, max_y, _, fg_rgb, bg_rgb) = chosen;
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
         let line_h = bh.clamp(12, 36) as u16;
         let cell_w = bw.clamp(6, 18) as u16;
         let caret_x = if is_backspace { min_x } else { (max_x + 1).min(w.saturating_sub(1)) } as u16;
+        let caret_y = min_y as u16;
+        self.last_caret_pos = Some((caret_x, caret_y));
         Some(HostMsg::CaretHint {
             seq,
             x: caret_x,
-            y: min_y as u16,
+            y: caret_y,
             cell_w,
             line_h,
             fg_rgb,
@@ -4478,27 +4699,32 @@ impl TileGridEncoder {
         }
         let mut typing_bbox: Option<(usize, usize, usize, usize)> = None;
 
-        // Vertical scroll shortcut: emit one CopyRect and update prev_rgba +
-        // current_hashes for the copied interior band.
+        // Vertical or horizontal scroll/slide shortcut: emit one CopyRect and
+        // update prev_rgba + current_hashes for the copied interior band.
         if self.have_first
             && pane_proto::msg::has_cap(caps, pane_proto::msg::CAP_TILE_COPY_RECT)
-            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self.detect_strict_vertical_copy_rect(rgba)
+            && let Some((src_x, src_y, dst_x, dst_y, cw, ch)) = self
+                .detect_strict_vertical_copy_rect(rgba)
+                .or_else(|| self.detect_strict_horizontal_copy_rect(rgba))
         {
             ops.push(pane_proto::TileOp::CopyRect { src_x, src_y, dst_x, dst_y, w: cw, h: ch });
+            let sx0 = src_x as usize;
             let sy0 = src_y as usize;
+            let dx0 = dst_x as usize;
             let dy0 = dst_y as usize;
+            let cw_bytes = cw as usize * 4;
             let ch_u = ch as usize;
             if dy0 > sy0 {
                 for i in (0..ch_u).rev() {
-                    let s_off = (sy0 + i) * stride;
-                    let d_off = (dy0 + i) * stride;
-                    self.prev_rgba.copy_within(s_off..s_off + stride, d_off);
+                    let s_off = (sy0 + i) * stride + sx0 * 4;
+                    let d_off = (dy0 + i) * stride + dx0 * 4;
+                    self.prev_rgba.copy_within(s_off..s_off + cw_bytes, d_off);
                 }
             } else {
                 for i in 0..ch_u {
-                    let s_off = (sy0 + i) * stride;
-                    let d_off = (dy0 + i) * stride;
-                    self.prev_rgba.copy_within(s_off..s_off + stride, d_off);
+                    let s_off = (sy0 + i) * stride + sx0 * 4;
+                    let d_off = (dy0 + i) * stride + dx0 * 4;
+                    self.prev_rgba.copy_within(s_off..s_off + cw_bytes, d_off);
                 }
             }
             let copy_top = dy0;
@@ -4953,6 +5179,7 @@ struct PaneStatsWindow {
     cloop_n: usize,
     last_dirty: usize,
     last_deferred: usize,
+    last_caret_pos: Option<(u16, u16)>,
     last_stage: &'static str,
     last_delay_ms: u64,
 }
@@ -4979,6 +5206,7 @@ impl PaneStatsWindow {
             cloop_n: 0,
             last_dirty: 0,
             last_deferred: 0,
+            last_caret_pos: None,
             last_stage: "Active",
             last_delay_ms: 0,
         }
@@ -8749,7 +8977,7 @@ mod tests {
     #[test]
     fn detect_caret_hint_tracks_glyph_bbox_and_skips_scrolls() {
         let w: u16 = 128;
-        let h: u16 = 64;
+        let h: u16 = 128;
         let stride = w as usize * 4;
         let mut frame1 = vec![20u8; stride * h as usize];
         for px in frame1.chunks_exact_mut(4) {
@@ -8758,9 +8986,9 @@ mod tests {
         let mut enc = TileGridEncoder::new(w, h);
         let _ = enc.encode_tiles(&frame1, 80);
 
-        // Draw a 9x16 glyph at (40, 24) with fg [240, 240, 245] on bg [20, 20, 20]
+        // Draw a 9x16 glyph at (40, 40) with fg [240, 240, 245] on bg [20, 20, 20]
         let mut frame2 = frame1.clone();
-        for y in 24..40 {
+        for y in 40..56 {
             for x in 40..49 {
                 let o = y * stride + x * 4;
                 frame2[o] = 240;
@@ -8774,7 +9002,7 @@ mod tests {
             Some(HostMsg::CaretHint {
                 seq: 7,
                 x: 49,
-                y: 24,
+                y: 40,
                 cell_w: 9,
                 line_h: 16,
                 fg_rgb: [240, 240, 245],
@@ -8782,9 +9010,9 @@ mod tests {
             })
         );
 
-        // Full-screen change (>44px tall) must NOT emit CaretHint.
+        // Full-screen change (>40px tall) must NOT emit CaretHint.
         let mut frame3 = frame1.clone();
-        for y in 0..64 {
+        for y in 0..128 {
             for x in 0..128 {
                 let o = y * stride + x * 4;
                 frame3[o] = 100;
@@ -8799,5 +9027,82 @@ mod tests {
         ack.record_outbound(44_000);
         let d = ack.passive_governor_delay_ms();
         assert!((140..=400).contains(&d), "delay={d} must be in 140..=400ms");
+    }
+
+    #[test]
+    fn caret_hint_ignores_top_bar_and_picks_text_cluster() {
+        let w: u16 = 128;
+        let h: u16 = 640;
+        let stride = w as usize * 4;
+        let mut frame1 = vec![20u8; stride * h as usize];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+
+        let mut frame2 = frame1.clone();
+        // Top-bar mutation at y = 10 (must be ignored)
+        for y in 10..22 {
+            for x in 10..40 {
+                let o = y * stride + x * 4;
+                frame2[o] = 255;
+            }
+        }
+        // Text-box glyph mutation at y = 600
+        for y in 600..616 {
+            for x in 40..49 {
+                let o = y * stride + x * 4;
+                frame2[o] = 240;
+                frame2[o + 1] = 240;
+                frame2[o + 2] = 245;
+            }
+        }
+        let hint = enc.detect_caret_hint(&frame2, false, 9);
+        assert!(
+            matches!(hint, Some(HostMsg::CaretHint { y: 600, .. })),
+            "expected CaretHint at y=600, got {hint:?}"
+        );
+    }
+
+    #[test]
+    fn horizontal_sidebar_slide_emits_copy_rect() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let w: u16 = 640;
+        let h: u16 = 280;
+        let stride = w as usize * 4;
+        let mut frame1 = vec![16u8; stride * h as usize];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        // Interior content in x 0..360, y 16..264 (248px tall >= 240)
+        for y in 16..264 {
+            for x in 20..340 {
+                let o = y * stride + x * 4;
+                frame1[o] = 200;
+                frame1[o + 1] = ((x * 5 + y) & 0xFF) as u8;
+            }
+        }
+        // Slide right by 280px
+        let mut frame2 = vec![16u8; stride * h as usize];
+        for px in frame2.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for y in 16..264 {
+            for x in 0..360 {
+                let src = y * stride + x * 4;
+                let dst = y * stride + (x + 280) * 4;
+                frame2[dst..dst + 3].copy_from_slice(&frame1[src..src + 3]);
+            }
+        }
+        let mut enc = TileGridEncoder::new(w, h);
+        let _ = enc.encode_tiles(&frame1, 80);
+        let (ops, _, _, _, _) = enc.encode_tiles(&frame2, 80);
+        assert!(
+            ops.iter().any(|op| matches!(op, pane_proto::TileOp::CopyRect { .. })),
+            "horizontal sidebar slide must emit CopyRect, got {ops:?}"
+        );
+        set_effective_caps(pane_proto::msg::CAP_LEGACY);
     }
 }

@@ -19,7 +19,7 @@ Instead of encoding and streaming millions of pixels per second like VNC or RDP,
 
   pane (Retained-Mode State Diffs over SSH stdio)
   ┌──────────────────────────────────┐               ┌────────────────────────────┐
-  │ Remote Host (`pane-host`)        │   ~1-10 KB/s  │ Local Client (`pane`)      │
+  │ Remote Host (`pane-host`)        │  ~1–10 KB/s* │ Local Client (`pane`)      │
   │  Zero daemon · Zero GUI/GPU deps │  postcard+LZ4 │  Native GPU (eframe/wgpu)  │
   │  - portable-pty + vt100 grids    │ ────────────> │  - Full refresh rate UI    │
   │  - ~60 Hz dirty-row state diffs  │  SSH stdout   │  - Crisp native typography │

@@ -3796,10 +3796,6 @@ impl PaneApp {
                 egui::FontId::monospace(font_sz),
                 Color32::from_rgb(anchor.fg_rgb[0], anchor.fg_rgb[1], anchor.fg_rgb[2]),
             );
-        } else if let (Some(caret), false) = (self.speculative_caret, self.speculative_echo.is_empty())
-            && image_rect.contains(caret)
-        {
-            crate::gui_window_view::paint_speculative_echo(ui, caret, &self.speculative_echo);
         }
         self.desktop_image_rect = Some(image_rect);
     }
