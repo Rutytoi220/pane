@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbound
 use pane_proto::{HostMsg, write_frame};
 
 /// Number of 64 KiB chunks that may be queued before readers block (~2 MiB).
-const BULK_QUEUE_DEPTH: usize = 32;
+const BULK_QUEUE_DEPTH: usize = 4;
 
 #[derive(Clone)]
 pub struct Outbox {
@@ -63,8 +63,12 @@ impl Outbox {
 fn writer_loop<W: Write>(sink: W, control: Receiver<HostMsg>, bulk: Receiver<HostMsg>) {
     let mut out = BufWriter::with_capacity(256 * 1024, sink);
     loop {
+        let mut is_control = false;
         let msg = match control.try_recv() {
-            Ok(m) => m,
+            Ok(m) => {
+                is_control = true;
+                m
+            }
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {
                 // Nothing urgent pending: flush, then wait on either queue.
@@ -72,7 +76,13 @@ fn writer_loop<W: Write>(sink: W, control: Receiver<HostMsg>, bulk: Receiver<Hos
                     break;
                 }
                 select! {
-                    recv(control) -> m => match m { Ok(m) => m, Err(_) => break },
+                    recv(control) -> m => match m {
+                        Ok(m) => {
+                            is_control = true;
+                            m
+                        }
+                        Err(_) => break,
+                    },
                     recv(bulk) -> m => match m { Ok(m) => m, Err(_) => continue },
                 }
             }
@@ -80,6 +90,9 @@ fn writer_loop<W: Write>(sink: W, control: Receiver<HostMsg>, bulk: Receiver<Hos
         if let Err(e) = write_frame(&mut out, &msg) {
             log!("stdout write failed ({e}); client is gone, exiting");
             std::process::exit(0);
+        }
+        if is_control && out.flush().is_err() {
+            break;
         }
     }
     let _ = out.flush();

@@ -569,6 +569,7 @@ pub struct PaneApp {
     left_alt_down: bool,
     /// Show live RTT ping & bandwidth HUD (default: false).
     show_network_stats: bool,
+    seamless_app_windows: bool,
     /// Preferred remote monitor connector name (e.g. `eDP-1`).
     preferred_monitor: Option<String>,
     /// Live Desktop settings overlay open state.
@@ -715,6 +716,7 @@ impl PaneApp {
             caps_lock_down: false,
             left_alt_down: false,
             show_network_stats,
+            seamless_app_windows: false,
             preferred_monitor,
             desktop_settings_open: false,
             pointer_monitor_override: None,
@@ -3674,17 +3676,17 @@ impl eframe::App for PaneApp {
         // Sync per-window active state with pane-host so hidden workspaces pause
         // XDamage capture and consume 0 KB/s.
         for g in &mut self.gui_windows {
-            let should_be_active = g.open && g.workspace == ws;
+            let should_be_active = self.seamless_app_windows && g.open && g.workspace == ws;
             if g.active_sent != should_be_active {
                 g.active_sent = should_be_active;
                 outgoing.push(ClientMsg::SetGuiWindowActive { win_id: g.id, active: should_be_active });
             }
         }
 
-        // 10b. Floating streamed remote GUI app windows (`[APP]`).
+        // 10b. Floating streamed remote GUI app windows (`[APP]`, opt-in).
         let mut closed_guis = Vec::new();
         for idx in 0..self.gui_windows.len() {
-            if self.gui_windows[idx].workspace != ws {
+            if !self.seamless_app_windows || self.gui_windows[idx].workspace != ws {
                 continue;
             }
             let win_id = self.gui_windows[idx].id;
@@ -4289,6 +4291,7 @@ impl PaneApp {
                             if self.desktop_settings_open {
                                 ui.separator();
                                 ui.checkbox(&mut self.show_network_stats, "Show Ping & Speed HUD");
+                                ui.checkbox(&mut self.seamless_app_windows, "Seamless [APP] windows");
                                 ui.checkbox(&mut self.right_alt_as_super, "RightAlt -> Super (KEY_LEFTMETA)");
                                 if ui
                                     .button(format!("Hyper Alias: {}", self.hyper_alias.label()))
