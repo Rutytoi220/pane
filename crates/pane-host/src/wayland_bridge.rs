@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -173,8 +173,11 @@ pub type SharedFrameAck = Arc<FrameAckTracker>;
 
 pub struct FrameAckTracker {
     last_acked: AtomicU64,
-    sent_times: Mutex<VecDeque<(u64, Instant)>>,
+    sent_times: Mutex<VecDeque<(u64, Instant, usize)>>,
+    in_flight_bytes: AtomicUsize,
     srtt_ms: Mutex<Option<f64>>,
+    min_rtt_ms: Mutex<Option<f64>>,
+    est_bw_bps: Mutex<Option<f64>>,
     last_input_at: Mutex<Option<Instant>>,
     /// Last pointer-only motion (`GuiMouseMove`); throttled separately from keys.
     last_pointer_move_at: Mutex<Option<Instant>>,
@@ -197,36 +200,109 @@ pub struct FrameAckTracker {
 }
 
 impl FrameAckTracker {
-    pub fn record_sent(&self, frame_id: u64) {
+    pub fn record_sent(&self, frame_id: u64, wire_bytes: usize) {
         if let Ok(mut q) = self.sent_times.lock() {
-            if q.len() >= 16 {
-                q.pop_front();
+            if q.len() >= 16
+                && let Some((_, _, old_bytes)) = q.pop_front()
+            {
+                let _ = self.in_flight_bytes.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(old_bytes)),
+                );
             }
-            q.push_back((frame_id, Instant::now()));
+            q.push_back((frame_id, Instant::now(), wire_bytes));
+            self.in_flight_bytes.fetch_add(wire_bytes, Ordering::AcqRel);
         }
+    }
+
+    pub fn in_flight_bytes(&self) -> usize {
+        self.in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    /// Return `(slice_cap_bytes, max_in_flight_bytes)` derived from BDP and RTT inflation.
+    ///
+    /// On fast LAN (`min_rtt < 15 ms && srtt < 25 ms`) returns uncapped slicing and a
+    /// generous 256 KiB window. On WAN/hotspot links, bounds in-flight bytes near BDP
+    /// with delay-based backoff when RTT inflates above `min_rtt`, and slices oversized
+    /// bursts so control messages (`Pong`, `CaretHint`) never stall behind 80 KB frames.
+    pub fn bdp_budgets(&self) -> (usize, usize) {
+        let srtt = self.srtt_ms();
+        let min_rtt = self.min_rtt_ms.lock().ok().and_then(|g| *g).unwrap_or(srtt);
+        if min_rtt < 15.0 && srtt < 25.0 {
+            return (usize::MAX, 256 * 1024);
+        }
+        let bw = self
+            .est_bw_bps
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(125_000.0)
+            .clamp(30_000.0, 2_000_000.0);
+        let bdp = bw * (srtt / 1000.0);
+        let inflation = srtt / min_rtt.max(1.0);
+        let gain = if inflation > 1.35 {
+            0.85
+        } else if inflation > 1.15 {
+            1.15
+        } else {
+            1.50
+        };
+        let max_in_flight = (bdp * gain).clamp(10_000.0, 64_000.0) as usize;
+        let slice_cap = (max_in_flight / 2).clamp(6_000, 16_000);
+        (slice_cap, max_in_flight)
     }
 
     pub fn ack(&self, frame_id: u64) {
         self.last_acked.fetch_max(frame_id, Ordering::Release);
-        let sample_ms = self.sent_times.lock().ok().and_then(|mut q| {
-            let pos = q.iter().position(|(id, _)| *id == frame_id)?;
-            let (_, t_sent) = q.remove(pos)?;
-            while let Some((id, _)) = q.front() {
-                if *id < frame_id {
-                    q.pop_front();
+        let sample = self.sent_times.lock().ok().and_then(|mut q| {
+            let mut freed_bytes = 0usize;
+            let mut target_sample = None;
+            let mut i = 0usize;
+            while i < q.len() {
+                if q[i].0 <= frame_id {
+                    let (id, t_sent, wb) = q.remove(i)?;
+                    freed_bytes += wb;
+                    if id == frame_id {
+                        target_sample = Some((t_sent.elapsed().as_secs_f64(), wb));
+                    }
                 } else {
-                    break;
+                    i += 1;
                 }
             }
-            Some(t_sent.elapsed().as_secs_f64() * 1000.0)
+            if freed_bytes > 0 {
+                let _ = self.in_flight_bytes.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(freed_bytes)),
+                );
+            }
+            target_sample
         });
-        if let Some(sample) = sample_ms
-            && let Ok(mut srtt) = self.srtt_ms.lock()
-        {
-            *srtt = Some(match *srtt {
-                Some(prev) => prev * 0.75 + sample * 0.25,
-                None => sample,
-            });
+        if let Some((elapsed_s, wb)) = sample {
+            let rtt_ms = elapsed_s * 1000.0;
+            if let Ok(mut srtt) = self.srtt_ms.lock() {
+                *srtt = Some(match *srtt {
+                    Some(prev) => prev * 0.75 + rtt_ms * 0.25,
+                    None => rtt_ms,
+                });
+            }
+            if let Ok(mut min_rtt) = self.min_rtt_ms.lock() {
+                *min_rtt = Some(match *min_rtt {
+                    Some(prev) => prev.min(rtt_ms),
+                    None => rtt_ms,
+                });
+            }
+            if wb >= 1024
+                && elapsed_s >= 0.002
+                && let Ok(mut bw) = self.est_bw_bps.lock()
+            {
+                let inst_bw = (wb as f64 / elapsed_s).clamp(30_000.0, 2_000_000.0);
+                *bw = Some(match *bw {
+                    Some(prev) => prev * 0.70 + inst_bw * 0.30,
+                    None => inst_bw,
+                });
+            }
         }
         if let Ok(_g) = self.lock.lock() {
             self.cvar.notify_all();
@@ -805,8 +881,11 @@ pub fn capture_interval_for_stage(stage: CaptureStage) -> Duration {
 pub fn new_frame_ack() -> SharedFrameAck {
     Arc::new(FrameAckTracker {
         last_acked: AtomicU64::new(0),
-        sent_times: Mutex::new(VecDeque::with_capacity(8)),
+        sent_times: Mutex::new(VecDeque::with_capacity(16)),
+        in_flight_bytes: AtomicUsize::new(0),
         srtt_ms: Mutex::new(None),
+        min_rtt_ms: Mutex::new(None),
+        est_bw_bps: Mutex::new(None),
         // Seed the idle clock at process start so a never-touched session still
         // falls into `DeepIdle` after 2.5 s (instead of streaming at 4 FPS forever).
         last_input_at: Mutex::new(Some(Instant::now())),
@@ -1968,9 +2047,23 @@ fn connect_wayland_input(
     monitor_index: Option<u32>,
     monitor_name: Option<&str>,
 ) -> Result<(WaylandVirtualInput, Vec<String>, Option<String>), String> {
+    ensure_session_env();
     let _hypr_cursor_guard = HyprlandCursorGuard::new();
     let _ = std::fs::write("/tmp/pane-stats.log", b"");
-    let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+    let conn = if let Some((dir, sock)) = find_wayland_runtime_dir() {
+        let sock_path = dir.join(&sock);
+        log!("connecting to wayland socket {}", sock_path.display());
+        match std::os::unix::net::UnixStream::connect(&sock_path) {
+            Ok(stream) => WlConnection::from_socket(stream)
+                .map_err(|e| format!("wayland from_socket {}: {e}", sock_path.display()))?,
+            Err(e) => {
+                log!("wayland connect {} failed ({e}); trying connect_to_env", sock_path.display());
+                WlConnection::connect_to_env().map_err(|e2| format!("wayland connect: {e2}"))?
+            }
+        }
+    } else {
+        WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?
+    };
     let (globals, mut event_queue) =
         registry_queue_init::<WlInputState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
     let qh = event_queue.handle();
@@ -2129,13 +2222,54 @@ const EVDEV_KEY_LEFTMETA: u32 = 125;
 const EVDEV_KEY_RIGHTMETA: u32 = 126;
 const EVDEV_KEY_HYPER: u32 = 194;
 
+fn find_wayland_runtime_dir_in(candidates: &[PathBuf]) -> Option<(PathBuf, String)> {
+    for dir in candidates {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let s = entry.file_name().to_string_lossy().into_owned();
+                if s.starts_with("wayland-") && !s.ends_with(".lock") {
+                    return Some((dir.clone(), s));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_wayland_runtime_dir() -> Option<(PathBuf, String)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        candidates.push(PathBuf::from(xdg));
+    }
+    let uid = unsafe { libc::geteuid() };
+    candidates.push(PathBuf::from(format!("/run/user/{uid}")));
+    if let Ok(entries) = fs::read_dir("/tmp") {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("runtime-") && entry.path().is_dir() {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.push(PathBuf::from("/tmp"));
+    find_wayland_runtime_dir_in(&candidates)
+}
+
 /// Ensure `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` point to the active
 /// desktop user's session bus when launched from a bare SSH session.
 pub fn ensure_session_env() {
     let uid = unsafe { libc::geteuid() };
     let runtime_dir = format!("/run/user/{uid}");
-    if std::env::var_os("XDG_RUNTIME_DIR").is_none() && Path::new(&runtime_dir).is_dir() {
-        // SAFETY: called on the single gui-bridge thread before spawning helpers.
+    if let Some((dir, sock)) = find_wayland_runtime_dir() {
+        unsafe {
+            if std::env::var_os("XDG_RUNTIME_DIR").is_none() || dir != PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()) {
+                std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            }
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                std::env::set_var("WAYLAND_DISPLAY", &sock);
+            }
+        }
+    } else if std::env::var_os("XDG_RUNTIME_DIR").is_none() && Path::new(&runtime_dir).is_dir() {
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
     }
     let bus_sock = format!("{runtime_dir}/bus");
@@ -2144,20 +2278,10 @@ pub fn ensure_session_env() {
     }
 }
 
-/// True if a Wayland compositor socket exists in `/run/user/<uid>/`.
+/// True if a Wayland compositor socket exists in `XDG_RUNTIME_DIR`,
+/// `/run/user/<uid>/`, or `/tmp/runtime-*`.
 pub fn has_wayland_session() -> bool {
-    let uid = unsafe { libc::geteuid() };
-    let dir = PathBuf::from(format!("/run/user/{uid}"));
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("wayland-") && !s.ends_with(".lock") {
-                return true;
-            }
-        }
-    }
-    false
+    find_wayland_runtime_dir().is_some()
 }
 
 #[derive(Default)]
@@ -4882,6 +5006,11 @@ impl TileGridEncoder {
                     && !forced
                     && (self.history[slot].contains(&hash) || self.global_index.contains_key(&hash))
                 {
+                    if byte_budget < usize::MAX && payload_bytes >= byte_budget {
+                        self.defer_tile(slot, hash);
+                        deferred_count += 1;
+                        continue;
+                    }
                     if let Some(pos) = self.history[slot].iter().position(|&h_entry| h_entry == hash) {
                         self.history[slot].remove(pos);
                     } else if self.history[slot].len() >= TILE_HISTORY_CAP {
@@ -4891,12 +5020,14 @@ impl TileGridEncoder {
                     self.current_hashes[slot] = hash;
                     if batch_refs {
                         cached_batch.push((slot as u16, hash));
+                        payload_bytes += 10;
                     } else {
                         ops.push(pane_proto::TileOp::CachedRef {
                             tile_x: tx as u16,
                             tile_y: ty as u16,
                             hash,
                         });
+                        payload_bytes += 16;
                     }
                     continue;
                 }
@@ -4943,6 +5074,13 @@ impl TileGridEncoder {
                 miss_count += 1;
 
                 if solid {
+                    if byte_budget < usize::MAX && payload_bytes >= byte_budget {
+                        self.defer_tile(slot, hash);
+                        deferred_count += 1;
+                        miss_count = miss_count.saturating_sub(1);
+                        continue;
+                    }
+                    payload_bytes += 18;
                     self.needs_crisp_settle[slot] = false;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Solid {
@@ -5313,6 +5451,16 @@ fn send_rgba_via_tiles_or_jpeg(
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
     let mut stage = frame_ack.capture_stage();
+    // Pre-encode coalescing: gate on BOTH frame count and BDP byte window so
+    // oversized frames never pile up 5x-19x over BDP. Never skip when 0 bytes
+    // are in flight so progress cannot deadlock.
+    let (slice_cap_bytes, max_in_flight_bytes) = frame_ack.bdp_budgets();
+    let in_flight = next_frame_id.saturating_sub(frame_ack.last_acked.load(Ordering::Acquire));
+    let in_flight_bytes = frame_ack.in_flight_bytes();
+    let max_in_flight = if matches!(stage, CaptureStage::Active | CaptureStage::Typing) { 4 } else { 3 };
+    if in_flight >= max_in_flight || (in_flight_bytes > 0 && in_flight_bytes >= max_in_flight_bytes) {
+        return true;
+    }
     if matches!(stage, CaptureStage::DeepIdle) && tiles.dirty_non_animation_tile_count(rgba, 8) >= 8 {
         stage = CaptureStage::Passive;
     }
@@ -5336,8 +5484,8 @@ fn send_rgba_via_tiles_or_jpeg(
     tiles.set_deep_idle_mode(deep_idle);
     tiles.set_crisp_settle(passive_settle);
     match stage {
-        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, usize::MAX),
-        _ => tiles.set_stage_budgets(usize::MAX, usize::MAX),
+        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, slice_cap_bytes),
+        _ => tiles.set_stage_budgets(usize::MAX, slice_cap_bytes),
     }
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
     // one widened burst so hover-to-focus snaps like click-to-focus. Rapid wiggling
@@ -5379,6 +5527,14 @@ fn send_rgba_via_tiles_or_jpeg(
         base_quality
     } else {
         frame_ack.governed_quality(base_quality)
+    };
+    // Progressive JPEG motion pass on constrained WAN/hotspot links: keep
+    // lossless Solid/TwoTone/Palette untouched, cap lossy JPEG burst slices
+    // to Q=42; `needs_crisp_settle` refines them once motion stops.
+    let quality = if slice_cap_bytes <= 12_000 && !settle && !pointer_settle && !passive_settle {
+        quality.min(42)
+    } else {
+        quality
     };
     let caret_hint = if !matches!(stage, CaptureStage::Scrolling)
         && recent_typing_within(Duration::from_millis(250))
@@ -5473,7 +5629,6 @@ fn send_rgba_via_tiles_or_jpeg(
     let frame_bytes = op_bytes + jpeg_b + 32;
 
     let fid = *next_frame_id;
-    frame_ack.record_sent(fid);
     let msg = HostMsg::GuiTileFrame {
         frame_id: fid,
         screen_w: u32::from(width),
@@ -5483,7 +5638,7 @@ fn send_rgba_via_tiles_or_jpeg(
         atlas_jpeg,
     };
     // Meter the *actual serialized* frame (header + every op + atlas JPEG), not
-    // an estimate, so the 14 KB/s governor cannot be fooled by Palette8 etc.
+    // an estimate, so the BDP window and 14 KB/s governor track exact wire bytes.
     let wire_bytes = {
         let mut buf = Vec::with_capacity(frame_bytes + 16);
         pane_proto::write_frame(&mut buf, &msg).unwrap_or(frame_bytes)
@@ -5491,6 +5646,7 @@ fn send_rgba_via_tiles_or_jpeg(
     let sent_ok = outbox.send_bulk(msg);
 
     if sent_ok {
+        frame_ack.record_sent(fid, wire_bytes);
         if let Some(hint) = caret_hint {
             let _ = outbox.send(hint);
         }
@@ -5782,9 +5938,23 @@ fn try_run_screencopy_loop(
     frame_ack: &SharedFrameAck,
     hypr_monitors: &[HyprMonitor],
 ) -> Result<(), String> {
+    ensure_session_env();
     let _hypr_cursor_guard = HyprlandCursorGuard::new();
     let _ = std::fs::write("/tmp/pane-stats.log", b"");
-    let conn = WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+    let conn = if let Some((dir, sock)) = find_wayland_runtime_dir() {
+        let sock_path = dir.join(&sock);
+        log!("connecting to wayland socket {}", sock_path.display());
+        match std::os::unix::net::UnixStream::connect(&sock_path) {
+            Ok(stream) => WlConnection::from_socket(stream)
+                .map_err(|e| format!("wayland from_socket {}: {e}", sock_path.display()))?,
+            Err(e) => {
+                log!("wayland connect {} failed ({e}); trying connect_to_env", sock_path.display());
+                WlConnection::connect_to_env().map_err(|e2| format!("wayland connect: {e2}"))?
+            }
+        }
+    } else {
+        WlConnection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?
+    };
     let (globals, mut event_queue) =
         registry_queue_init::<ScreencopyState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
     let qh = event_queue.handle();
@@ -6401,7 +6571,7 @@ fn capture_pw_frames(
                 && let Some(jpeg) = encode_rgba_patch_jpeg(&prev_frame, width, height, width, 88)
             {
                 let fid = next_frame_id;
-                frame_ack.record_sent(fid);
+                frame_ack.record_sent(fid, jpeg.len());
                 if !outbox.send_bulk(HostMsg::GuiFrameJpeg {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
                     frame_id: fid,
@@ -6420,7 +6590,7 @@ fn capture_pw_frames(
 
         if !have_first {
             let fid = next_frame_id;
-            frame_ack.record_sent(fid);
+            frame_ack.record_sent(fid, 0);
             let sent_ok = if let Some(jpeg) = encode_rgba_patch_jpeg(&cur_frame, width, height, width, 85) {
                 outbox.send_bulk(HostMsg::GuiFrameJpeg {
                     win_id: WAYLAND_DESKTOP_WIN_ID,
@@ -6470,7 +6640,7 @@ fn capture_pw_frames(
         let srtt = frame_ack.srtt_ms();
         let mode = adaptive_encoding_params(srtt, dirty_pct, width, max_width);
         let fid = next_frame_id;
-        frame_ack.record_sent(fid);
+        frame_ack.record_sent(fid, 0);
 
         let sent_ok = match mode {
             AdaptivePatchMode::Jpeg { max_jpeg_width, quality, needs_settle } => {
@@ -9201,5 +9371,90 @@ mod tests {
                 bg_rgb: [240, 240, 245],
             })
         );
+    }
+
+    #[test]
+    fn find_wayland_runtime_dir_ignores_empty_xdg_and_finds_tmp_runtime() {
+        let base = std::env::temp_dir().join(format!("pane-test-rt-{}", std::process::id()));
+        let rt = base.join("runtime-pane-test");
+        let _ = fs::create_dir_all(&rt);
+        let sock = rt.join("wayland-0");
+        let _ = fs::write(&sock, b"");
+        let found = find_wayland_runtime_dir_in(&[base.join("empty-xdg"), rt.clone()]);
+        assert_eq!(found, Some((rt, "wayland-0".to_owned())));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pre_encode_coalescing_preserves_prev_rgba_and_lru() {
+        let mut enc = TileGridEncoder::new(32, 32);
+        let f1 = vec![10u8; 32 * 32 * 4];
+        let _ = enc.encode_tiles(&f1, 80);
+        let prev_before = enc.prev_rgba.clone();
+        let ack = new_frame_ack();
+        let mut next_fid = 10u64; // last_acked == 0 -> in_flight == 10 >= 4
+        let outbox = crate::outbox::Outbox::spawn(std::io::sink());
+        let f2 = vec![200u8; 32 * 32 * 4];
+        let ok = send_rgba_via_tiles_or_jpeg(&mut enc, &f2, 32, 32, 32, &ack, &mut next_fid, &outbox);
+        assert!(ok);
+        assert_eq!(next_fid, 10, "coalesced frame must not advance next_frame_id");
+        assert_eq!(enc.prev_rgba, prev_before, "coalesced frame must not mutate prev_rgba");
+    }
+
+    #[test]
+    fn bdp_budgets_scale_with_rtt_and_backoff_on_inflation() {
+        let ack = new_frame_ack();
+        // Fast LAN: uncapped slice and generous window.
+        *ack.min_rtt_ms.lock().unwrap() = Some(1.0);
+        *ack.srtt_ms.lock().unwrap() = Some(2.0);
+        assert_eq!(ack.bdp_budgets(), (usize::MAX, 256 * 1024));
+
+        // 1 Mbps / 100 ms RTT: BDP ~12.5 KB, steady gain 1.5x -> ~18.7 KB window, ~9.4 KB slice.
+        *ack.min_rtt_ms.lock().unwrap() = Some(100.0);
+        *ack.srtt_ms.lock().unwrap() = Some(100.0);
+        *ack.est_bw_bps.lock().unwrap() = Some(125_000.0);
+        let (slice_b, win_b) = ack.bdp_budgets();
+        assert!((6_000..=10_000).contains(&slice_b), "slice_b={slice_b}");
+        assert!((16_000..=20_000).contains(&win_b), "win_b={win_b}");
+
+        // RTT inflation (150 ms vs 100 ms min_rtt): delay-based backoff reduces window vs steady.
+        *ack.srtt_ms.lock().unwrap() = Some(150.0);
+        let (_slice_inf, win_inf) = ack.bdp_budgets();
+        assert!(win_inf < win_b, "inflated window {win_inf} should back off below {win_b}");
+
+        // 400 kbps / 200 ms RTT: tight ~6 KB slice and ~10-15 KB window.
+        *ack.min_rtt_ms.lock().unwrap() = Some(200.0);
+        *ack.srtt_ms.lock().unwrap() = Some(200.0);
+        *ack.est_bw_bps.lock().unwrap() = Some(50_000.0);
+        let (slice_d, win_d) = ack.bdp_budgets();
+        assert_eq!(slice_d, 7_500);
+        assert_eq!(win_d, 15_000);
+    }
+
+    #[test]
+    fn in_flight_bytes_coalesces_without_mutating_prev_rgba() {
+        let mut enc = TileGridEncoder::new(32, 32);
+        let f1 = vec![10u8; 32 * 32 * 4];
+        let _ = enc.encode_tiles(&f1, 80);
+        let prev_before = enc.prev_rgba.clone();
+
+        let ack = new_frame_ack();
+        *ack.min_rtt_ms.lock().unwrap() = Some(200.0);
+        *ack.srtt_ms.lock().unwrap() = Some(200.0);
+        *ack.est_bw_bps.lock().unwrap() = Some(50_000.0);
+        // Simulate 1 frame of 20 KB in flight (exceeds 15 KB window even though frame count == 1 < 3).
+        ack.record_sent(1, 20_000);
+        assert_eq!(ack.in_flight_bytes(), 20_000);
+
+        let mut next_fid = 2u64;
+        let outbox = crate::outbox::Outbox::spawn(std::io::sink());
+        let f2 = vec![220u8; 32 * 32 * 4];
+        assert!(send_rgba_via_tiles_or_jpeg(&mut enc, &f2, 32, 32, 32, &ack, &mut next_fid, &outbox));
+        assert_eq!(next_fid, 2, "byte-window coalescing must skip encoding");
+        assert_eq!(enc.prev_rgba, prev_before, "byte-window coalescing must preserve prev_rgba");
+
+        // Acking retires bytes cleanly and unblocks the next send.
+        ack.ack(1);
+        assert_eq!(ack.in_flight_bytes(), 0);
     }
 }

@@ -3827,6 +3827,18 @@ impl PaneApp {
         ui.allocate_space(canvas.size());
         let Some((sw, sh)) = self.stream_size else {
             self.desktop_image_rect = None;
+            let (msg, col) = if let Some((text, color, _)) = &self.status_banner {
+                (text.as_str(), *color)
+            } else {
+                ("Waiting for remote desktop stream…", theme::TEXT_MUTED)
+            };
+            ui.painter().text(
+                canvas.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::monospace(14.0),
+                col,
+            );
             return;
         };
         self.sync_desktop_texture(ui.ctx());

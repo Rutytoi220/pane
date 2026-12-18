@@ -222,6 +222,12 @@ fn bridge_loop(
     frame_ack: SharedFrameAck,
 ) {
     let mut x11: Option<X11State> = None;
+    let mut wl_only: Option<(
+        SharedEi,
+        SharedWaylandInput,
+        wayland_bridge::SharedWaylandStreamMeta,
+        WaylandDesktopStream,
+    )> = None;
     let tick = crossbeam_channel::tick(CAPTURE_TICK);
 
     loop {
@@ -246,15 +252,52 @@ fn bridge_loop(
                 }
                 Ok(Cmd::AttachDesktop { req_id, monitor_index, monitor_name }) => {
                     frame_ack.record_input();
-                    if x11.is_none() {
+                    if x11.is_none() && wl_only.is_none() {
                         match init_x11() {
                             Ok(st) => x11 = Some(st),
+                            Err(msg) if wayland_bridge::has_wayland_session() => {
+                                log!("starting Wayland-only desktop stream ({msg})");
+                                let ei = new_shared_ei();
+                                let wayland_input = new_shared_wayland_input();
+                                let wayland_meta = wayland_bridge::new_shared_stream_meta();
+                                let stream = wayland_bridge::spawn_desktop_stream(
+                                    req_id,
+                                    outbox.clone(),
+                                    ei.clone(),
+                                    wayland_input.clone(),
+                                    wayland_meta.clone(),
+                                    monitor_index,
+                                    monitor_name.clone(),
+                                    max_width,
+                                    max_height,
+                                    frame_ack.clone(),
+                                );
+                                wl_only = Some((ei, wayland_input, wayland_meta, stream));
+                                continue;
+                            }
                             Err(msg) => {
                                 log!("attach desktop init failed: {msg}");
                                 outbox.send(HostMsg::Error { req_id: Some(req_id), message: msg });
                                 continue;
                             }
                         }
+                    }
+                    if let Some((ei, wi, meta, old)) = wl_only.as_mut() {
+                        let new_stream = wayland_bridge::spawn_desktop_stream(
+                            req_id,
+                            outbox.clone(),
+                            ei.clone(),
+                            wi.clone(),
+                            meta.clone(),
+                            monitor_index,
+                            monitor_name,
+                            max_width,
+                            max_height,
+                            frame_ack.clone(),
+                        );
+                        let prev = std::mem::replace(old, new_stream);
+                        prev.stop();
+                        continue;
                     }
                     if let Some(st) = x11.as_mut()
                         && let Err(msg) = st.attach_root_desktop(req_id, &outbox, monitor_index, monitor_name, max_width, max_height, &frame_ack)
@@ -272,15 +315,19 @@ fn bridge_loop(
                 Ok(Cmd::SetActiveMonitor(name)) => {
                     frame_ack.record_input();
                     wayland_bridge::save_pointer_monitor(&name);
-                    if let Some(st) = x11.as_ref() {
-                        if let Ok(mut guard) = st.wayland_meta.lock()
+                    let target = x11
+                        .as_ref()
+                        .map(|st| (&st.wayland_input, &st.wayland_meta))
+                        .or_else(|| wl_only.as_ref().map(|(_, wi, meta, _)| (wi, meta)));
+                    if let Some((wayland_input, wayland_meta)) = target {
+                        if let Ok(mut guard) = wayland_meta.lock()
                             && let Some(meta) = guard.as_mut()
                         {
                             meta.requested_monitor = Some(name.clone());
                         }
                         match wayland_bridge::retarget_wayland_input(
-                            &st.wayland_input,
-                            &st.wayland_meta,
+                            wayland_input,
+                            wayland_meta,
                             Some(&name),
                         ) {
                             Ok((monitors, active_name)) => {
@@ -295,8 +342,12 @@ fn bridge_loop(
                     }
                 }
                 Ok(Cmd::InvalidateTiles(tiles)) => {
-                    if let Some(st) = x11.as_ref()
-                        && let Ok(mut guard) = st.wayland_meta.lock()
+                    let meta = x11
+                        .as_ref()
+                        .map(|st| &st.wayland_meta)
+                        .or_else(|| wl_only.as_ref().map(|(_, _, meta, _)| meta));
+                    if let Some(meta) = meta
+                        && let Ok(mut guard) = meta.lock()
                         && let Some(meta) = guard.as_mut()
                     {
                         meta.invalidated_tiles.extend(tiles);
@@ -306,6 +357,12 @@ fn bridge_loop(
                     frame_ack.record_pointer_move();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_move(win_id, x, y);
+                    } else if win_id == WAYLAND_DESKTOP_WIN_ID
+                        && let Some((_, wi, _, _)) = wl_only.as_ref()
+                        && let Some(wi) = lock_wayland_input(wi).as_ref()
+                        && wi.is_alive()
+                    {
+                        wi.mouse_move(f32::from(x), f32::from(y));
                     }
                 }
                 Ok(Cmd::MouseButton { win_id, button, pressed, x, y }) => {
@@ -313,6 +370,12 @@ fn bridge_loop(
                     frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_mouse_button(win_id, button, pressed, x, y);
+                    } else if win_id == WAYLAND_DESKTOP_WIN_ID
+                        && let Some((_, wi, _, _)) = wl_only.as_ref()
+                        && let Some(wi) = lock_wayland_input(wi).as_ref()
+                        && wi.is_alive()
+                    {
+                        wi.mouse_button(button, pressed, f32::from(x), f32::from(y));
                     }
                 }
                 Ok(Cmd::Scroll { win_id, delta_y, x, y }) => {
@@ -320,6 +383,13 @@ fn bridge_loop(
                     frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_scroll(win_id, delta_y, x, y);
+                    } else if delta_y != 0
+                        && win_id == WAYLAND_DESKTOP_WIN_ID
+                        && let Some((_, wi, _, _)) = wl_only.as_ref()
+                        && let Some(wi) = lock_wayland_input(wi).as_ref()
+                        && wi.is_alive()
+                    {
+                        wi.scroll(delta_y, f32::from(x), f32::from(y));
                     }
                 }
                 Ok(Cmd::Key { win_id, keysym, pressed, super_mod, hyper_mod }) => {
@@ -327,6 +397,12 @@ fn bridge_loop(
                     frame_ack.schedule_input_capture();
                     if let Some(st) = x11.as_mut() {
                         st.handle_key(win_id, keysym, pressed, super_mod, hyper_mod);
+                    } else if win_id == WAYLAND_DESKTOP_WIN_ID
+                        && let Some((_, wi, _, _)) = wl_only.as_ref()
+                        && let Some(wi) = lock_wayland_input(wi).as_ref()
+                        && wi.is_alive()
+                    {
+                        wi.key(keysym, pressed, super_mod, hyper_mod);
                     }
                 }
                 Ok(Cmd::CloseWindow { win_id }) => {
@@ -347,6 +423,10 @@ fn bridge_loop(
                                 w.dirty = Some(DirtyRect { x: 0, y: 0, w: w.width, h: w.height });
                             }
                         }
+                    } else if win_id == WAYLAND_DESKTOP_WIN_ID
+                        && let Some((_, _, _, ws)) = wl_only.as_ref()
+                    {
+                        ws.set_active(active);
                     }
                 }
                 Ok(Cmd::Shutdown) | Err(_) => break,
@@ -441,6 +521,8 @@ fn init_x11() -> Result<X11State, String> {
         // 2. Reuse an existing :99 Xvfb if already up.
         log!("connected to existing X11 display {FALLBACK_DISPLAY}");
         (c, s, FALLBACK_DISPLAY.to_owned(), None, None)
+    } else if crate::wayland_bridge::has_wayland_session() {
+        return Err("wayland-only session (no X11/Xvfb needed)".to_owned());
     } else {
         // 3. Truly headless host: lazily spawn Xvfb :99.
         log!("no live :0/:1 display found; spawning Xvfb {FALLBACK_DISPLAY} -screen 0 1920x1080x24 -ac -nolisten tcp");

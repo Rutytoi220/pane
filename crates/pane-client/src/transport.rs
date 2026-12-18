@@ -274,6 +274,7 @@ fn ssh_base_command(target: &str, ssh_opts: &[String]) -> Command {
         // Never block on an interactive password prompt — auth failures are
         // classified and handled by the UI (or the preflight terminal prompt).
         "-o", "BatchMode=yes",
+        "-o", "Compression=no",
     ]);
     for opt in ssh_opts {
         cmd.args(["-o", opt]);
