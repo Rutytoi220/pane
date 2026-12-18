@@ -176,6 +176,7 @@ pub struct FrameAckTracker {
     sent_times: Mutex<VecDeque<(u64, Instant, usize)>>,
     in_flight_bytes: AtomicUsize,
     srtt_ms: Mutex<Option<f64>>,
+    rttvar_ms: Mutex<Option<f64>>,
     min_rtt_ms: Mutex<Option<f64>>,
     est_bw_bps: Mutex<Option<f64>>,
     last_input_at: Mutex<Option<Instant>>,
@@ -220,36 +221,40 @@ impl FrameAckTracker {
         self.in_flight_bytes.load(Ordering::Acquire)
     }
 
-    /// Return `(slice_cap_bytes, max_in_flight_bytes)` derived from BDP and RTT inflation.
+    /// Return `(slice_cap_bytes, max_in_flight_bytes)` derived from BDP and
+    /// jitter-tolerant RTT inflation.
     ///
-    /// On fast LAN (`min_rtt < 15 ms && srtt < 25 ms`) returns uncapped slicing and a
-    /// generous 256 KiB window. On WAN/hotspot links, bounds in-flight bytes near BDP
-    /// with delay-based backoff when RTT inflates above `min_rtt`, and slices oversized
-    /// bursts so control messages (`Pong`, `CaretHint`) never stall behind 80 KB frames.
+    /// On fast LAN (`min_rtt < 15 ms && srtt < 25 ms`) returns uncapped slicing
+    /// and a generous 256 KiB window. On WAN/hotspot links, compares queue
+    /// excess (`srtt - min_rtt`) against RFC-6298 RTT variance (`rttvar`) so
+    /// ambient Wi-Fi jitter (e.g. 91 -> 362 ms at 0% loss) does not collapse
+    /// `byte_budget` to the floor.
     pub fn bdp_budgets(&self) -> (usize, usize) {
         let srtt = self.srtt_ms();
         let min_rtt = self.min_rtt_ms.lock().ok().and_then(|g| *g).unwrap_or(srtt);
         if min_rtt < 15.0 && srtt < 25.0 {
             return (usize::MAX, 256 * 1024);
         }
+        let rttvar = self.rttvar_ms.lock().ok().and_then(|g| *g).unwrap_or(srtt * 0.25);
         let bw = self
             .est_bw_bps
             .lock()
             .ok()
             .and_then(|g| *g)
-            .unwrap_or(125_000.0)
-            .clamp(30_000.0, 2_000_000.0);
+            .unwrap_or(136_000.0)
+            .clamp(45_000.0, 2_000_000.0);
         let bdp = bw * (srtt / 1000.0);
-        let inflation = srtt / min_rtt.max(1.0);
-        let gain = if inflation > 1.35 {
+        let queue_excess = (srtt - min_rtt).max(0.0);
+        let jitter_margin = (2.0 * rttvar).max(40.0);
+        let gain = if queue_excess > jitter_margin * 1.5 && srtt > min_rtt * 2.0 {
             0.85
-        } else if inflation > 1.15 {
+        } else if queue_excess > jitter_margin {
             1.15
         } else {
             1.50
         };
-        let max_in_flight = (bdp * gain).clamp(10_000.0, 64_000.0) as usize;
-        let slice_cap = (max_in_flight / 2).clamp(6_000, 16_000);
+        let max_in_flight = (bdp * gain).clamp(16_000.0, 96_000.0) as usize;
+        let slice_cap = (max_in_flight / 2).clamp(8_000, 24_000);
         (slice_cap, max_in_flight)
     }
 
@@ -281,10 +286,20 @@ impl FrameAckTracker {
         });
         if let Some((elapsed_s, wb)) = sample {
             let rtt_ms = elapsed_s * 1000.0;
+            let prev_srtt = self.srtt_ms.lock().ok().and_then(|g| *g);
             if let Ok(mut srtt) = self.srtt_ms.lock() {
                 *srtt = Some(match *srtt {
                     Some(prev) => prev * 0.75 + rtt_ms * 0.25,
                     None => rtt_ms,
+                });
+            }
+            if let Some(prev) = prev_srtt
+                && let Ok(mut rttvar) = self.rttvar_ms.lock()
+            {
+                let err = (rtt_ms - prev).abs();
+                *rttvar = Some(match *rttvar {
+                    Some(v) => v * 0.75 + err * 0.25,
+                    None => err,
                 });
             }
             if let Ok(mut min_rtt) = self.min_rtt_ms.lock() {
@@ -293,11 +308,13 @@ impl FrameAckTracker {
                     None => rtt_ms,
                 });
             }
-            if wb >= 1024
+            // Only sample throughput from substantial frames (>= 4 KiB) so tiny
+            // app-limited slices over jittery RTT never collapse `est_bw_bps`.
+            if wb >= 4096
                 && elapsed_s >= 0.002
                 && let Ok(mut bw) = self.est_bw_bps.lock()
             {
-                let inst_bw = (wb as f64 / elapsed_s).clamp(30_000.0, 2_000_000.0);
+                let inst_bw = (wb as f64 / elapsed_s).clamp(45_000.0, 2_000_000.0);
                 *bw = Some(match *bw {
                     Some(prev) => prev * 0.70 + inst_bw * 0.30,
                     None => inst_bw,
@@ -884,6 +901,7 @@ pub fn new_frame_ack() -> SharedFrameAck {
         sent_times: Mutex::new(VecDeque::with_capacity(16)),
         in_flight_bytes: AtomicUsize::new(0),
         srtt_ms: Mutex::new(None),
+        rttvar_ms: Mutex::new(None),
         min_rtt_ms: Mutex::new(None),
         est_bw_bps: Mutex::new(None),
         // Seed the idle clock at process start so a never-touched session still
@@ -2276,6 +2294,21 @@ pub fn ensure_session_env() {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && Path::new(&bus_sock).exists() {
         unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus_sock}")) };
     }
+}
+
+/// True when a native wlroots compositor (Hyprland/Sway/labwc) is active so
+/// `gui_bridge` can skip X11 `:0/:1` and KWin D-Bus EIS probes cleanly.
+pub fn is_wlroots_wayland_session() -> bool {
+    if !has_wayland_session() {
+        return false;
+    }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        || std::env::var_os("SWAYSOCK").is_some()
+    {
+        return true;
+    }
+    let desk = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    !desk.contains("kde") && !desk.contains("gnome")
 }
 
 /// True if a Wayland compositor socket exists in `XDG_RUNTIME_DIR`,
@@ -9402,33 +9435,38 @@ mod tests {
     }
 
     #[test]
-    fn bdp_budgets_scale_with_rtt_and_backoff_on_inflation() {
+    fn bdp_budgets_scale_with_rtt_and_tolerate_ambient_jitter() {
         let ack = new_frame_ack();
         // Fast LAN: uncapped slice and generous window.
         *ack.min_rtt_ms.lock().unwrap() = Some(1.0);
         *ack.srtt_ms.lock().unwrap() = Some(2.0);
         assert_eq!(ack.bdp_budgets(), (usize::MAX, 256 * 1024));
 
-        // 1 Mbps / 100 ms RTT: BDP ~12.5 KB, steady gain 1.5x -> ~18.7 KB window, ~9.4 KB slice.
+        // 1 Mbps / 100 ms RTT steady: BDP ~12.5 KB, gain 1.5x -> ~18.7 KB window, ~9.4 KB slice.
         *ack.min_rtt_ms.lock().unwrap() = Some(100.0);
         *ack.srtt_ms.lock().unwrap() = Some(100.0);
+        *ack.rttvar_ms.lock().unwrap() = Some(10.0);
         *ack.est_bw_bps.lock().unwrap() = Some(125_000.0);
         let (slice_b, win_b) = ack.bdp_budgets();
-        assert!((6_000..=10_000).contains(&slice_b), "slice_b={slice_b}");
-        assert!((16_000..=20_000).contains(&win_b), "win_b={win_b}");
+        assert!((8_000..=12_000).contains(&slice_b), "slice_b={slice_b}");
+        assert!((16_000..=22_000).contains(&win_b), "win_b={win_b}");
 
-        // RTT inflation (150 ms vs 100 ms min_rtt): delay-based backoff reduces window vs steady.
-        *ack.srtt_ms.lock().unwrap() = Some(150.0);
+        // Ambient Wi-Fi jitter (91.6 ms min, 269 ms avg, 110 ms rttvar, 136 KiB/s):
+        // queue_excess (177 ms) <= jitter_margin (220 ms) -> must NOT collapse to floor.
+        *ack.min_rtt_ms.lock().unwrap() = Some(91.6);
+        *ack.srtt_ms.lock().unwrap() = Some(269.0);
+        *ack.rttvar_ms.lock().unwrap() = Some(110.0);
+        *ack.est_bw_bps.lock().unwrap() = Some(136_000.0);
+        let (slice_j, win_j) = ack.bdp_budgets();
+        assert!(win_j >= 40_000, "jittery 1.1 Mbps window {win_j} should stay healthy");
+        assert!(slice_j >= 20_000, "jittery 1.1 Mbps slice {slice_j} should stay healthy");
+
+        // Sustained queue bloat (low rttvar = 10 ms, srtt = 260 ms vs 100 ms min): backs off cleanly.
+        *ack.min_rtt_ms.lock().unwrap() = Some(100.0);
+        *ack.srtt_ms.lock().unwrap() = Some(260.0);
+        *ack.rttvar_ms.lock().unwrap() = Some(10.0);
         let (_slice_inf, win_inf) = ack.bdp_budgets();
-        assert!(win_inf < win_b, "inflated window {win_inf} should back off below {win_b}");
-
-        // 400 kbps / 200 ms RTT: tight ~6 KB slice and ~10-15 KB window.
-        *ack.min_rtt_ms.lock().unwrap() = Some(200.0);
-        *ack.srtt_ms.lock().unwrap() = Some(200.0);
-        *ack.est_bw_bps.lock().unwrap() = Some(50_000.0);
-        let (slice_d, win_d) = ack.bdp_budgets();
-        assert_eq!(slice_d, 7_500);
-        assert_eq!(win_d, 15_000);
+        assert!(win_inf < win_j, "sustained queue {win_inf} should back off below {win_j}");
     }
 
     #[test]

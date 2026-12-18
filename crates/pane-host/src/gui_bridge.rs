@@ -253,6 +253,26 @@ fn bridge_loop(
                 Ok(Cmd::AttachDesktop { req_id, monitor_index, monitor_name }) => {
                     frame_ack.record_input();
                     if x11.is_none() && wl_only.is_none() {
+                        if wayland_bridge::is_wlroots_wayland_session() {
+                            log!("starting Wayland-only desktop stream (native wlroots session; skipping X11/KWin probes)");
+                            let ei = new_shared_ei();
+                            let wayland_input = new_shared_wayland_input();
+                            let wayland_meta = wayland_bridge::new_shared_stream_meta();
+                            let stream = wayland_bridge::spawn_desktop_stream(
+                                req_id,
+                                outbox.clone(),
+                                ei.clone(),
+                                wayland_input.clone(),
+                                wayland_meta.clone(),
+                                monitor_index,
+                                monitor_name.clone(),
+                                max_width,
+                                max_height,
+                                frame_ack.clone(),
+                            );
+                            wl_only = Some((ei, wayland_input, wayland_meta, stream));
+                            continue;
+                        }
                         match init_x11() {
                             Ok(st) => x11 = Some(st),
                             Err(msg) if wayland_bridge::has_wayland_session() => {
@@ -602,7 +622,10 @@ fn init_x11() -> Result<X11State, String> {
     // Live Desktop stream thread; XTEST remains the last-resort fallback.
     let ei = new_shared_ei();
     let wayland_input = new_shared_wayland_input();
-    if xvfb.is_none() && wayland_bridge::has_wayland_session() {
+    if xvfb.is_none()
+        && wayland_bridge::has_wayland_session()
+        && !wayland_bridge::is_wlroots_wayland_session()
+    {
         match EiInjector::connect_kwin() {
             Ok(inj) => *lock_ei(&ei) = Some(inj),
             Err(e) => {

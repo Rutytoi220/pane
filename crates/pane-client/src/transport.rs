@@ -46,20 +46,55 @@ fn remote_deploy_path() -> String {
     format!("$HOME/.cache/pane/pane-host-{}-{:016x}", env!("CARGO_PKG_VERSION"), embedded_bin_hash())
 }
 
-/// Atomic remote install command: skips upload if this exact binary fingerprint
-/// is already installed; otherwise writes to `.tmp`, marks executable, swaps in
-/// atomically, and prunes older cached `pane-host-*` binaries.
-fn remote_bootstrap_cmd(deploy_path: &str) -> String {
+/// Atomic remote install command: skips upload only if this exact binary
+/// fingerprint exists AND matches `expected_len` bytes numerically; otherwise
+/// writes to PID-scoped `.tmp.$$` (optionally piping through `gzip -dc`),
+/// verifies exact decompressed byte length before marking executable and
+/// swapping in atomically, and prunes older cached `pane-host-*` binaries.
+fn remote_bootstrap_cmd(deploy_path: &str, expected_len: usize, compressed: bool) -> String {
+    let pipe = if compressed { "gzip -dc" } else { "cat" };
     format!(
         "mkdir -p \"$HOME/.cache/pane\" && \
          for p in /proc/[0-9]*; do e=$(readlink \"$p/exe\" 2>/dev/null) || continue; \
          case \"$e\" in \"$HOME\"/.cache/pane/pane-host-*) kill \"${{p#/proc/}}\" 2>/dev/null || true;; esac; done; \
-         if [ ! -x \"{deploy_path}\" ]; then \
-         cat > \"{deploy_path}.tmp\" && chmod +x \"{deploy_path}.tmp\" && \
-         mv \"{deploy_path}.tmp\" \"{deploy_path}\" && \
+         tmp=\"{deploy_path}.tmp.$$\"; \
+         cur_sz=$(wc -c < \"{deploy_path}\" 2>/dev/null | tr -d '[:space:]'); cur_sz=${{cur_sz:-0}}; \
+         if [ ! -x \"{deploy_path}\" ] || [ \"$cur_sz\" -ne \"{expected_len}\" ]; then \
+         {pipe} > \"$tmp\" && \
+         new_sz=$(wc -c < \"$tmp\" 2>/dev/null | tr -d '[:space:]'); new_sz=${{new_sz:-0}}; \
+         if [ \"$new_sz\" -ne \"{expected_len}\" ]; then \
+           rm -f \"$tmp\"; \
+           echo \"pane-host upload truncated: got $new_sz bytes, expected {expected_len}\" >&2; \
+           exit 1; \
+         fi; \
+         chmod +x \"$tmp\" && \
+         mv \"$tmp\" \"{deploy_path}\" && \
          find \"$HOME/.cache/pane\" -maxdepth 1 -type f -name 'pane-host-*' ! -path \"{deploy_path}\" -delete 2>/dev/null || true; \
          fi"
     )
+}
+
+/// Compress `data` using local `gzip -6` CLI (pure fallback to `None` if unavailable).
+fn gzip_compress(data: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new("gzip")
+        .args(["-6", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let data_owned = data.to_vec();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(&data_owned);
+    });
+    let out = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    if out.status.success() && out.stdout.len() < data.len() {
+        Some(out.stdout)
+    } else {
+        None
+    }
 }
 
 /// How the client connects to `pane-host`.
@@ -147,15 +182,25 @@ pub struct Transport {
 
 impl Transport {
     pub fn connect(mode: &LaunchMode, ctx: egui::Context) -> Result<Self, ConnectError> {
+        Self::connect_with_progress(mode, ctx, |_| {})
+    }
+
+    pub fn connect_with_progress(
+        mode: &LaunchMode,
+        ctx: egui::Context,
+        on_progress: impl Fn(String),
+    ) -> Result<Self, ConnectError> {
+        on_progress("Connecting via SSH…".into());
         // Zero-config SSH bootstrap when `--host-bin` is left at its default.
         let effective_remote_bin = match mode {
             LaunchMode::Ssh { target, host_bin, ssh_opts } if host_bin == DEFAULT_HOST_BIN => {
                 let deploy_path = remote_deploy_path();
-                bootstrap_remote_host(target, ssh_opts, &deploy_path)?;
+                bootstrap_remote_host_with_progress(target, ssh_opts, &deploy_path, &on_progress)?;
                 Some(deploy_path)
             }
             _ => None,
         };
+        on_progress("Waiting for first frame…".into());
 
         let mut cmd = build_command(mode, effective_remote_bin.as_deref());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -290,8 +335,39 @@ fn bootstrap_remote_host(
     ssh_opts: &[String],
     deploy_path: &str,
 ) -> Result<(), ConnectError> {
+    bootstrap_remote_host_with_progress(target, ssh_opts, deploy_path, &|_| {})
+}
+
+fn bootstrap_remote_host_with_progress(
+    target: &str,
+    ssh_opts: &[String],
+    deploy_path: &str,
+    on_progress: &dyn Fn(String),
+) -> Result<(), ConnectError> {
+    // Prefer gzip-6 streaming (cuts ~3.4 MiB -> ~1.5 MiB on slow links); fall back
+    // to raw only if local gzip is unavailable or the remote lacks `gzip`.
+    if let Some(gz) = gzip_compress(EMBEDDED_HOST_BIN) {
+        match run_bootstrap_upload(target, ssh_opts, deploy_path, &gz, true, on_progress) {
+            Ok(()) => return Ok(()),
+            Err(ConnectError::Other(msg))
+                if msg.to_ascii_lowercase().contains("gzip")
+                    && msg.to_ascii_lowercase().contains("not found") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    run_bootstrap_upload(target, ssh_opts, deploy_path, EMBEDDED_HOST_BIN, false, on_progress)
+}
+
+fn run_bootstrap_upload(
+    target: &str,
+    ssh_opts: &[String],
+    deploy_path: &str,
+    payload: &[u8],
+    compressed: bool,
+    on_progress: &dyn Fn(String),
+) -> Result<(), ConnectError> {
     let mut cmd = ssh_base_command(target, ssh_opts);
-    cmd.arg(remote_bootstrap_cmd(deploy_path))
+    cmd.arg(remote_bootstrap_cmd(deploy_path, EMBEDDED_HOST_BIN.len(), compressed))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -301,16 +377,33 @@ fn bootstrap_remote_host(
         .map_err(|e| ConnectError::Other(format!("failed to spawn ssh while bootstrapping pane-host on {target}: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        // If the remote already has the cached binary, the remote shell exits
-        // without running `cat`, which can surface as BrokenPipe here.
-        if let Err(e) = stdin.write_all(EMBEDDED_HOST_BIN)
-            && e.kind() != io::ErrorKind::BrokenPipe
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ConnectError::Other(format!("failed to stream pane-host binary to {target}: {e}")));
+        let total = payload.len();
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        let mut sent = 0usize;
+        // Stream in 64 KiB chunks so the waiting card shows live upload progress.
+        for chunk in payload.chunks(64 * 1024) {
+            match stdin.write_all(chunk) {
+                Ok(()) => {
+                    sent += chunk.len();
+                    on_progress(format!(
+                        "Uploading pane-host… {:.2} / {:.2} MB",
+                        sent as f64 / (1024.0 * 1024.0),
+                        total_mb
+                    ));
+                }
+                // If the remote already has the cached binary, the remote shell exits
+                // without running `gzip -dc`/`cat`, surfacing BrokenPipe cleanly.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ConnectError::Other(format!(
+                        "failed to stream pane-host binary to {target}: {e}"
+                    )));
+                }
+            }
         }
-        // Explicitly close stdin so remote `cat` sees EOF.
+        // Explicitly close stdin so remote decompressor sees EOF.
         drop(stdin);
     }
 
@@ -701,11 +794,67 @@ mod tests {
         let prefix = format!("$HOME/.cache/pane/pane-host-{}-", env!("CARGO_PKG_VERSION"));
         assert!(deploy_path.starts_with(&prefix));
         assert_eq!(deploy_path.len(), prefix.len() + 16);
-        let cmd = remote_bootstrap_cmd(&deploy_path);
+        let cmd = remote_bootstrap_cmd(&deploy_path, 123_456, true);
         assert!(cmd.contains(&deploy_path));
+        assert!(cmd.contains("123456"));
+        assert!(cmd.contains(".tmp.$$"));
+        assert!(cmd.contains("-ne"));
+        assert!(cmd.contains("gzip -dc"));
+        assert!(cmd.contains("pane-host upload truncated"));
         assert!(cmd.contains("chmod +x"));
         assert!(cmd.contains("-delete"));
         assert!(cmd.contains("readlink"), "must detect stale pane-host executables");
+    }
+
+    #[test]
+    fn remote_bootstrap_cmd_replaces_truncated_binary_and_rejects_short_upload() {
+        let base = std::env::temp_dir().join(format!("pane-bootstrap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache = base.join(".cache/pane");
+        std::fs::create_dir_all(&cache).unwrap();
+        let deploy = cache.join("pane-host-test-0123456789abcdef");
+
+        // Plant a truncated executable (like the 851,968-byte segfaulting file).
+        std::fs::write(&deploy, b"short").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&deploy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&deploy, perms).unwrap();
+        }
+
+        let full_payload = b"0123456789abcdef0123456789abcdef";
+        let cmd = remote_bootstrap_cmd(&deploy.to_string_lossy(), full_payload.len(), false);
+
+        // Short upload must fail cleanly and leave no `.tmp` behind.
+        let mut short_child = Command::new("sh")
+            .args(["-c", &cmd])
+            .env("HOME", &base)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        short_child.stdin.take().unwrap().write_all(b"partial").unwrap();
+        let short_out = short_child.wait_with_output().unwrap();
+        assert!(!short_out.status.success(), "short upload must fail");
+        assert!(String::from_utf8_lossy(&short_out.stderr).contains("upload truncated"));
+        assert!(!deploy.with_extension("tmp").exists());
+
+        // Full upload must replace the truncated binary atomically.
+        let mut ok_child = Command::new("sh")
+            .args(["-c", &cmd])
+            .env("HOME", &base)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ok_child.stdin.take().unwrap().write_all(full_payload).unwrap();
+        let ok_out = ok_child.wait_with_output().unwrap();
+        assert!(ok_out.status.success(), "full upload failed: {}", String::from_utf8_lossy(&ok_out.stderr));
+        assert_eq!(std::fs::read(&deploy).unwrap(), full_payload);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

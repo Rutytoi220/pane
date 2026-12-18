@@ -496,6 +496,7 @@ pub struct PaneApp {
     transport: Option<Transport>,
     /// In-flight background SSH bootstrap/connect for a Recent Hosts selection.
     pending_connect: Option<(String, mpsc::Receiver<Result<Transport, ConnectError>>)>,
+    connect_progress_rx: Option<mpsc::Receiver<String>>,
     host: Option<HostInfo>,
     telemetry: TelemetryState,
     metrics: SessionMetrics,
@@ -673,6 +674,7 @@ impl PaneApp {
             auto_terminal,
             transport: None,
             pending_connect: None,
+            connect_progress_rx: None,
             host: None,
             telemetry: TelemetryState::default(),
             metrics: SessionMetrics::new(),
@@ -826,16 +828,32 @@ impl PaneApp {
         self.recent_hosts_open = false;
         // Never block the UI thread on SSH spawning / remote binary upload.
         let (tx, rx) = mpsc::channel();
+        let (prog_tx, prog_rx) = mpsc::channel::<String>();
         let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Transport::connect(&launch_mode, ctx_bg));
+            let ctx_p = ctx_bg.clone();
+            let res = Transport::connect_with_progress(&launch_mode, ctx_bg, move |msg| {
+                let _ = prog_tx.send(msg);
+                ctx_p.request_repaint();
+            });
+            let _ = tx.send(res);
         });
-        self.notify(format!("Connecting to {target}..."), theme::ACCENT_CYAN);
+        self.notify("Connecting via SSH…".to_owned(), theme::ACCENT_CYAN);
         self.pending_connect = Some((target, rx));
+        self.connect_progress_rx = Some(prog_rx);
         ctx.request_repaint();
     }
 
     fn poll_pending_connect(&mut self, ctx: &egui::Context) {
+        if let Some(prx) = &self.connect_progress_rx {
+            let mut latest = None;
+            while let Ok(msg) = prx.try_recv() {
+                latest = Some(msg);
+            }
+            if let Some(msg) = latest {
+                self.notify(msg, theme::ACCENT_CYAN);
+            }
+        }
         let Some((target, rx)) = self.pending_connect.take() else { return };
         match rx.try_recv() {
             Ok(Ok(t)) => {
@@ -847,11 +865,13 @@ impl PaneApp {
                 t.send(ClientMsg::Ping { timestamp_micros: self.metrics.elapsed_micros() });
                 self.metrics.last_ping_sent = Some(Instant::now());
                 self.transport = Some(t);
-                self.notify(format!("Connected to {target}"), theme::ACCENT_GREEN);
+                self.connect_progress_rx = None;
+                self.notify("Waiting for first frame…".to_owned(), theme::ACCENT_CYAN);
                 ctx.request_repaint();
             }
             Ok(Err(e)) => {
                 self.connect_error = Some(e);
+                self.connect_progress_rx = None;
                 ctx.request_repaint();
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -879,6 +899,7 @@ impl PaneApp {
                 let _ = transport::reset_host_key(&target);
                 if let Err(e) = self.connect_once(ctx) {
                     self.connect_error = Some(e);
+                self.connect_progress_rx = None;
                 }
             }
             Err(e) => self.connect_error = Some(e),
@@ -3285,30 +3306,58 @@ impl eframe::App for PaneApp {
                     paint_canvas_grid(ui);
 
                     if let Some(reason) = &self.disconnect_reason {
-                        ui.centered_and_justified(|ui| {
-                            Frame::new()
-                                .fill(theme::BG_PANEL)
-                                .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
-                                .corner_radius(6.0)
-                                .inner_margin(16.0)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(520.0);
-                                    ui.label(RichText::new("Disconnected").strong().size(16.0).color(theme::ACCENT_CORAL));
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(reason).monospace());
-                                    if !self.stderr_tail.is_empty() {
-                                        ui.add_space(8.0);
-                                        ui.label(RichText::new("Remote stderr:").small().color(theme::TEXT_MUTED));
-                                        for line in &self.stderr_tail {
-                                            ui.label(RichText::new(line).monospace().small().color(theme::TEXT_MUTED));
+                        egui::Area::new(egui::Id::unique("pane_disconnect_overlay"))
+                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                            .order(egui::Order::Foreground)
+                            .show(ui.ctx(), |ui| {
+                                Frame::new()
+                                    .fill(theme::BG_PANEL)
+                                    .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
+                                    .corner_radius(8.0)
+                                    .inner_margin(20.0)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(520.0);
+                                        ui.label(
+                                            RichText::new("Disconnected")
+                                                .strong()
+                                                .size(16.0)
+                                                .color(theme::ACCENT_CORAL),
+                                        );
+                                        ui.add_space(6.0);
+                                        egui::ScrollArea::vertical()
+                                            .max_height(260.0)
+                                            .auto_shrink([true, true])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(RichText::new(reason).monospace())
+                                                        .wrap(),
+                                                );
+                                                if !self.stderr_tail.is_empty() {
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new("Remote stderr:")
+                                                            .small()
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    for line in &self.stderr_tail {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(line)
+                                                                    .monospace()
+                                                                    .small()
+                                                                    .color(theme::TEXT_MUTED),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        ui.add_space(10.0);
+                                        if ui.button("Reconnect").clicked() {
+                                            retry_disconnect = true;
                                         }
-                                    }
-                                    ui.add_space(10.0);
-                                    if ui.button("Reconnect").clicked() {
-                                        retry_disconnect = true;
-                                    }
-                                });
-                        });
+                                    });
+                            });
                     } else if self.workspace_window_count(self.active_workspace) == 0
                         && self.host.is_some()
                         && !self.live_desktop_active
