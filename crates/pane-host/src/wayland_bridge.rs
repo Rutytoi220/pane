@@ -3349,6 +3349,7 @@ pub struct TileGridEncoder {
     cols: usize,
     rows: usize,
     current_hashes: Vec<u64>,
+    tile_ever_sent: Vec<bool>,
     history: Vec<VecDeque<u64>>,
     force_miss: Vec<bool>,
     have_first: bool,
@@ -3420,6 +3421,7 @@ impl TileGridEncoder {
             cols,
             rows,
             current_hashes: vec![0; total],
+            tile_ever_sent: vec![false; total],
             history: (0..total).map(|_| VecDeque::with_capacity(TILE_HISTORY_CAP)).collect(),
             force_miss: vec![false; total],
             have_first: false,
@@ -3826,16 +3828,18 @@ impl TileGridEncoder {
         n
     }
 
-    /// Un-mark a deferred tile so the change is re-detected on the next tick
-    /// instead of going stale (its pixel data was never sent).
+    /// Un-mark a deferred tile while preserving its last-sent hash and
+    /// consecutive-change count (so budget deferrals neither hide chronic
+    /// animations nor trigger redundant re-sends if a tile reverts).
     fn defer_tile(&mut self, slot: usize, hash: u64) {
         if self.history[slot].back() == Some(&hash) {
             self.history[slot].pop_back();
         }
-        self.current_hashes[slot] = 0;
-        // The capture that incremented the counter never reached the wire, so
-        // budget deferrals must not masquerade as a chronic animation.
-        self.consecutive_changes[slot] = self.consecutive_changes[slot].saturating_sub(1);
+    }
+
+    fn defer_tile_with_prev(&mut self, slot: usize, hash: u64, prev_hash: u64) {
+        self.defer_tile(slot, hash);
+        self.current_hashes[slot] = prev_hash;
     }
 
     /// Enter/leave keystroke-driven throttle mode. Leaving typing clears the
@@ -4104,6 +4108,7 @@ impl TileGridEncoder {
 
     pub fn clear_all(&mut self) {
         self.current_hashes.fill(0);
+        self.tile_ever_sent.fill(false);
         for h in &mut self.history {
             h.clear();
         }
@@ -4858,6 +4863,7 @@ impl TileGridEncoder {
         let mut dirty_atlas: Vec<(u16, u16, u64, Vec<u8>, usize, usize)> = Vec::new();
         let mut miss_count = 0usize;
         let total_tiles = self.cols * self.rows;
+        let mut emitted_slots = vec![false; total_tiles];
 
         // Slide the per-tile change history so animated tiles (borders/spinners)
         // can be told apart from one-shot keystroke deltas.
@@ -4921,34 +4927,70 @@ impl TileGridEncoder {
                     }
                     let slot = ty * self.cols + tx;
                     self.current_hashes[slot] = twox_hash::XxHash64::oneshot(0, &rgb);
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                 }
             }
         }
 
-        for ty in 0..self.rows {
+        // Starvation-proof 3-tier priority ordering:
+        //   0. Unpainted (`!tile_ever_sent`) tiles FIRST so hot video/spinner
+        //      regions at the top of the screen can NEVER starve the bottom half.
+        //   1. Painted non-animated tiles (typing, window switches, static UI).
+        //   2. Painted animated / chronic tiles (YouTube Short, spinners, borders).
+        let mut slot_order: Vec<usize> = Vec::with_capacity(total_tiles);
+        let mut unpainted_count = 0usize;
+        for slot in 0..total_tiles {
+            if !self.tile_ever_sent[slot] {
+                unpainted_count += 1;
+                slot_order.push(slot);
+            }
+        }
+        for slot in 0..total_tiles {
+            if self.tile_ever_sent[slot] && !self.is_chronic_animation(slot) && !self.is_animated(slot) {
+                slot_order.push(slot);
+            }
+        }
+        for slot in 0..total_tiles {
+            if self.tile_ever_sent[slot] && (self.is_chronic_animation(slot) || self.is_animated(slot)) {
+                slot_order.push(slot);
+            }
+        }
+
+        for slot in slot_order {
+            let ty = slot / self.cols;
+            let tx = slot % self.cols;
             let py = ty * TILE_SIZE;
             let th = (h - py).min(TILE_SIZE);
-            for tx in 0..self.cols {
-                let px = tx * TILE_SIZE;
-                let tw = (w - px).min(TILE_SIZE);
-                let row_bytes = tw * 4;
+            let px = tx * TILE_SIZE;
+            let tw = (w - px).min(TILE_SIZE);
+            let row_bytes = tw * 4;
+            let is_unpainted = !self.tile_ever_sent[slot];
+            // While initial screen tiles are still unpainted, do not spend the
+            // byte budget re-sending already-painted animated tiles.
+            if !is_unpainted
+                && unpainted_count > 0
+                && (self.is_chronic_animation(slot) || self.is_animated(slot))
+            {
+                continue;
+            }
 
-                self.rgb_buf.clear();
-                self.quant_buf.clear();
-                for dy in 0..th {
-                    let off = (py + dy) * stride + px * 4;
-                    for px_rgba in rgba[off..off + row_bytes].chunks_exact(4) {
-                        let r = px_rgba[0];
-                        let g = px_rgba[1];
-                        let b = px_rgba[2];
-                        self.rgb_buf.extend_from_slice(&[r, g, b]);
-                        self.quant_buf.extend_from_slice(&[r, g, b]);
-                    }
+            self.rgb_buf.clear();
+            self.quant_buf.clear();
+            for dy in 0..th {
+                let off = (py + dy) * stride + px * 4;
+                for px_rgba in rgba[off..off + row_bytes].chunks_exact(4) {
+                    let r = px_rgba[0];
+                    let g = px_rgba[1];
+                    let b = px_rgba[2];
+                    self.rgb_buf.extend_from_slice(&[r, g, b]);
+                    self.quant_buf.extend_from_slice(&[r, g, b]);
                 }
+            }
 
-                let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
-                let slot = ty * self.cols + tx;
-                let forced = std::mem::take(&mut self.force_miss[slot]);
+            let hash = twox_hash::XxHash64::oneshot(0, &self.quant_buf);
+            let prev_slot_hash = self.current_hashes[slot];
+            let forced = std::mem::take(&mut self.force_miss[slot]);
                 // Crisp settle only re-encodes tiles whose last wire pixels came
                 // from a low-quality lossy atlas pass.
                 let chronic = self.is_chronic_animation(slot);
@@ -5040,7 +5082,7 @@ impl TileGridEncoder {
                     && (self.history[slot].contains(&hash) || self.global_index.contains_key(&hash))
                 {
                     if byte_budget < usize::MAX && payload_bytes >= byte_budget {
-                        self.defer_tile(slot, hash);
+                        self.defer_tile_with_prev(slot, hash, prev_slot_hash);
                         deferred_count += 1;
                         continue;
                     }
@@ -5051,6 +5093,8 @@ impl TileGridEncoder {
                     }
                     self.history[slot].push_back(hash);
                     self.current_hashes[slot] = hash;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     if batch_refs {
                         cached_batch.push((slot as u16, hash));
                         payload_bytes += 10;
@@ -5108,13 +5152,15 @@ impl TileGridEncoder {
 
                 if solid {
                     if byte_budget < usize::MAX && payload_bytes >= byte_budget {
-                        self.defer_tile(slot, hash);
+                        self.defer_tile_with_prev(slot, hash, prev_slot_hash);
                         deferred_count += 1;
                         miss_count = miss_count.saturating_sub(1);
                         continue;
                     }
                     payload_bytes += 18;
                     self.needs_crisp_settle[slot] = false;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Solid {
                         tile_x: tx as u16,
@@ -5127,7 +5173,7 @@ impl TileGridEncoder {
 
                 // Per-frame budget for every pixel-carrying tile type (tile count + payload bytes).
                 if encoded_tiles >= encoded_budget || payload_bytes >= byte_budget {
-                    self.defer_tile(slot, hash);
+                    self.defer_tile_with_prev(slot, hash, prev_slot_hash);
                     deferred_count += 1;
                     miss_count = miss_count.saturating_sub(1);
                     continue;
@@ -5139,6 +5185,8 @@ impl TileGridEncoder {
                     encoded_tiles += 1;
                     payload_bytes += mask_lz4.len() + 24;
                     self.needs_crisp_settle[slot] = false;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::TwoTone {
                         tile_x: tx as u16,
@@ -5159,6 +5207,8 @@ impl TileGridEncoder {
                     encoded_tiles += 1;
                     payload_bytes += indices_lz4.len() + 27;
                     self.needs_crisp_settle[slot] = false;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette4 {
                         tile_x: tx as u16,
@@ -5177,6 +5227,8 @@ impl TileGridEncoder {
                     encoded_tiles += 1;
                     payload_bytes += indices_lz4.len() + 39;
                     self.needs_crisp_settle[slot] = false;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Palette8 {
                         tile_x: tx as u16,
@@ -5202,7 +5254,7 @@ impl TileGridEncoder {
                     // 15 FPS glide stays well under the 14 KB/s wire ceiling. Deferred
                     // tiles are unmarked and drain on the next tick.
                     if atlas_tiles.len() >= atlas_cap {
-                        self.defer_tile(slot, hash);
+                        self.defer_tile_with_prev(slot, hash, prev_slot_hash);
                         deferred_count += 1;
                         miss_count = miss_count.saturating_sub(1);
                         continue;
@@ -5210,6 +5262,8 @@ impl TileGridEncoder {
                     encoded_tiles += 1;
                     payload_bytes += 300;
                     self.needs_crisp_settle[slot] = jpeg_quality < 78;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     atlas_tiles.push((tx as u16, ty as u16, hash));
                     dirty_atlas.push((
                         tx as u16,
@@ -5223,6 +5277,8 @@ impl TileGridEncoder {
                     encode_rgb_tile_jpeg(&self.rgb_buf, tw as u32, th as u32, tile_quality)
                 {
                     self.needs_crisp_settle[slot] = false;
+                    self.tile_ever_sent[slot] = true;
+                    emitted_slots[slot] = true;
                     new_global.push(hash);
                     ops.push(pane_proto::TileOp::Pixels {
                         tile_x: tx as u16,
@@ -5231,7 +5287,6 @@ impl TileGridEncoder {
                         jpeg,
                     });
                 }
-            }
         }
 
         let atlas_jpeg = if dirty_atlas.is_empty() {
@@ -5318,24 +5373,21 @@ impl TileGridEncoder {
         }
         if self.prev_rgba.len() != rgba.len() {
             self.prev_rgba.resize(rgba.len(), 0);
-            self.prev_rgba.copy_from_slice(rgba);
-        } else {
-            for ty in 0..self.rows {
-                let py = ty * TILE_SIZE;
-                let th = (h - py).min(TILE_SIZE);
-                for tx in 0..self.cols {
-                    let slot = ty * self.cols + tx;
-                    if self.current_hashes[slot] == 0 {
-                        continue;
-                    }
-                    let px = tx * TILE_SIZE;
-                    let tw = (w - px).min(TILE_SIZE);
-                    let row_bytes = tw * 4;
-                    for dy in 0..th {
-                        let off = (py + dy) * stride + px * 4;
-                        self.prev_rgba[off..off + row_bytes].copy_from_slice(&rgba[off..off + row_bytes]);
-                    }
-                }
+        }
+        for (slot, emitted) in emitted_slots.iter().enumerate() {
+            if !*emitted {
+                continue;
+            }
+            let ty = slot / self.cols;
+            let tx = slot % self.cols;
+            let py = ty * TILE_SIZE;
+            let th = (h - py).min(TILE_SIZE);
+            let px = tx * TILE_SIZE;
+            let tw = (w - px).min(TILE_SIZE);
+            let row_bytes = tw * 4;
+            for dy in 0..th {
+                let off = (py + dy) * stride + px * 4;
+                self.prev_rgba[off..off + row_bytes].copy_from_slice(&rgba[off..off + row_bytes]);
             }
         }
         (ops, atlas_tiles, atlas_jpeg, miss_count, total_tiles)
@@ -9494,5 +9546,116 @@ mod tests {
         // Acking retires bytes cleanly and unblocks the next send.
         ack.ack(1);
         assert_eq!(ack.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn unchanged_tile_emits_zero_bytes() {
+        let mut enc = TileGridEncoder::new(128, 128);
+        let frame = vec![42u8; 128 * 128 * 4];
+        let (ops1, atlas1, jpeg1, _, _) = enc.encode_tiles(&frame, 60);
+        assert!(!ops1.is_empty() || !atlas1.is_empty() || !jpeg1.is_empty());
+
+        let (ops2, atlas2, jpeg2, _, _) = enc.encode_tiles(&frame, 60);
+        assert!(ops2.is_empty(), "unchanged frame must emit 0 ops, got {}", ops2.len());
+        assert!(atlas2.is_empty(), "unchanged frame must emit 0 atlas tiles");
+        assert!(jpeg2.is_empty(), "unchanged frame must emit 0 jpeg bytes");
+    }
+
+    #[test]
+    fn previously_seen_tile_hits_solid_or_cached_ref() {
+        let mut enc = TileGridEncoder::new(64, 64);
+        let mut f_a = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                f_a[off] = ((x * 13 + y * 7) % 256) as u8;
+                f_a[off + 1] = ((x * 5 + y * 19) % 256) as u8;
+                f_a[off + 2] = ((x * 23 + y * 3) % 256) as u8;
+                f_a[off + 3] = 255;
+            }
+        }
+        let f_b = vec![24u8; 64 * 64 * 4];
+        let _ = enc.encode_tiles(&f_a, 60);
+        let (ops_b, _, _, _, _) = enc.encode_tiles(&f_b, 60);
+        assert!(
+            ops_b.iter().all(|op| matches!(op, pane_proto::TileOp::Solid { .. })),
+            "flat background must encode as Solid"
+        );
+        // Switching back to A must hit CachedRefBatch/CachedRef (never re-encode JPEG).
+        let (ops_a2, atlas_a2, jpeg_a2, _, _) = enc.encode_tiles(&f_a, 60);
+        assert!(atlas_a2.is_empty() && jpeg_a2.is_empty(), "previously seen tile must not re-encode JPEG");
+        assert!(
+            ops_a2.iter().any(|op| matches!(op, pane_proto::TileOp::CachedRefBatch { .. } | pane_proto::TileOp::CachedRef { .. })),
+            "previously seen tile must hit CachedRefBatch/CachedRef"
+        );
+    }
+
+    #[test]
+    fn unpainted_tiles_never_starved_by_hot_top_region() {
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let (w, h) = (1920u16, 1080u16);
+        let stride = w as usize * 4;
+        let mut enc = TileGridEncoder::new(w, h);
+        enc.set_stage_budgets(usize::MAX, 10_000); // strict ~10 KB/frame budget
+
+        let mut base = vec![0u8; stride * h as usize];
+        // Dark desktop background with bottom 55% static solid + UI bar.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                base[off] = 22;
+                base[off + 1] = 24;
+                base[off + 2] = 30;
+                base[off + 3] = 255;
+            }
+        }
+
+        let mut solid_n = 0usize;
+        let mut cref_n = 0usize;
+        let mut two_n = 0usize;
+        let mut p4_n = 0usize;
+        let mut p8_n = 0usize;
+        let mut jpeg_n = 0usize;
+        let mut total_wire = 0usize;
+        let mut ticks_to_full = 0usize;
+
+        for tick in 0..12 {
+            let mut frame = base.clone();
+            // Simulate a continuously animating high-entropy YouTube Short at top-left (ty = 0..8).
+            for y in 0..256 {
+                for x in 0..512 {
+                    let off = y * stride + x * 4;
+                    frame[off] = ((x * 17 + y * 31 + tick * 53) % 256) as u8;
+                    frame[off + 1] = ((x * 29 + y * 13 + tick * 97) % 256) as u8;
+                    frame[off + 2] = ((x * 7 + y * 43 + tick * 41) % 256) as u8;
+                    frame[off + 3] = 255;
+                }
+            }
+            let (ops, atlas_tiles, atlas_jpeg, _, total_tiles) = enc.encode_tiles(&frame, 42);
+            jpeg_n += atlas_tiles.len();
+            total_wire += atlas_jpeg.len();
+            for op in &ops {
+                match op {
+                    pane_proto::TileOp::Solid { .. } => { solid_n += 1; total_wire += 18; }
+                    pane_proto::TileOp::CachedRef { .. } => { cref_n += 1; total_wire += 16; }
+                    pane_proto::TileOp::CachedRefBatch { entries } => { cref_n += entries.len(); total_wire += 3 + entries.len() * 10; }
+                    pane_proto::TileOp::TwoTone { mask_lz4, .. } => { two_n += 1; total_wire += mask_lz4.len() + 24; }
+                    pane_proto::TileOp::Palette4 { indices_lz4, .. } => { p4_n += 1; total_wire += indices_lz4.len() + 27; }
+                    pane_proto::TileOp::Palette8 { indices_lz4, .. } => { p8_n += 1; total_wire += indices_lz4.len() + 39; }
+                    _ => {}
+                }
+            }
+            let painted = enc.tile_ever_sent.iter().filter(|&&v| v).count();
+            if painted == total_tiles && ticks_to_full == 0 {
+                ticks_to_full = tick + 1;
+                eprintln!(
+                    "[1920x1080-10KB] 100% painted in {ticks_to_full} ticks ({painted}/{total_tiles}), wire={:.2}KB solid={solid_n} cref={cref_n} two={two_n} p4={p4_n} p8={p8_n} jpeg={jpeg_n}",
+                    total_wire as f64 / 1024.0
+                );
+                break;
+            }
+        }
+        assert!(ticks_to_full > 0, "all 1920x1080 tiles must finish painting despite hot top animation");
+        assert!(enc.tile_ever_sent.iter().all(|&v| v), "no unpainted bottom tile may remain");
     }
 }
