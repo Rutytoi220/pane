@@ -497,6 +497,10 @@ pub struct PaneApp {
     /// In-flight background SSH bootstrap/connect for a Recent Hosts selection.
     pending_connect: Option<(String, mpsc::Receiver<Result<Transport, ConnectError>>)>,
     connect_progress_rx: Option<mpsc::Receiver<String>>,
+    /// Scheduled automatic reconnect deadline after a dropped SSH stream.
+    reconnect_at: Option<Instant>,
+    /// Consecutive automatic reconnect attempts (used for capped backoff).
+    reconnect_attempts: u32,
     host: Option<HostInfo>,
     telemetry: TelemetryState,
     metrics: SessionMetrics,
@@ -675,6 +679,8 @@ impl PaneApp {
             transport: None,
             pending_connect: None,
             connect_progress_rx: None,
+            reconnect_at: None,
+            reconnect_attempts: 0,
             host: None,
             telemetry: TelemetryState::default(),
             metrics: SessionMetrics::new(),
@@ -812,6 +818,7 @@ impl PaneApp {
         self.speculative_caret = None;
         self.connect_error = None;
         self.disconnect_reason = None;
+        self.reconnect_at = None;
         if let Some(mon) = saved_monitor {
             self.preferred_monitor = Some(mon);
         }
@@ -866,12 +873,18 @@ impl PaneApp {
                 self.metrics.last_ping_sent = Some(Instant::now());
                 self.transport = Some(t);
                 self.connect_progress_rx = None;
+                self.reconnect_at = None;
+                self.reconnect_attempts = 0;
                 self.notify("Waiting for first frame…".to_owned(), theme::ACCENT_CYAN);
                 ctx.request_repaint();
             }
             Ok(Err(e)) => {
+                let should_retry = matches!(e, ConnectError::Other(_));
                 self.connect_error = Some(e);
                 self.connect_progress_rx = None;
+                if should_retry {
+                    self.schedule_reconnect(ctx);
+                }
                 ctx.request_repaint();
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -887,12 +900,57 @@ impl PaneApp {
         }
     }
 
+    fn schedule_reconnect(&mut self, ctx: &egui::Context) {
+        if !matches!(self.mode, Some(LaunchMode::Ssh { .. })) || self.recent_hosts_open {
+            return;
+        }
+        let delay = reconnect_backoff(self.reconnect_attempts);
+        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+        self.reconnect_at = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay.min(Duration::from_millis(250)));
+    }
+
+    fn poll_auto_reconnect(&mut self, ctx: &egui::Context) {
+        if self.transport.is_some() || self.pending_connect.is_some() || self.recent_hosts_open {
+            return;
+        }
+        let Some(deadline) = self.reconnect_at else { return };
+        let now = Instant::now();
+        if now >= deadline {
+            self.reconnect_at = None;
+            let saved_attempts = self.reconnect_attempts;
+            self.trigger_reconnect(ctx);
+            // Keep backoff counter incrementing across consecutive automatic failures.
+            self.reconnect_attempts = saved_attempts;
+        } else {
+            ctx.request_repaint_after((deadline - now).min(Duration::from_millis(250)));
+        }
+    }
+
+    /// Reconnect using the async background worker (resets stale desktop/cache state).
+    fn trigger_reconnect(&mut self, ctx: &egui::Context) {
+        self.reconnect_at = None;
+        self.reconnect_attempts = 0;
+        self.connect_error = None;
+        self.disconnect_reason = None;
+        let mode = self.mode.clone();
+        match mode {
+            Some(LaunchMode::Ssh { target, .. }) => {
+                let saved_mon = self.preferred_monitor.clone();
+                self.connect_to_target(ctx, target, saved_mon);
+            }
+            Some(LaunchMode::Demo { .. }) => self.try_connect(ctx),
+            None => {}
+        }
+    }
+
     /// Attempt to connect (idempotent). On failure, records a classified
     /// [`ConnectError`] for the overlay; when `trust_new_host` is set, a changed
     /// host key is reset automatically and the connection retried once.
     fn try_connect(&mut self, ctx: &egui::Context) {
         self.connect_error = None;
         self.disconnect_reason = None;
+        self.reconnect_at = None;
         match self.connect_once(ctx) {
             Ok(()) => {}
             Err(ConnectError::HostKeyChanged { target, .. }) if self.trust_new_host => {
@@ -1248,6 +1306,7 @@ impl PaneApp {
 
     fn poll_transport(&mut self, ctx: &egui::Context) {
         self.poll_pending_connect(ctx);
+        self.poll_auto_reconnect(ctx);
         let mut outgoing = Vec::new();
         let events: Vec<TransportEvent> = self
             .transport
@@ -1278,6 +1337,7 @@ impl PaneApp {
                 TransportEvent::Disconnected(reason) => {
                     self.disconnect_reason = Some(reason);
                     self.transport = None;
+                    self.schedule_reconnect(ctx);
                 }
                 TransportEvent::Msg { msg, wire_bytes } => {
                     self.metrics.record_rx(wire_bytes);
@@ -2820,9 +2880,9 @@ impl PaneApp {
                     ctx.copy_text(url.clone());
                     self.notify("Auth URL copied to clipboard".into(), theme::ACCENT_CYAN);
                 }
-                self.try_connect(ctx);
+                self.trigger_reconnect(ctx);
             }
-            Some(ConnectAction::Retry) => self.try_connect(ctx),
+            Some(ConnectAction::Retry) => self.trigger_reconnect(ctx),
             None => {}
         }
     }
@@ -3305,60 +3365,7 @@ impl eframe::App for PaneApp {
                 } else {
                     paint_canvas_grid(ui);
 
-                    if let Some(reason) = &self.disconnect_reason {
-                        egui::Area::new(egui::Id::unique("pane_disconnect_overlay"))
-                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                            .order(egui::Order::Foreground)
-                            .show(ui.ctx(), |ui| {
-                                Frame::new()
-                                    .fill(theme::BG_PANEL)
-                                    .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
-                                    .corner_radius(8.0)
-                                    .inner_margin(20.0)
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(520.0);
-                                        ui.label(
-                                            RichText::new("Disconnected")
-                                                .strong()
-                                                .size(16.0)
-                                                .color(theme::ACCENT_CORAL),
-                                        );
-                                        ui.add_space(6.0);
-                                        egui::ScrollArea::vertical()
-                                            .max_height(260.0)
-                                            .auto_shrink([true, true])
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(RichText::new(reason).monospace())
-                                                        .wrap(),
-                                                );
-                                                if !self.stderr_tail.is_empty() {
-                                                    ui.add_space(8.0);
-                                                    ui.label(
-                                                        RichText::new("Remote stderr:")
-                                                            .small()
-                                                            .color(theme::TEXT_MUTED),
-                                                    );
-                                                    for line in &self.stderr_tail {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(line)
-                                                                    .monospace()
-                                                                    .small()
-                                                                    .color(theme::TEXT_MUTED),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        ui.add_space(10.0);
-                                        if ui.button("Reconnect").clicked() {
-                                            retry_disconnect = true;
-                                        }
-                                    });
-                            });
-                    } else if self.workspace_window_count(self.active_workspace) == 0
+                    if self.workspace_window_count(self.active_workspace) == 0
                         && self.host.is_some()
                         && !self.live_desktop_active
                         && self.monitor_picker_pending == 0
@@ -3399,8 +3406,81 @@ impl eframe::App for PaneApp {
             });
         self.workspace_rect = workspace_rect;
 
+        // Always show the Disconnected overlay (including fullscreen Live Desktop mode)
+        // with live auto-reconnect countdown and a working Reconnect button.
+        if let Some(reason) = &self.disconnect_reason
+            && self.connect_error.is_none()
+            && !self.recent_hosts_open
+        {
+            egui::Area::new(egui::Id::unique("pane_disconnect_overlay"))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    Frame::new()
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::ACCENT_CORAL))
+                        .corner_radius(8.0)
+                        .inner_margin(20.0)
+                        .show(ui, |ui| {
+                            ui.set_max_width(520.0);
+                            ui.label(
+                                RichText::new("Disconnected")
+                                    .strong()
+                                    .size(16.0)
+                                    .color(theme::ACCENT_CORAL),
+                            );
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .auto_shrink([true, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(reason).monospace())
+                                            .wrap(),
+                                    );
+                                    if !self.stderr_tail.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Remote stderr:")
+                                                .small()
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        for line in &self.stderr_tail {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(line)
+                                                        .monospace()
+                                                        .small()
+                                                        .color(theme::TEXT_MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    }
+                                });
+                            if let Some(deadline) = self.reconnect_at {
+                                let secs = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs_f32()
+                                    .ceil()
+                                    .max(1.0) as u32;
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Reconnecting automatically in {secs}s…"))
+                                        .small()
+                                        .color(theme::ACCENT_CYAN),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            if ui.button("Reconnect").clicked() {
+                                retry_disconnect = true;
+                            }
+                        });
+                });
+        }
+
         if retry_disconnect {
-            self.try_connect(&ctx);
+            self.trigger_reconnect(&ctx);
         }
 
         // ── Recent Hosts launcher modal (zero-arg startup or HUD Hosts button) ──
@@ -4923,5 +5003,23 @@ mod tests {
             egui::CursorIcon::ResizeVertical
         );
         assert_eq!(cursor_icon_for_shape(RemoteCursorShape::Grab), egui::CursorIcon::Grab);
+    }
+
+    #[test]
+    fn reconnect_backoff_ramps_and_caps_at_5s() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(3));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(5));
+        assert_eq!(reconnect_backoff(10), Duration::from_secs(5));
+    }
+}
+
+fn reconnect_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(1),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(3),
+        _ => Duration::from_secs(5),
     }
 }
