@@ -4106,6 +4106,11 @@ impl TileGridEncoder {
         self.last_deferred
     }
 
+    /// True when at least one tile on the screen has never been emitted to the client.
+    pub fn has_unpainted_tiles(&self) -> bool {
+        self.tile_ever_sent.iter().any(|&v| !v)
+    }
+
     pub fn clear_all(&mut self) {
         self.current_hashes.fill(0);
         self.tile_ever_sent.fill(false);
@@ -5004,15 +5009,7 @@ impl TileGridEncoder {
                     continue;
                 }
                 let changed = !self.have_first || forced || hash != self.current_hashes[slot];
-                if changed {
-                    self.change_mask[slot] |= 1;
-                    // The first capture only seeds the tile; it has no previous
-                    // frame to differ from and must not count as an animation.
-                    if self.have_first {
-                        self.consecutive_changes[slot] =
-                            self.consecutive_changes[slot].saturating_add(1);
-                    }
-                } else {
+                if !changed {
                     self.consecutive_changes[slot] = 0;
                 }
 
@@ -5366,6 +5363,7 @@ impl TileGridEncoder {
             self.insert_global(hash);
         }
 
+        let was_have_first = self.have_first;
         self.have_first = true;
         self.last_deferred = deferred_count;
         if !ops.is_empty() || !atlas_tiles.is_empty() {
@@ -5377,6 +5375,14 @@ impl TileGridEncoder {
         for (slot, emitted) in emitted_slots.iter().enumerate() {
             if !*emitted {
                 continue;
+            }
+            // Only count a tile toward animation / chronic-change detection when
+            // its new pixels were ACTUALLY emitted — deferred static tab-switch
+            // tiles must NEVER hit `CHRONIC_CHANGE_MIN` and freeze at 1 FPS.
+            self.change_mask[slot] |= 1;
+            if was_have_first {
+                self.consecutive_changes[slot] =
+                    self.consecutive_changes[slot].saturating_add(1);
             }
             let ty = slot / self.cols;
             let tx = slot % self.cols;
@@ -5539,14 +5545,26 @@ fn send_rgba_via_tiles_or_jpeg(
     // Pre-encode coalescing: gate on BOTH frame count and BDP byte window so
     // oversized frames never pile up 5x-19x over BDP. Never skip when 0 bytes
     // are in flight so progress cannot deadlock.
-    let (slice_cap_bytes, max_in_flight_bytes) = frame_ack.bdp_budgets();
+    // On startup (`has_unpainted_tiles`) or large scene changes (tab/workspace
+    // switch: >= 48 non-animation dirty tiles), grant an adaptive burst budget
+    // when RTT is healthy (`srtt < 120 ms`) so the new screen snaps in cleanly
+    // instead of hanging as a torn patchwork, then fall back to ~10-12 KB/s.
+    let (mut slice_cap_bytes, mut max_in_flight_bytes) = frame_ack.bdp_budgets();
+    let scene_burst = tiles.has_unpainted_tiles()
+        || tiles.dirty_non_animation_tile_count(rgba, 48) >= 48;
+    if scene_burst && srtt < 120.0 {
+        slice_cap_bytes = slice_cap_bytes.max(36_000);
+        max_in_flight_bytes = max_in_flight_bytes.max(96_000);
+    }
     let in_flight = next_frame_id.saturating_sub(frame_ack.last_acked.load(Ordering::Acquire));
     let in_flight_bytes = frame_ack.in_flight_bytes();
-    let max_in_flight = if matches!(stage, CaptureStage::Active | CaptureStage::Typing) { 4 } else { 3 };
+    let max_in_flight = if scene_burst || matches!(stage, CaptureStage::Active | CaptureStage::Typing) { 4 } else { 3 };
     if in_flight >= max_in_flight || (in_flight_bytes > 0 && in_flight_bytes >= max_in_flight_bytes) {
         return true;
     }
-    if matches!(stage, CaptureStage::DeepIdle) && tiles.dirty_non_animation_tile_count(rgba, 8) >= 8 {
+    if (scene_burst || matches!(stage, CaptureStage::DeepIdle))
+        && tiles.dirty_non_animation_tile_count(rgba, 8) >= 8
+    {
         stage = CaptureStage::Passive;
     }
     let typing = matches!(stage, CaptureStage::Typing);
@@ -5569,7 +5587,7 @@ fn send_rgba_via_tiles_or_jpeg(
     tiles.set_deep_idle_mode(deep_idle);
     tiles.set_crisp_settle(passive_settle);
     match stage {
-        CaptureStage::DeepIdle => tiles.set_stage_budgets(4, slice_cap_bytes),
+        CaptureStage::DeepIdle if !scene_burst => tiles.set_stage_budgets(4, slice_cap_bytes),
         _ => tiles.set_stage_budgets(usize::MAX, slice_cap_bytes),
     }
     // Hover focus swap: a sudden >= 24-tile border change after a 450 ms lull gets
@@ -9657,5 +9675,81 @@ mod tests {
         }
         assert!(ticks_to_full > 0, "all 1920x1080 tiles must finish painting despite hot top animation");
         assert!(enc.tile_ever_sent.iter().all(|&v| v), "no unpainted bottom tile may remain");
+    }
+
+    #[test]
+    fn full_screen_white_to_dark_tab_switch_converges_cleanly() {
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let (w, h) = (1920u16, 1080u16);
+        let stride = w as usize * 4;
+        let mut enc = TileGridEncoder::new(w, h);
+        enc.set_stage_budgets(usize::MAX, 10_000); // tight ~10 KB budget
+
+        // Frame 1: bright white Academia/Cambridge page.
+        let mut white = vec![255u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                // Add subtle varied UI stripes so not every tile is identical solid white.
+                let stripe = if (y / 48) % 3 == 0 && (x % 32) < 6 { 230 } else { 255 };
+                white[off] = stripe;
+                white[off + 1] = stripe;
+                white[off + 2] = 255;
+                white[off + 3] = 255;
+            }
+        }
+        for _ in 0..10 {
+            let (ops, atlas, _, _, _) = enc.encode_tiles(&white, 60);
+            if ops.is_empty() && atlas.is_empty() {
+                break;
+            }
+        }
+        assert!(enc.tile_ever_sent.iter().all(|&v| v));
+
+        // Switch 100% of the viewport to dark Gemini page under tight byte budget
+        // with passive_mode=true (exact tab-switch condition that triggered 1 FPS freeze).
+        let mut dark = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                let line = if y % 40 == 0 && x % 16 < 10 { 44 } else { 22 };
+                dark[off] = line;
+                dark[off + 1] = line;
+                dark[off + 2] = line + 4;
+                dark[off + 3] = 255;
+            }
+        }
+        enc.set_passive_mode(true);
+        let mut converge_ticks = 0usize;
+        let mut total_wire = 0usize;
+        for tick in 0..30 {
+            let (ops, atlas_tiles, atlas_jpeg, _, _) = enc.encode_tiles(&dark, 42);
+            if ops.is_empty() && atlas_tiles.is_empty() && atlas_jpeg.is_empty() {
+                converge_ticks = tick;
+                break;
+            }
+            total_wire += atlas_jpeg.len();
+            for op in &ops {
+                match op {
+                    pane_proto::TileOp::Solid { .. } => total_wire += 18,
+                    pane_proto::TileOp::CachedRef { .. } => total_wire += 16,
+                    pane_proto::TileOp::CachedRefBatch { entries } => total_wire += 3 + entries.len() * 10,
+                    pane_proto::TileOp::TwoTone { mask_lz4, .. } => total_wire += 24 + mask_lz4.len(),
+                    pane_proto::TileOp::Palette4 { indices_lz4, .. } => total_wire += 27 + indices_lz4.len(),
+                    pane_proto::TileOp::Palette8 { indices_lz4, .. } => total_wire += 39 + indices_lz4.len(),
+                    _ => {}
+                }
+            }
+        }
+        assert!(converge_ticks > 0, "full-screen white->dark tab switch must converge to 0 dirty tiles");
+        let false_chronic = enc.consecutive_changes.iter().filter(|&&c| c >= CHRONIC_CHANGE_MIN).count();
+        assert_eq!(false_chronic, 0, "static tab-switch tiles must never be misclassified as chronic animations");
+        // Steady-state frame immediately after convergence must emit 0 bytes.
+        let (ops_idle, atlas_idle, jpeg_idle, _, _) = enc.encode_tiles(&dark, 42);
+        assert!(ops_idle.is_empty() && atlas_idle.is_empty() && jpeg_idle.is_empty());
+        eprintln!(
+            "[tab-switch white->dark 10KB] converged in {converge_ticks} ticks, wire={:.2}KB, false_chronic={false_chronic}, idle_bytes=0",
+            total_wire as f64 / 1024.0
+        );
     }
 }
