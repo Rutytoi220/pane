@@ -351,6 +351,44 @@ impl FrameAckTracker {
         self.srtt_ms.lock().ok().and_then(|g| *g).unwrap_or(40.0)
     }
 
+    pub fn rttvar_ms(&self) -> f64 {
+        let srtt = self.srtt_ms();
+        self.rttvar_ms.lock().ok().and_then(|g| *g).unwrap_or(srtt * 0.25)
+    }
+
+    /// True when smoothed RTT shows sustained queue growth well beyond ambient
+    /// Wi-Fi jitter (RFC-6298 variance margin).
+    pub fn has_sustained_queue_bloat(&self) -> bool {
+        let srtt = self.srtt_ms();
+        let min_rtt = self.min_rtt_ms.lock().ok().and_then(|g| *g).unwrap_or(srtt);
+        if min_rtt < 15.0 && srtt < 25.0 {
+            return false;
+        }
+        let rttvar = self.rttvar_ms();
+        let queue_excess = (srtt - min_rtt).max(0.0);
+        let jitter_margin = (2.0 * rttvar).max(40.0);
+        queue_excess > jitter_margin * 1.5 && srtt > min_rtt * 2.0
+    }
+
+    /// True during the short interactive burst window following user input so
+    /// multi-wave browser page loads stay snappy even at 150-350 ms RTT.
+    pub fn interactive_burst_active(&self) -> bool {
+        let now = Instant::now();
+        let recent_input = self
+            .last_input_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| now.duration_since(t) <= INTERACTIVE_BURST_WINDOW);
+        let recent_scroll = self
+            .last_scroll_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| now.duration_since(t) <= INTERACTIVE_BURST_WINDOW);
+        recent_input || recent_scroll
+    }
+
     /// Record remote pointer/keyboard/scroll activity and wake any passive capture sleep
     /// so `zwlr_screencopy` immediately snaps back to 30 FPS (`33 ms` pacing).
     pub fn record_input(&self) {
@@ -3165,6 +3203,9 @@ pub const CHRONIC_CHANGE_MIN: u8 = 5;
 pub const CHRONIC_TILE_INTERVAL: Duration = Duration::from_millis(1_000);
 /// Any key/click/scroll inside this window lifts the chronic-animation throttle.
 pub const CHRONIC_INPUT_GRACE: Duration = Duration::from_millis(400);
+/// Interactive burst window after a click/key/scroll so high-RTT (150-350 ms)
+/// progressive browser page loads drain cleanly without falling into DeepIdle.
+pub const INTERACTIVE_BURST_WINDOW: Duration = Duration::from_millis(2_000);
 /// Tile columns per JPEG atlas row (`32 * 32 = 1024 px`, under JPEG's `u16` limit).
 pub const ATLAS_COLS: u32 = 32;
 /// Cross-session tile caches are disabled; each session starts clean.
@@ -5377,12 +5418,16 @@ impl TileGridEncoder {
                 continue;
             }
             // Only count a tile toward animation / chronic-change detection when
-            // its new pixels were ACTUALLY emitted — deferred static tab-switch
-            // tiles must NEVER hit `CHRONIC_CHANGE_MIN` and freeze at 1 FPS.
-            self.change_mask[slot] |= 1;
-            if was_have_first {
-                self.consecutive_changes[slot] =
-                    self.consecutive_changes[slot].saturating_add(1);
+            // its new pixels were ACTUALLY emitted — and protect newly-mutated
+            // tiles during the 2 s interactive grace window after user input so
+            // multi-wave browser page loads never get jailed at 1 FPS.
+            let already_chronic = self.is_chronic_animation(slot);
+            if already_chronic || !recent_user_input_within(INTERACTIVE_BURST_WINDOW) {
+                self.change_mask[slot] |= 1;
+                if was_have_first {
+                    self.consecutive_changes[slot] =
+                        self.consecutive_changes[slot].saturating_add(1);
+                }
             }
             let ty = slot / self.cols;
             let tx = slot % self.cols;
@@ -5423,6 +5468,12 @@ struct PaneStatsWindow {
     last_caret_pos: Option<(u16, u16)>,
     last_stage: &'static str,
     last_delay_ms: u64,
+    last_srtt_ms: f64,
+    last_rttvar_ms: f64,
+    last_scene_burst: bool,
+    last_deep_idle: bool,
+    last_slice_cap: usize,
+    last_max_in_flight: usize,
 }
 
 impl PaneStatsWindow {
@@ -5450,6 +5501,12 @@ impl PaneStatsWindow {
             last_caret_pos: None,
             last_stage: "Active",
             last_delay_ms: 0,
+            last_srtt_ms: 0.0,
+            last_rttvar_ms: 0.0,
+            last_scene_burst: false,
+            last_deep_idle: false,
+            last_slice_cap: 0,
+            last_max_in_flight: 0,
         }
     }
 
@@ -5468,9 +5525,15 @@ impl PaneStatsWindow {
             let rej_cache = SLOOP_REJ_CACHE.swap(0, Ordering::Relaxed);
             let rej_cooldown = SLOOP_REJ_COOLDOWN.swap(0, Ordering::Relaxed);
             let line = format!(
-                "ts={} stage={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} crect={}(n={}) jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={}) sloop_rej={}/{}/{}/{}/{}\n",
+                "ts={} stage={} srtt={:.1} rttvar={:.1} burst={} idle={} slice_cap={} max_inflight={} wire={} frames={} dirty={} deferred={} delay_ms={} solid={} two={} p4={} p8={} cref={} crect={}(n={}) jpeg={}(tiles={},q={}) sloop={}(n={}) cloop={}(n={}) sloop_rej={}/{}/{}/{}/{}\n",
                 ts,
                 self.last_stage,
+                self.last_srtt_ms,
+                self.last_rttvar_ms,
+                u8::from(self.last_scene_burst),
+                u8::from(self.last_deep_idle),
+                self.last_slice_cap,
+                self.last_max_in_flight,
                 self.wire,
                 self.frames,
                 self.last_dirty,
@@ -5541,18 +5604,21 @@ fn send_rgba_via_tiles_or_jpeg(
     outbox: &Outbox,
 ) -> bool {
     let srtt = frame_ack.srtt_ms();
+    let rttvar = frame_ack.rttvar_ms();
     let mut stage = frame_ack.capture_stage();
     // Pre-encode coalescing: gate on BOTH frame count and BDP byte window so
     // oversized frames never pile up 5x-19x over BDP. Never skip when 0 bytes
     // are in flight so progress cannot deadlock.
-    // On startup (`has_unpainted_tiles`) or large scene changes (tab/workspace
-    // switch: >= 48 non-animation dirty tiles), grant an adaptive burst budget
-    // when RTT is healthy (`srtt < 120 ms`) so the new screen snaps in cleanly
-    // instead of hanging as a torn patchwork, then fall back to ~10-12 KB/s.
+    // Trigger an immediate interactive burst on input (`GuiClick`/`GuiKey`/`GuiScroll`),
+    // unpainted tiles, or large scene changes (>= 48 dirty tiles) — even at 150-350 ms
+    // RTT on school Wi-Fi / Tailscale. Only back off on sustained queue bloat relative
+    // to `rttvar_ms`, never raw `srtt >= 120 ms`.
     let (mut slice_cap_bytes, mut max_in_flight_bytes) = frame_ack.bdp_budgets();
-    let scene_burst = tiles.has_unpainted_tiles()
+    let interactive_burst = frame_ack.interactive_burst_active();
+    let scene_burst = interactive_burst
+        || tiles.has_unpainted_tiles()
         || tiles.dirty_non_animation_tile_count(rgba, 48) >= 48;
-    if scene_burst && srtt < 120.0 {
+    if scene_burst && !frame_ack.has_sustained_queue_bloat() {
         slice_cap_bytes = slice_cap_bytes.max(36_000);
         max_in_flight_bytes = max_in_flight_bytes.max(96_000);
     }
@@ -5562,7 +5628,9 @@ fn send_rgba_via_tiles_or_jpeg(
     if in_flight >= max_in_flight || (in_flight_bytes > 0 && in_flight_bytes >= max_in_flight_bytes) {
         return true;
     }
-    if (scene_burst || matches!(stage, CaptureStage::DeepIdle))
+    if interactive_burst && matches!(stage, CaptureStage::DeepIdle) {
+        stage = CaptureStage::Passive;
+    } else if (scene_burst || matches!(stage, CaptureStage::DeepIdle))
         && tiles.dirty_non_animation_tile_count(rgba, 8) >= 8
     {
         stage = CaptureStage::Passive;
@@ -5774,6 +5842,12 @@ fn send_rgba_via_tiles_or_jpeg(
             st.cloop_n += cloop_n;
             st.last_deferred = tiles.last_deferred();
             st.last_stage = stage_label(stage);
+            st.last_srtt_ms = srtt;
+            st.last_rttvar_ms = rttvar;
+            st.last_scene_burst = scene_burst;
+            st.last_deep_idle = deep_idle;
+            st.last_slice_cap = slice_cap_bytes;
+            st.last_max_in_flight = max_in_flight_bytes;
             st.last_delay_ms = match stage {
                 CaptureStage::DeepIdle => frame_ack.deep_idle_governor_delay_ms(),
                 CaptureStage::Passive => frame_ack.passive_governor_delay_ms(),
@@ -9547,6 +9621,7 @@ mod tests {
         let prev_before = enc.prev_rgba.clone();
 
         let ack = new_frame_ack();
+        *ack.last_input_at.lock().unwrap() = None;
         *ack.min_rtt_ms.lock().unwrap() = Some(200.0);
         *ack.srtt_ms.lock().unwrap() = Some(200.0);
         *ack.est_bw_bps.lock().unwrap() = Some(50_000.0);
@@ -9610,6 +9685,7 @@ mod tests {
 
     #[test]
     fn unpainted_tiles_never_starved_by_hot_top_region() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
         let (w, h) = (1920u16, 1080u16);
         let stride = w as usize * 4;
@@ -9679,6 +9755,7 @@ mod tests {
 
     #[test]
     fn full_screen_white_to_dark_tab_switch_converges_cleanly() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_effective_caps(pane_proto::msg::CAP_ALL);
         let (w, h) = (1920u16, 1080u16);
         let stride = w as usize * 4;
@@ -9750,6 +9827,49 @@ mod tests {
         eprintln!(
             "[tab-switch white->dark 10KB] converged in {converge_ticks} ticks, wire={:.2}KB, false_chronic={false_chronic}, idle_bytes=0",
             total_wire as f64 / 1024.0
+        );
+    }
+
+    #[test]
+    fn interactive_burst_active_at_200ms_rtt_and_backs_off_on_bloat() {
+        let ack = new_frame_ack();
+        // Simulated school Wi-Fi / Tailscale: 200 ms avg RTT, 130 ms min, 60 ms rttvar.
+        *ack.min_rtt_ms.lock().unwrap() = Some(130.0);
+        *ack.srtt_ms.lock().unwrap() = Some(200.0);
+        *ack.rttvar_ms.lock().unwrap() = Some(60.0);
+        *ack.est_bw_bps.lock().unwrap() = Some(125_000.0);
+        ack.record_input();
+        assert!(ack.interactive_burst_active(), "click/key must open interactive burst window");
+        assert!(!ack.has_sustained_queue_bloat(), "ambient jitter at 200 ms RTT must not look bloated");
+
+        // Sustained queue bloat (low rttvar=10 ms, srtt=320 ms vs 100 ms min) triggers backoff.
+        *ack.min_rtt_ms.lock().unwrap() = Some(100.0);
+        *ack.srtt_ms.lock().unwrap() = Some(320.0);
+        *ack.rttvar_ms.lock().unwrap() = Some(10.0);
+        assert!(ack.has_sustained_queue_bloat(), "sustained queue bloat must back off");
+    }
+
+    #[test]
+    fn progressive_page_load_after_input_not_jailed_as_chronic() {
+        let _guard = CAPS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_caps = effective_caps();
+        set_effective_caps(pane_proto::msg::CAP_ALL);
+        let mut enc = TileGridEncoder::new(64, 64);
+        let base = vec![20u8; 64 * 64 * 4];
+        let _ = enc.encode_tiles(&base, 60);
+
+        // Simulate user click followed by 6 progressive browser render waves inside 2 s grace.
+        let prev_ptr = TYPING_LAST_POINTER_MS.swap(typing_now_ms(), Ordering::Relaxed);
+        for wave in 1..=6u8 {
+            let frame = vec![wave.wrapping_mul(35); 64 * 64 * 4];
+            let (ops, _, _, _, _) = enc.encode_tiles(&frame, 60);
+            assert!(!ops.is_empty(), "wave {wave} must emit immediately");
+        }
+        TYPING_LAST_POINTER_MS.store(prev_ptr, Ordering::Relaxed);
+        set_effective_caps(prev_caps);
+        assert!(
+            enc.consecutive_changes.iter().all(|&c| c < CHRONIC_CHANGE_MIN),
+            "progressive page load within interactive grace must never trigger chronic 1 FPS throttle"
         );
     }
 }
